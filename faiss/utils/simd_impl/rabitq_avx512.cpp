@@ -624,6 +624,148 @@ void subtract_centroid_l2_minmax<SIMDLevel::AVX512>(
 }
 
 template <>
+void fvec_madd_minmax_16<SIMDLevel::AVX512>(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx) {
+    const __m512 v = _mm512_fmadd_ps(
+            _mm512_set1_ps(bf), _mm512_loadu_ps(ip), _mm512_loadu_ps(pre));
+    _mm512_storeu_ps(out, v);
+    mn = _mm512_reduce_min_ps(v);
+    mx = _mm512_reduce_max_ps(v);
+}
+
+template <>
+void rabitq_fs_build_lut_u8<SIMDLevel::AVX512>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out) {
+    const float sc1 = a * c1;
+    const float sc2 = a * c2;
+    const __m512 half = _mm512_set1_ps(0.5f);
+    const __m512i zero = _mm512_setzero_si512();
+    const size_t full_M = d / 4;
+    for (size_t m = 0; m < M; ++m) {
+        float sv0 = 0.0f, sv1 = 0.0f, sv2 = 0.0f, sv3 = 0.0f;
+        if (m < full_M) {
+            const uint8_t* rp = rqq + m * 4;
+            sv0 = sc1 * rp[0] + sc2;
+            sv1 = sc1 * rp[1] + sc2;
+            sv2 = sc1 * rp[2] + sc2;
+            sv3 = sc1 * rp[3] + sc2;
+        } else {
+            const size_t ds = m * 4;
+            if (ds + 0 < d) {
+                sv0 = sc1 * rqq[ds + 0] + sc2;
+            }
+            if (ds + 1 < d) {
+                sv1 = sc1 * rqq[ds + 1] + sc2;
+            }
+            if (ds + 2 < d) {
+                sv2 = sc1 * rqq[ds + 2] + sc2;
+            }
+            if (ds + 3 < d) {
+                sv3 = sc1 * rqq[ds + 3] + sc2;
+            }
+        }
+        const float base = -(std::min(0.0f, sv0) + std::min(0.0f, sv1) +
+                             std::min(0.0f, sv2) + std::min(0.0f, sv3));
+        __m512 s = _mm512_set1_ps(base);
+        s = _mm512_mask_add_ps(
+                s, static_cast<__mmask16>(0xAAAAu), s, _mm512_set1_ps(sv0));
+        s = _mm512_mask_add_ps(
+                s, static_cast<__mmask16>(0xCCCCu), s, _mm512_set1_ps(sv1));
+        s = _mm512_mask_add_ps(
+                s, static_cast<__mmask16>(0xF0F0u), s, _mm512_set1_ps(sv2));
+        s = _mm512_mask_add_ps(
+                s, static_cast<__mmask16>(0xFF00u), s, _mm512_set1_ps(sv3));
+        const __m512i rounded = _mm512_max_epi32(
+                _mm512_cvttps_epi32(_mm512_add_ps(s, half)), zero);
+        _mm_storeu_si128(
+                reinterpret_cast<__m128i*>(out + m * 16),
+                _mm512_cvtusepi32_epi8(rounded));
+    }
+}
+
+template <>
+int rabitq_fs_eval_32_l2<SIMDLevel::AVX512>(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx) {
+    const __m512 v_one_a = _mm512_set1_ps(one_a);
+    const __m512 v_bias = _mm512_set1_ps(bias);
+    const __m512 v_c34 = _mm512_set1_ps(c34);
+    const __m512 v_qr = _mm512_set1_ps(qr_to_c);
+    const __m512 v_neg2 = _mm512_set1_ps(-2.0f);
+    const __m512 v_zero = _mm512_setzero_ps();
+    const __m512 v_thr = _mm512_set1_ps(thresh);
+    const __m512i idx_even = _mm512_setr_epi32(
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i idx_odd = _mm512_setr_epi32(
+            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const float* facs = reinterpret_cast<const float*>(aux_base);
+
+    int nhits = 0;
+    size_t j = 0;
+    for (; j + 16 <= max_pos; j += 16) {
+        const __m256i d16_u16 =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(d32tab + j));
+        const __m512 d16 = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(d16_u16));
+        const __m512 norm_d = _mm512_fmadd_ps(d16, v_one_a, v_bias);
+        const __m512 fdot = _mm512_sub_ps(norm_d, v_c34);
+
+        const __m512 p0 = _mm512_loadu_ps(facs + 2 * j);
+        const __m512 p1 = _mm512_loadu_ps(facs + 2 * j + 16);
+        const __m512 o_l2 = _mm512_permutex2var_ps(p0, idx_even, p1);
+        const __m512 dp_m = _mm512_permutex2var_ps(p0, idx_odd, p1);
+
+        const __m512 pre = _mm512_fmadd_ps(
+                _mm512_mul_ps(v_neg2, dp_m), fdot, _mm512_add_ps(o_l2, v_qr));
+        const __m512 adj = _mm512_max_ps(v_zero, pre);
+        uint32_t mask = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(adj, v_thr, _CMP_LT_OQ));
+        if (mask != 0) {
+            alignas(64) float tmp[16];
+            _mm512_store_ps(tmp, adj);
+            while (mask != 0) {
+                int bit = __builtin_ctz(mask);
+                out_dis[nhits] = tmp[bit];
+                out_idx[nhits] = static_cast<uint8_t>(j + bit);
+                nhits++;
+                mask &= mask - 1;
+            }
+        }
+    }
+    for (; j < max_pos; ++j) {
+        const float norm_d = d32tab[j] * one_a + bias;
+        const float final_dot = norm_d - c34;
+        const float adj = std::max(
+                0.0f,
+                facs[2 * j] + qr_to_c - 2.0f * facs[2 * j + 1] * final_dot);
+        if (adj < thresh) {
+            out_dis[nhits] = adj;
+            out_idx[nhits] = static_cast<uint8_t>(j);
+            nhits++;
+        }
+    }
+    return nhits;
+}
+
+template <>
 uint64_t bitwise_xor_dot_product<SIMDLevel::AVX512>(
         const uint8_t* query,
         const uint8_t* data,

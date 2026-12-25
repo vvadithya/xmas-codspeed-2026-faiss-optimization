@@ -159,6 +159,170 @@ void subtract_centroid_l2_minmax<SIMDLevel::AVX512>(
         float& mn,
         float& mx);
 
+/// Fused out[i] = pre[i] + bf * ip[i] (16 floats) + min/max in registers.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void fvec_madd_minmax_16(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx) {
+    float lo = std::numeric_limits<float>::max();
+    float hi = std::numeric_limits<float>::lowest();
+    for (size_t i = 0; i < 16; ++i) {
+        float v = pre[i] + bf * ip[i];
+        out[i] = v;
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+    mn = lo;
+    mx = hi;
+}
+
+template <>
+void fvec_madd_minmax_16<SIMDLevel::AVX2>(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx);
+
+template <>
+void fvec_madd_minmax_16<SIMDLevel::AVX512>(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx);
+
+/// Direct closed-form RaBitQ FastScan subset-sum LUT quantization to uint8
+/// without materializing an intermediate float LUT table.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void rabitq_fs_build_lut_u8(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out) {
+    const float sc1 = a * c1;
+    const float sc2 = a * c2;
+    for (size_t m = 0; m < M; ++m) {
+        const size_t ds = m * 4;
+        const float sv0 = (ds + 0 < d) ? (sc1 * rqq[ds + 0] + sc2) : 0.0f;
+        const float sv1 = (ds + 1 < d) ? (sc1 * rqq[ds + 1] + sc2) : 0.0f;
+        const float sv2 = (ds + 2 < d) ? (sc1 * rqq[ds + 2] + sc2) : 0.0f;
+        const float sv3 = (ds + 3 < d) ? (sc1 * rqq[ds + 3] + sc2) : 0.0f;
+        const float base = -(std::min(0.0f, sv0) + std::min(0.0f, sv1) +
+                             std::min(0.0f, sv2) + std::min(0.0f, sv3));
+        float tmp[16];
+        tmp[0] = base;
+        tmp[1] = base + sv0;
+        tmp[2] = base + sv1;
+        tmp[3] = base + sv0 + sv1;
+        tmp[4] = base + sv2;
+        tmp[5] = base + sv0 + sv2;
+        tmp[6] = base + sv1 + sv2;
+        tmp[7] = base + sv0 + sv1 + sv2;
+        tmp[8] = base + sv3;
+        tmp[9] = base + sv0 + sv3;
+        tmp[10] = base + sv1 + sv3;
+        tmp[11] = base + sv0 + sv1 + sv3;
+        tmp[12] = base + sv2 + sv3;
+        tmp[13] = base + sv0 + sv2 + sv3;
+        tmp[14] = base + sv1 + sv2 + sv3;
+        tmp[15] = base + sv0 + sv1 + sv2 + sv3;
+        uint8_t* dst = out + m * 16;
+        for (size_t k = 0; k < 16; ++k) {
+            int iv = static_cast<int>(tmp[k] + 0.5f);
+            dst[k] = static_cast<uint8_t>(std::max(0, std::min(255, iv)));
+        }
+    }
+}
+
+template <>
+void rabitq_fs_build_lut_u8<SIMDLevel::AVX2>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out);
+
+template <>
+void rabitq_fs_build_lut_u8<SIMDLevel::AVX512>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out);
+
+/// Evaluate up to 32 1-bit RaBitQFastScan L2 distances from uint16 FastScan
+/// sums and packed SignBitFactors ({or_minus_c_l2sqr, dp_multiplier}),
+/// returning only lanes strictly below `thresh`.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline int rabitq_fs_eval_32_l2(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx) {
+    int nhits = 0;
+    const float* facs = reinterpret_cast<const float*>(aux_base);
+    for (size_t j = 0; j < max_pos; ++j) {
+        const float norm_d = d32tab[j] * one_a + bias;
+        const float final_dot = norm_d - c34;
+        const float o_l2 = facs[2 * j];
+        const float dp_m = facs[2 * j + 1];
+        const float adj =
+                std::max(0.0f, o_l2 + qr_to_c - 2.0f * dp_m * final_dot);
+        if (adj < thresh) {
+            out_dis[nhits] = adj;
+            out_idx[nhits] = static_cast<uint8_t>(j);
+            nhits++;
+        }
+    }
+    return nhits;
+}
+
+template <>
+int rabitq_fs_eval_32_l2<SIMDLevel::AVX2>(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx);
+
+template <>
+int rabitq_fs_eval_32_l2<SIMDLevel::AVX512>(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx);
+
 /**
  * Compute dot product between query and binary data using popcount on XOR.
  *

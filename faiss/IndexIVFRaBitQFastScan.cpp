@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFRaBitQFastScan.h>
 
 #include <algorithm>
@@ -618,6 +619,182 @@ void IndexIVFRaBitQFastScan::compute_LUT_uint8(
     // Allocate only the uint8 output table (no full float table)
     dis_tables.resize(n * cur_nprobe * dim12_2);
     biases.resize(n * cur_nprobe);
+
+    // Fast closed-form path for non-centered RaBitQ FastScan:
+    // avoids materializing the 196 KB/query float subset-sum LUT completely by
+    // computing exact subset-sum min/span directly from quantized query bytes
+    // (mn = sum min(0, v_k), span = sum |v_k|) and building uint8 LUTs directly
+    // in SIMD registers.
+    const IndexFlat* flat_q = dynamic_cast<const IndexFlat*>(quantizer);
+    if (!used_centered) {
+        const size_t d_sz = static_cast<size_t>(d);
+        const size_t full_M = d_sz / 4;
+#pragma omp parallel if (n > 1)
+        {
+            std::vector<float> rotated_q(d_sz);
+            std::vector<float> centroid_buf(d_sz);
+            std::vector<uint8_t> probe_rqq(cur_nprobe * d_sz);
+            std::vector<uint8_t> tmp_rqq(d_sz);
+            std::vector<float> probe_c1(cur_nprobe);
+            std::vector<float> probe_c2(cur_nprobe);
+            std::vector<float> probe_b(cur_nprobe);
+            std::vector<float> probe_span(cur_nprobe);
+
+            with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
+                    [&]<SIMDLevel SL>() {
+#pragma omp for schedule(FAISS_OMP_DYNAMIC)
+                        for (int64_t i = 0; i < static_cast<int64_t>(n); i++) {
+                            const float* xi = x + i * d;
+                            float glob_max_span = -HUGE_VAL;
+                            float glob_b = HUGE_VAL;
+
+                            for (size_t j = 0; j < cur_nprobe; j++) {
+                                const size_t ij = i * cur_nprobe + j;
+                                const idx_t cij = cq.ids[ij];
+                                if (cij >= 0) {
+                                    const float* c_ptr;
+                                    if (flat_q != nullptr) {
+                                        c_ptr = flat_q->get_xb() +
+                                                static_cast<size_t>(cij) * d_sz;
+                                    } else {
+                                        quantizer->reconstruct(
+                                                cij, centroid_buf.data());
+                                        c_ptr = centroid_buf.data();
+                                    }
+                                    QueryFactorsData qf =
+                                            rabitq_utils::compute_query_factors(
+                                                    xi,
+                                                    d_sz,
+                                                    c_ptr,
+                                                    used_qb,
+                                                    false,
+                                                    metric_type,
+                                                    rotated_q,
+                                                    tmp_rqq);
+                                    if (rabitq.nb_bits > 1) {
+                                        if (context.rotated_q != nullptr) {
+                                            std::memcpy(
+                                                    context.rotated_q +
+                                                            ij * d_sz,
+                                                    rotated_q.data(),
+                                                    d_sz * sizeof(float));
+                                        } else {
+                                            qf.rotated_q = rotated_q;
+                                        }
+                                    }
+                                    const float c1 = qf.c1;
+                                    const float c2 = qf.c2;
+                                    probe_c1[j] = c1;
+                                    probe_c2[j] = c2;
+                                    uint8_t* rqq_j =
+                                            probe_rqq.data() + j * d_sz;
+                                    std::memcpy(rqq_j, tmp_rqq.data(), d_sz);
+                                    if (context.query_factors != nullptr) {
+                                        context.query_factors[ij] =
+                                                std::move(qf);
+                                    }
+
+                                    // Exact closed-form min & span of each
+                                    // 4-dim subset-sum LUT without building it.
+                                    float b_j = 0.0f;
+                                    float span_j = 0.0f;
+                                    for (size_t m = 0; m < full_M; ++m) {
+                                        const uint8_t* rp = rqq_j + m * 4;
+                                        const float v0 = c1 * rp[0] + c2;
+                                        const float v1 = c1 * rp[1] + c2;
+                                        const float v2 = c1 * rp[2] + c2;
+                                        const float v3 = c1 * rp[3] + c2;
+                                        const float mn = std::min(0.0f, v0) +
+                                                std::min(0.0f, v1) +
+                                                std::min(0.0f, v2) +
+                                                std::min(0.0f, v3);
+                                        const float span = std::abs(v0) +
+                                                std::abs(v1) + std::abs(v2) +
+                                                std::abs(v3);
+                                        if (span > glob_max_span) {
+                                            glob_max_span = span;
+                                        }
+                                        b_j += mn;
+                                        span_j += span;
+                                    }
+                                    for (size_t m = full_M; m < M; ++m) {
+                                        const size_t ds = m * 4;
+                                        float mn = 0.0f;
+                                        float span = 0.0f;
+                                        for (size_t k = 0; k < 4 && ds + k < d_sz;
+                                             ++k) {
+                                            const float vk =
+                                                    c1 * rqq_j[ds + k] + c2;
+                                            mn += std::min(0.0f, vk);
+                                            span += std::abs(vk);
+                                        }
+                                        if (span > glob_max_span) {
+                                            glob_max_span = span;
+                                        }
+                                        b_j += mn;
+                                        span_j += span;
+                                    }
+                                    probe_b[j] = b_j;
+                                    probe_span[j] = span_j;
+                                    if (b_j < glob_b) {
+                                        glob_b = b_j;
+                                    }
+                                } else {
+                                    probe_c1[j] = 0.0f;
+                                    probe_c2[j] = 0.0f;
+                                    probe_b[j] = 0.0f;
+                                    probe_span[j] = 0.0f;
+                                    if (0.0f > glob_max_span) {
+                                        glob_max_span = 0.0f;
+                                    }
+                                    if (0.0f < glob_b) {
+                                        glob_b = 0.0f;
+                                    }
+                                }
+                            }
+
+                            float glob_max_dis = -HUGE_VAL;
+                            for (size_t j2 = 0; j2 < cur_nprobe; j2++) {
+                                glob_max_dis = std::max(
+                                        glob_max_dis,
+                                        probe_span[j2] + probe_b[j2] - glob_b);
+                            }
+
+                            const float a = quantize_lut::fastscan_lut_scale(
+                                    glob_max_span, glob_max_dis, M + 1);
+                            uint8_t* out_base = dis_tables.get() +
+                                    i * cur_nprobe * dim12_2;
+                            uint16_t* bq = biases.get() + i * cur_nprobe;
+                            for (size_t j2 = 0; j2 < cur_nprobe; j2++) {
+                                uint8_t* out_j = out_base + j2 * dim12_2;
+                                if (cq.ids[i * cur_nprobe + j2] >= 0) {
+                                    rabitq::rabitq_fs_build_lut_u8<SL>(
+                                            probe_rqq.data() + j2 * d_sz,
+                                            d_sz,
+                                            M,
+                                            probe_c1[j2],
+                                            probe_c2[j2],
+                                            a,
+                                            out_j);
+                                } else {
+                                    std::memset(out_j, 0, M * ksub);
+                                }
+                                if (M2 > M) {
+                                    std::memset(
+                                            out_j + M * ksub,
+                                            0,
+                                            (M2 - M) * ksub);
+                                }
+                                bq[j2] = round_nonnegative_to_uint16(
+                                        a * (probe_b[j2] - glob_b));
+                            }
+                            normalizers[2 * i] = a;
+                            normalizers[2 * i + 1] = glob_b;
+                        }
+                    });
+        }
+        return;
+    }
 
 #pragma omp parallel if (n > 1)
     {

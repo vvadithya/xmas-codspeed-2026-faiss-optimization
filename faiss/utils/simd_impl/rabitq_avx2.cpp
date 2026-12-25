@@ -453,6 +453,158 @@ void subtract_centroid_l2_minmax<SIMDLevel::AVX2>(
 }
 
 template <>
+void fvec_madd_minmax_16<SIMDLevel::AVX2>(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx) {
+    const __m256 vbf = _mm256_set1_ps(bf);
+    const __m256 v0 =
+            _mm256_fmadd_ps(vbf, _mm256_loadu_ps(ip), _mm256_loadu_ps(pre));
+    const __m256 v1 = _mm256_fmadd_ps(
+            vbf, _mm256_loadu_ps(ip + 8), _mm256_loadu_ps(pre + 8));
+    _mm256_storeu_ps(out, v0);
+    _mm256_storeu_ps(out + 8, v1);
+    mn = reduce_min_256(_mm256_min_ps(v0, v1));
+    mx = reduce_max_256(_mm256_max_ps(v0, v1));
+}
+
+template <>
+void rabitq_fs_build_lut_u8<SIMDLevel::AVX2>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out) {
+    const float sc1 = a * c1;
+    const float sc2 = a * c2;
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256i zero = _mm256_setzero_si256();
+    const size_t full_M = d / 4;
+    for (size_t m = 0; m < M; ++m) {
+        float sv0 = 0.0f, sv1 = 0.0f, sv2 = 0.0f, sv3 = 0.0f;
+        if (m < full_M) {
+            const uint8_t* rp = rqq + m * 4;
+            sv0 = sc1 * rp[0] + sc2;
+            sv1 = sc1 * rp[1] + sc2;
+            sv2 = sc1 * rp[2] + sc2;
+            sv3 = sc1 * rp[3] + sc2;
+        } else {
+            const size_t ds = m * 4;
+            if (ds + 0 < d) {
+                sv0 = sc1 * rqq[ds + 0] + sc2;
+            }
+            if (ds + 1 < d) {
+                sv1 = sc1 * rqq[ds + 1] + sc2;
+            }
+            if (ds + 2 < d) {
+                sv2 = sc1 * rqq[ds + 2] + sc2;
+            }
+            if (ds + 3 < d) {
+                sv3 = sc1 * rqq[ds + 3] + sc2;
+            }
+        }
+        const float base = -(std::min(0.0f, sv0) + std::min(0.0f, sv1) +
+                             std::min(0.0f, sv2) + std::min(0.0f, sv3));
+        const float b0 = base;
+        const float b1 = base + sv0;
+        const float b2 = base + sv1;
+        const float b3 = b1 + sv1;
+        const __m128 v01 = _mm_setr_ps(b0, b1, b2, b3);
+        const __m128 v012 = _mm_add_ps(v01, _mm_set1_ps(sv2));
+        const __m256 lo = _mm256_insertf128_ps(_mm256_castps128_ps256(v01), v012, 1);
+        const __m256 hi = _mm256_add_ps(lo, _mm256_set1_ps(sv3));
+        const __m256i i_lo = _mm256_max_epi32(
+                _mm256_cvttps_epi32(_mm256_add_ps(lo, half)), zero);
+        const __m256i i_hi = _mm256_max_epi32(
+                _mm256_cvttps_epi32(_mm256_add_ps(hi, half)), zero);
+        const __m128i p16_lo = _mm_packus_epi32(
+                _mm256_castsi256_si128(i_lo),
+                _mm256_extracti128_si256(i_lo, 1));
+        const __m128i p16_hi = _mm_packus_epi32(
+                _mm256_castsi256_si128(i_hi),
+                _mm256_extracti128_si256(i_hi, 1));
+        _mm_storeu_si128(
+                reinterpret_cast<__m128i*>(out + m * 16),
+                _mm_packus_epi16(p16_lo, p16_hi));
+    }
+}
+
+template <>
+int rabitq_fs_eval_32_l2<SIMDLevel::AVX2>(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx) {
+    const __m256 v_one_a = _mm256_set1_ps(one_a);
+    const __m256 v_bias = _mm256_set1_ps(bias);
+    const __m256 v_c34 = _mm256_set1_ps(c34);
+    const __m256 v_qr = _mm256_set1_ps(qr_to_c);
+    const __m256 v_neg2 = _mm256_set1_ps(-2.0f);
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_thr = _mm256_set1_ps(thresh);
+    const float* facs = reinterpret_cast<const float*>(aux_base);
+
+    int nhits = 0;
+    size_t j = 0;
+    for (; j + 8 <= max_pos; j += 8) {
+        const __m128i d8_u16 =
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(d32tab + j));
+        const __m256 d8 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(d8_u16));
+        const __m256 norm_d = _mm256_fmadd_ps(d8, v_one_a, v_bias);
+        const __m256 fdot = _mm256_sub_ps(norm_d, v_c34);
+
+        const __m256 p0 = _mm256_loadu_ps(facs + 2 * j);
+        const __m256 p1 = _mm256_loadu_ps(facs + 2 * j + 8);
+        const __m256 ev = _mm256_shuffle_ps(p0, p1, _MM_SHUFFLE(2, 0, 2, 0));
+        const __m256 od = _mm256_shuffle_ps(p0, p1, _MM_SHUFFLE(3, 1, 3, 1));
+        const __m256 o_l2 = _mm256_castpd_ps(
+                _mm256_permute4x64_pd(_mm256_castps_pd(ev), 0xD8));
+        const __m256 dp_m = _mm256_castpd_ps(
+                _mm256_permute4x64_pd(_mm256_castps_pd(od), 0xD8));
+
+        const __m256 pre = _mm256_fmadd_ps(
+                _mm256_mul_ps(v_neg2, dp_m), fdot, _mm256_add_ps(o_l2, v_qr));
+        const __m256 adj = _mm256_max_ps(v_zero, pre);
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(adj, v_thr, _CMP_LT_OQ));
+        if (mask != 0) {
+            alignas(32) float tmp[8];
+            _mm256_store_ps(tmp, adj);
+            while (mask != 0) {
+                int bit = __builtin_ctz(mask);
+                out_dis[nhits] = tmp[bit];
+                out_idx[nhits] = static_cast<uint8_t>(j + bit);
+                nhits++;
+                mask &= mask - 1;
+            }
+        }
+    }
+    for (; j < max_pos; ++j) {
+        const float norm_d = d32tab[j] * one_a + bias;
+        const float final_dot = norm_d - c34;
+        const float adj = std::max(
+                0.0f,
+                facs[2 * j] + qr_to_c - 2.0f * facs[2 * j + 1] * final_dot);
+        if (adj < thresh) {
+            out_dis[nhits] = adj;
+            out_idx[nhits] = static_cast<uint8_t>(j);
+            nhits++;
+        }
+    }
+    return nhits;
+}
+
+template <>
 void bitwise_q4_batch_4<SIMDLevel::AVX2>(
         const uint8_t* query,
         const uint8_t* const* data,

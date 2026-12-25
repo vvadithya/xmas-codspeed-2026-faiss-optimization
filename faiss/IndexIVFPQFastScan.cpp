@@ -15,9 +15,12 @@
 #include <faiss/impl/AuxIndexStructures.h>
 #include <faiss/impl/FaissAssert.h>
 #include <faiss/impl/ResultHandler.h>
+#include <faiss/impl/simd_dispatch.h>
 #include <faiss/impl/simdlib/simdlib_dispatch.h>
 #include <faiss/utils/distances_dispatch.h>
 #include <faiss/utils/extra_distances.h>
+#include <faiss/utils/quantize_lut.h>
+#include <faiss/utils/rabitq_simd.h>
 
 #include <faiss/invlists/BlockInvertedLists.h>
 
@@ -307,6 +310,146 @@ void IndexIVFPQFastScan::compute_LUT(
         } else {
             FAISS_THROW_FMT("metric %d not supported", metric_type);
         }
+    }
+}
+
+void IndexIVFPQFastScan::compute_LUT_uint8(
+        size_t n,
+        const float* x,
+        const CoarseQuantized& cq,
+        AlignedTable<uint8_t>& dis_tables,
+        AlignedTable<uint16_t>& biases,
+        float* normalizers,
+        const FastScanDistancePostProcessing& context) const {
+    // Fast fused SIMD path for 3D L2 + by_residual + precomputed_table type 1:
+    // avoids allocating a giant n * nprobe * M * 16 float table (~195 MB across
+    // threads) and eliminates scalar min/max/floor in quantize_LUT_and_bias.
+    if (!(by_residual && metric_type == METRIC_L2 &&
+          use_precomputed_table == 1 && pq.ksub == 16 && cq.dis != nullptr)) {
+        IndexIVFFastScan::compute_LUT_uint8(
+                n, x, cq, dis_tables, biases, normalizers, context);
+        return;
+    }
+
+    const size_t cur_nprobe = cq.nprobe;
+    const size_t dim12 = 16 * M;
+    const size_t dim12_2 = 16 * M2;
+    dis_tables.resize(n * cur_nprobe * dim12_2);
+    biases.resize(n * cur_nprobe);
+
+    if (n == 0 || cur_nprobe == 0) {
+        return;
+    }
+
+    AlignedTable<float> ip_table(n * dim12);
+    pq.compute_inner_prod_tables(n, x, ip_table.get());
+
+    const float* pre_base = precomputed_table.get();
+
+#pragma omp parallel if (n > 100)
+    {
+        AlignedTable<float> lut_float(cur_nprobe * dim12);
+        std::vector<float> mins(cur_nprobe * M);
+        std::vector<float> bias2(cur_nprobe);
+
+        with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
+                [&]<SIMDLevel SL>() {
+#pragma omp for
+                    for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                        const float* ip_i = ip_table.get() + i * dim12;
+                        const idx_t* ids_i = cq.ids + i * cur_nprobe;
+                        const float* dis_i = cq.dis + i * cur_nprobe;
+
+                        float bias_min = HUGE_VAL;
+                        for (size_t j = 0; j < cur_nprobe; ++j) {
+                            if (dis_i[j] < bias_min) {
+                                bias_min = dis_i[j];
+                            }
+                        }
+
+                        float max_span_LUT = -HUGE_VAL;
+                        float max_span_dis = -HUGE_VAL;
+                        float b = HUGE_VAL;
+
+                        for (size_t j = 0; j < cur_nprobe; ++j) {
+                            const idx_t cij = ids_i[j];
+                            float* lut_j = lut_float.get() + j * dim12;
+                            float* mins_j = mins.data() + j * M;
+                            float max_span_dis_j = dis_i[j] - bias_min;
+                            float b2j = dis_i[j];
+
+                            if (cij >= 0) {
+                                const float* pre_c = pre_base +
+                                        static_cast<size_t>(cij) * dim12;
+                                for (size_t m = 0; m < M; ++m) {
+                                    float mn, mx;
+                                    rabitq::fvec_madd_minmax_16<SL>(
+                                            pre_c + m * 16,
+                                            ip_i + m * 16,
+                                            -2.0f,
+                                            lut_j + m * 16,
+                                            mn,
+                                            mx);
+                                    mins_j[m] = mn;
+                                    const float span = mx - mn;
+                                    if (span > max_span_LUT) {
+                                        max_span_LUT = span;
+                                    }
+                                    max_span_dis_j += span;
+                                    b2j += mn;
+                                }
+                            } else {
+                                std::memset(lut_j, -1, sizeof(float) * dim12);
+                                for (size_t m = 0; m < M; ++m) {
+                                    mins_j[m] = HUGE_VAL;
+                                    max_span_dis_j += -HUGE_VAL;
+                                    b2j += HUGE_VAL;
+                                }
+                            }
+                            if (max_span_dis_j > max_span_dis) {
+                                max_span_dis = max_span_dis_j;
+                            }
+                            bias2[j] = b2j;
+                            if (b2j < b) {
+                                b = b2j;
+                            }
+                        }
+
+                        const float a = quantize_lut::fastscan_lut_scale(
+                                max_span_LUT, max_span_dis, M);
+                        normalizers[2 * i] = a;
+                        normalizers[2 * i + 1] = b;
+
+                        uint8_t* out_i =
+                                dis_tables.get() + i * cur_nprobe * dim12_2;
+                        uint16_t* bq_i = biases.get() + i * cur_nprobe;
+                        for (size_t j = 0; j < cur_nprobe; ++j) {
+                            const float* lut_j = lut_float.get() + j * dim12;
+                            const float* mins_j = mins.data() + j * M;
+                            uint8_t* out_j = out_i + j * dim12_2;
+                            if (ids_i[j] >= 0) {
+                                for (size_t m = 0; m < M; ++m) {
+                                    rabitq::lut_quantize_16_to_uint8<SL>(
+                                            lut_j + m * 16,
+                                            mins_j[m],
+                                            a,
+                                            out_j + m * 16);
+                                }
+                            } else {
+                                std::memset(out_j, 0, M * 16);
+                            }
+                            if (M2 > M) {
+                                std::memset(out_j + M * 16, 0, (M2 - M) * 16);
+                            }
+                            float bv = (bias2[j] - b) * a;
+                            bq_i[j] = (ids_i[j] >= 0 && bv >= 0.0f &&
+                                       bv < 65535.5f)
+                                    ? static_cast<uint16_t>(
+                                              static_cast<int>(bv + 0.5f))
+                                    : static_cast<uint16_t>(0);
+                        }
+                    }
+                });
     }
 }
 
