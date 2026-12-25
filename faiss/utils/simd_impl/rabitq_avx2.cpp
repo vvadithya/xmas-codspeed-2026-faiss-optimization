@@ -710,6 +710,105 @@ void quantize_and_minmax_span_fs<SIMDLevel::AVX2>(
 }
 
 template <>
+void pq_compute_lut_u8_l2_16<SIMDLevel::AVX2>(
+        const float* xi,
+        const float* centroids,
+        size_t M,
+        size_t M2,
+        size_t dsub,
+        float* lut_q,
+        float* mins,
+        uint8_t* out_i,
+        float& a_out,
+        float& b_out) {
+    float max_span_LUT = -std::numeric_limits<float>::infinity();
+    float max_span_dis = 0.0f;
+    float b = 0.0f;
+
+    if (dsub == 4) {
+        const __m256i perm8 = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for (size_t m = 0; m < M; ++m) {
+            const __m256 qv = _mm256_broadcast_ps(
+                    reinterpret_cast<const __m128*>(xi + m * 4));
+            const float* cm = centroids + m * 64;
+
+            auto eval8 = [&](const float* c8) -> __m256 {
+                __m256 d0 = _mm256_sub_ps(qv, _mm256_loadu_ps(c8 + 0));
+                __m256 d1 = _mm256_sub_ps(qv, _mm256_loadu_ps(c8 + 8));
+                __m256 d2 = _mm256_sub_ps(qv, _mm256_loadu_ps(c8 + 16));
+                __m256 d3 = _mm256_sub_ps(qv, _mm256_loadu_ps(c8 + 24));
+                d0 = _mm256_mul_ps(d0, d0);
+                d1 = _mm256_mul_ps(d1, d1);
+                d2 = _mm256_mul_ps(d2, d2);
+                d3 = _mm256_mul_ps(d3, d3);
+                const __m256 s01 = _mm256_add_ps(
+                        _mm256_unpacklo_ps(d0, d1), _mm256_unpackhi_ps(d0, d1));
+                const __m256 s23 = _mm256_add_ps(
+                        _mm256_unpacklo_ps(d2, d3), _mm256_unpackhi_ps(d2, d3));
+                const __m256 ev = _mm256_shuffle_ps(s01, s23, 0x44);
+                const __m256 od = _mm256_shuffle_ps(s01, s23, 0xEE);
+                return _mm256_permutevar8x32_ps(_mm256_add_ps(ev, od), perm8);
+            };
+
+            const __m256 lo = eval8(cm);
+            const __m256 hi = eval8(cm + 32);
+            _mm256_storeu_ps(lut_q + m * 16, lo);
+            _mm256_storeu_ps(lut_q + m * 16 + 8, hi);
+            const float mn = reduce_min_256(_mm256_min_ps(lo, hi));
+            const float mx = reduce_max_256(_mm256_max_ps(lo, hi));
+            mins[m] = mn;
+            const float span = mx - mn;
+            if (span > max_span_LUT) {
+                max_span_LUT = span;
+            }
+            max_span_dis += span;
+            b += mn;
+        }
+    } else {
+        for (size_t m = 0; m < M; ++m) {
+            float* tab = lut_q + m * 16;
+            fvec_L2sqr_ny<SIMDLevel::AVX2>(
+                    tab, xi + m * dsub, centroids + m * 16 * dsub, dsub, 16);
+            const __m256 lo = _mm256_loadu_ps(tab);
+            const __m256 hi = _mm256_loadu_ps(tab + 8);
+            const float mn = reduce_min_256(_mm256_min_ps(lo, hi));
+            const float mx = reduce_max_256(_mm256_max_ps(lo, hi));
+            mins[m] = mn;
+            const float span = mx - mn;
+            if (span > max_span_LUT) {
+                max_span_LUT = span;
+            }
+            max_span_dis += span;
+            b += mn;
+        }
+    }
+
+    const float a =
+            quantize_lut::fastscan_lut_scale(max_span_LUT, max_span_dis, M);
+    a_out = a;
+    b_out = b;
+
+    const __m256 a_vec = _mm256_set1_ps(a);
+    const __m256i zero = _mm256_setzero_si256();
+    for (size_t m = 0; m < M; ++m) {
+        const __m256 mn_a = _mm256_set1_ps(mins[m] * a);
+        const float* tab = lut_q + m * 16;
+        uint8_t* dst = out_i + m * 16;
+        const __m256 sc0 = _mm256_fmsub_ps(_mm256_loadu_ps(tab), a_vec, mn_a);
+        const __m256 sc1 =
+                _mm256_fmsub_ps(_mm256_loadu_ps(tab + 8), a_vec, mn_a);
+        store_i32_as_u8_8(
+                _mm256_max_epi32(round_nonnegative_ps_to_i32(sc0), zero), dst);
+        store_i32_as_u8_8(
+                _mm256_max_epi32(round_nonnegative_ps_to_i32(sc1), zero),
+                dst + 8);
+    }
+    if (M2 > M) {
+        std::memset(out_i + M * 16, 0, (M2 - M) * 16);
+    }
+}
+
+template <>
 void quantize_and_rearrange_q4<SIMDLevel::AVX2>(
         const float* rq,
         size_t d,

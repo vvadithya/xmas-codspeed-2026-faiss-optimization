@@ -339,60 +339,23 @@ void IndexIVFPQFastScan::compute_LUT_uint8(
         {
             std::vector<float> lut_q(dim12);
             std::vector<float> mins(M);
+            const float* centroids_base = pq.centroids.data();
             with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
                     [&]<SIMDLevel SL>() {
 #pragma omp for schedule(static)
                         for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-                            const float* xi = x + static_cast<size_t>(i) * d;
-                            float max_span_LUT = -HUGE_VAL;
-                            float max_span_dis = 0.0f;
-                            float b = 0.0f;
-                            for (size_t m = 0; m < M; ++m) {
-                                float* tab = lut_q.data() + m * 16;
-                                fvec_L2sqr_ny<SL>(
-                                        tab,
-                                        xi + m * dsub,
-                                        pq.get_centroids(m, 0),
-                                        dsub,
-                                        16);
-                                float mn = tab[0];
-                                float mx = tab[0];
-                                for (int c = 1; c < 16; ++c) {
-                                    float v = tab[c];
-                                    if (v < mn) {
-                                        mn = v;
-                                    }
-                                    if (v > mx) {
-                                        mx = v;
-                                    }
-                                }
-                                mins[m] = mn;
-                                const float span = mx - mn;
-                                if (span > max_span_LUT) {
-                                    max_span_LUT = span;
-                                }
-                                max_span_dis += span;
-                                b += mn;
-                            }
-                            const float a = quantize_lut::fastscan_lut_scale(
-                                    max_span_LUT, max_span_dis, M);
-                            normalizers[2 * i] = a;
-                            normalizers[2 * i + 1] = b;
-
-                            uint8_t* out_i =
+                            rabitq::pq_compute_lut_u8_l2_16<SL>(
+                                    x + static_cast<size_t>(i) * d,
+                                    centroids_base,
+                                    M,
+                                    M2,
+                                    dsub,
+                                    lut_q.data(),
+                                    mins.data(),
                                     dis_tables.get() +
-                                    static_cast<size_t>(i) * dim12_2;
-                            for (size_t m = 0; m < M; ++m) {
-                                rabitq::lut_quantize_16_to_uint8<SL>(
-                                        lut_q.data() + m * 16,
-                                        mins[m],
-                                        a,
-                                        out_i + m * 16);
-                            }
-                            if (M2 > M) {
-                                std::memset(
-                                        out_i + M * 16, 0, (M2 - M) * 16);
-                            }
+                                            static_cast<size_t>(i) * dim12_2,
+                                    normalizers[2 * i],
+                                    normalizers[2 * i + 1]);
                         }
                     });
         }

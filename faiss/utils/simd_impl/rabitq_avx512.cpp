@@ -829,6 +829,95 @@ void rabitq_fs_minmax_span<SIMDLevel::AVX512>(
 }
 
 template <>
+void pq_compute_lut_u8_l2_16<SIMDLevel::AVX512>(
+        const float* xi,
+        const float* centroids,
+        size_t M,
+        size_t M2,
+        size_t dsub,
+        float* lut_q,
+        float* mins,
+        uint8_t* out_i,
+        float& a_out,
+        float& b_out) {
+    float max_span_LUT = -std::numeric_limits<float>::infinity();
+    float max_span_dis = 0.0f;
+    float b = 0.0f;
+
+    if (dsub == 4) {
+        const __m512i idx_transpose = _mm512_setr_epi32(
+                0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        for (size_t m = 0; m < M; ++m) {
+            const __m512 qv = _mm512_broadcast_f32x4(_mm_loadu_ps(xi + m * 4));
+            const float* cm = centroids + m * 64;
+            __m512 d0 = _mm512_sub_ps(qv, _mm512_loadu_ps(cm + 0));
+            __m512 d1 = _mm512_sub_ps(qv, _mm512_loadu_ps(cm + 16));
+            __m512 d2 = _mm512_sub_ps(qv, _mm512_loadu_ps(cm + 32));
+            __m512 d3 = _mm512_sub_ps(qv, _mm512_loadu_ps(cm + 48));
+            d0 = _mm512_mul_ps(d0, d0);
+            d1 = _mm512_mul_ps(d1, d1);
+            d2 = _mm512_mul_ps(d2, d2);
+            d3 = _mm512_mul_ps(d3, d3);
+
+            const __m512 s01 = _mm512_add_ps(
+                    _mm512_unpacklo_ps(d0, d1), _mm512_unpackhi_ps(d0, d1));
+            const __m512 s23 = _mm512_add_ps(
+                    _mm512_unpacklo_ps(d2, d3), _mm512_unpackhi_ps(d2, d3));
+            const __m512 ev = _mm512_shuffle_ps(s01, s23, 0x44);
+            const __m512 od = _mm512_shuffle_ps(s01, s23, 0xEE);
+            const __m512 tab16 = _mm512_permutexvar_ps(
+                    idx_transpose, _mm512_add_ps(ev, od));
+
+            _mm512_storeu_ps(lut_q + m * 16, tab16);
+            const float mn = _mm512_reduce_min_ps(tab16);
+            const float mx = _mm512_reduce_max_ps(tab16);
+            mins[m] = mn;
+            const float span = mx - mn;
+            if (span > max_span_LUT) {
+                max_span_LUT = span;
+            }
+            max_span_dis += span;
+            b += mn;
+        }
+    } else {
+        for (size_t m = 0; m < M; ++m) {
+            float* tab = lut_q + m * 16;
+            fvec_L2sqr_ny<SIMDLevel::AVX512>(
+                    tab, xi + m * dsub, centroids + m * 16 * dsub, dsub, 16);
+            const __m512 tab16 = _mm512_loadu_ps(tab);
+            const float mn = _mm512_reduce_min_ps(tab16);
+            const float mx = _mm512_reduce_max_ps(tab16);
+            mins[m] = mn;
+            const float span = mx - mn;
+            if (span > max_span_LUT) {
+                max_span_LUT = span;
+            }
+            max_span_dis += span;
+            b += mn;
+        }
+    }
+
+    const float a =
+            quantize_lut::fastscan_lut_scale(max_span_LUT, max_span_dis, M);
+    a_out = a;
+    b_out = b;
+
+    const __m512 a_vec = _mm512_set1_ps(a);
+    const __m512i zero = _mm512_setzero_si512();
+    for (size_t m = 0; m < M; ++m) {
+        const __m512 values = _mm512_loadu_ps(lut_q + m * 16);
+        const __m512 scaled =
+                _mm512_fmsub_ps(values, a_vec, _mm512_set1_ps(mins[m] * a));
+        const __m512i rounded =
+                _mm512_max_epi32(round_nonnegative_ps_to_i32(scaled), zero);
+        store_i32_as_u8_16(rounded, out_i + m * 16);
+    }
+    if (M2 > M) {
+        std::memset(out_i + M * 16, 0, (M2 - M) * 16);
+    }
+}
+
+template <>
 void quantize_and_minmax_span_fs<SIMDLevel::AVX512>(
         const float* rq,
         size_t d,

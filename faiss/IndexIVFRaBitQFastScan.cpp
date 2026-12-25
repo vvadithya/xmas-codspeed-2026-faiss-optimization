@@ -11,7 +11,9 @@
 #include <omp.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
+#include <limits>
 #include <memory>
 
 #include <faiss/impl/CodePackerRaBitQ.h>
@@ -513,6 +515,396 @@ void IndexIVFRaBitQFastScan::search_preassigned(
             used_qb = rparams->qb;
             used_centered = rparams->centered;
         }
+    }
+
+    // Fused L1D-streaming list-major fast path for 1-bit non-centered L2:
+    // eliminates the O(n * nprobe * M2 * 16) DRAM dis_tables (~49 MB) and
+    // query_factors_storage (~3 MB) allocations completely. Instead, each
+    // inverted list is visited ONCE across up to 12 queries at a time:
+    // centroid is loaded 1x per list, 12-query uint8 LUTs (~18 KB) are built
+    // on-the-fly in L1D, and scanned with QBS 0x3333 (512-bit on Zen 5).
+    const bool any_early_term = params &&
+            (params->sel != nullptr || params->max_codes != 0 ||
+             params->max_lists_num != 0 || params->ensure_topk_full);
+    if (this->implem == 0 && rabitq.nb_bits == 1 && !used_centered &&
+        metric_type == MetricType::METRIC_L2 && bbs == 32 && by_residual &&
+        (skip & 16) == 0 && !any_early_term && k > 0 && k <= 256 && n >= 1 &&
+        ntotal < (size_t(1) << 32) &&
+        compute_per_vector_storage_size() == sizeof(SignBitFactors)) {
+        const size_t n_sz = static_cast<size_t>(n);
+        const size_t k_sz = static_cast<size_t>(k);
+        const size_t d_sz = static_cast<size_t>(d);
+        const size_t nprobe_sz = cur_nprobe;
+        const size_t dim12_2 = 16 * M2;
+        const size_t packed_block_size = ((M2 + 1) / 2) * bbs;
+        const size_t block_stride = get_block_stride();
+        const float inv_d_sqrt = 1.0f / std::sqrt(static_cast<float>(d_sz));
+        const uint8_t max_code = static_cast<uint8_t>((1u << used_qb) - 1u);
+        const IndexFlat* flat_q = dynamic_cast<const IndexFlat*>(quantizer);
+
+        std::vector<idx_t> assign_buf;
+        std::vector<float> cdis_buf;
+        const idx_t* assign_ptr = assign;
+        if (assign_ptr == nullptr) {
+            assign_buf.resize(n_sz * nprobe_sz);
+            cdis_buf.resize(n_sz * nprobe_sz);
+            quantizer->search(
+                    n,
+                    x,
+                    nprobe_sz,
+                    cdis_buf.data(),
+                    assign_buf.data(),
+                    params ? params->quantizer_params : nullptr);
+            assign_ptr = assign_buf.data();
+        }
+
+        // Counting-sort (list_no -> qno) into CSR in O(n*nprobe + nlist)
+        std::vector<uint32_t> list_counts(nlist, 0);
+        size_t total_valid = 0;
+        for (size_t q = 0; q < n_sz; ++q) {
+            const idx_t* q_ids = assign_ptr + q * nprobe_sz;
+            for (size_t r = 0; r < nprobe_sz; ++r) {
+                const idx_t lno = q_ids[r];
+                if (lno >= 0 && static_cast<size_t>(lno) < nlist) {
+                    list_counts[static_cast<size_t>(lno)]++;
+                    total_valid++;
+                }
+            }
+        }
+        std::vector<uint32_t> list_offsets(nlist + 1, 0);
+        for (size_t l = 0; l < nlist; ++l) {
+            list_offsets[l + 1] = list_offsets[l] + list_counts[l];
+        }
+        std::vector<int> csr_qnos(total_valid);
+        std::vector<uint32_t> write_pos = list_offsets;
+        for (size_t q = 0; q < n_sz; ++q) {
+            const idx_t* q_ids = assign_ptr + q * nprobe_sz;
+            for (size_t r = 0; r < nprobe_sz; ++r) {
+                const idx_t lno = q_ids[r];
+                if (lno >= 0 && static_cast<size_t>(lno) < nlist) {
+                    csr_qnos[write_pos[static_cast<size_t>(lno)]++] =
+                            static_cast<int>(q);
+                }
+            }
+        }
+
+        struct ActiveList {
+            size_t list_no;
+            size_t list_size;
+            uint32_t start;
+            uint32_t end;
+            uint64_t work;
+        };
+        std::vector<ActiveList> active_lists;
+        active_lists.reserve(nlist);
+        constexpr uint32_t kMaxQueriesPerTask = 24;
+        for (size_t l = 0; l < nlist; ++l) {
+            const uint32_t s = list_offsets[l];
+            const uint32_t e = list_offsets[l + 1];
+            if (s < e) {
+                const size_t ls = invlists->list_size(l);
+                if (ls > 0) {
+                    for (uint32_t p = s; p < e; p += kMaxQueriesPerTask) {
+                        const uint32_t pe =
+                                std::min(e, p + kMaxQueriesPerTask);
+                        active_lists.push_back(
+                                {l,
+                                 ls,
+                                 p,
+                                 pe,
+                                 static_cast<uint64_t>(pe - p) * ls});
+                    }
+                }
+            }
+        }
+        std::sort(
+                active_lists.begin(),
+                active_lists.end(),
+                [](const ActiveList& a, const ActiveList& b) {
+                    return a.work > b.work;
+                });
+
+        const float neutral_f32 = CMax<float, idx_t>::neutral();
+        std::fill(distances, distances + n_sz * k_sz, neutral_f32);
+        std::fill(labels, labels + n_sz * k_sz, idx_t(-1));
+
+        struct alignas(64) QuerySync {
+            std::atomic<uint8_t> lock{0};
+            std::atomic<float> thr{0.0f};
+        };
+        std::vector<QuerySync> qsync(n_sz);
+        for (size_t q = 0; q < n_sz; ++q) {
+            qsync[q].thr.store(neutral_f32, std::memory_order_relaxed);
+        }
+
+        const int max_qbs_batch =
+                (this->qbs2 > 0 && this->qbs2 <= 12)
+                ? static_cast<int>(this->qbs2)
+                : 12;
+        const bool use_omp =
+                (omp_get_max_threads() > 1) && (active_lists.size() > 1);
+        size_t ndis = 0;
+        size_t nlist_visited = 0;
+
+#pragma omp parallel if (use_omp) reduction(+ : ndis, nlist_visited)
+        {
+            static thread_local std::vector<float> tls_rotated_q;
+            static thread_local std::vector<float> tls_centroid;
+            static thread_local std::vector<uint8_t> tls_rqq;
+            static thread_local AlignedTable<uint8_t> tls_unpacked_lut;
+            static thread_local AlignedTable<uint8_t> tls_packed_lut;
+
+            if (tls_rotated_q.size() < d_sz) {
+                tls_rotated_q.resize(d_sz);
+            }
+            if (tls_centroid.size() < d_sz) {
+                tls_centroid.resize(d_sz);
+            }
+            if (tls_rqq.size() < d_sz) {
+                tls_rqq.resize(d_sz);
+            }
+            tls_unpacked_lut.keep_capacity = true;
+            tls_unpacked_lut.resize(
+                    static_cast<size_t>(max_qbs_batch) * dim12_2);
+            tls_packed_lut.keep_capacity = true;
+            tls_packed_lut.resize(static_cast<size_t>(max_qbs_batch) * dim12_2);
+
+            std::vector<float> local_h_dis(
+                    static_cast<size_t>(max_qbs_batch) * k_sz);
+            std::vector<uint32_t> local_h_pos(
+                    static_cast<size_t>(max_qbs_batch) * k_sz);
+            std::vector<uint32_t> local_n_pushed(max_qbs_batch);
+            std::vector<float> batch_one_a(max_qbs_batch);
+            std::vector<float> batch_bias(max_qbs_batch);
+            std::vector<float> batch_c34(max_qbs_batch);
+            std::vector<float> batch_qr_l2(max_qbs_batch);
+            std::vector<std::pair<float, idx_t>> resolved_hits(k_sz);
+
+            with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
+                    [&]<SIMDLevel SL>() {
+#pragma omp for schedule(dynamic, 1)
+                        for (int64_t ai = 0;
+                             ai < static_cast<int64_t>(active_lists.size());
+                             ++ai) {
+                            const ActiveList& al =
+                                    active_lists[static_cast<size_t>(ai)];
+                            const size_t ls = al.list_size;
+                            InvertedLists::ScopedCodes codes(
+                                    invlists, al.list_no);
+                            InvertedLists::ScopedIds ids(invlists, al.list_no);
+                            const uint8_t* codes_ptr = codes.get();
+                            const idx_t* ids_ptr = ids.get();
+
+                            const float* c_ptr;
+                            if (flat_q != nullptr) {
+                                c_ptr = flat_q->get_xb() + al.list_no * d_sz;
+                            } else {
+                                quantizer->reconstruct(
+                                        al.list_no, tls_centroid.data());
+                                c_ptr = tls_centroid.data();
+                            }
+
+                            nlist_visited++;
+                            ndis += static_cast<size_t>(al.end - al.start) * ls;
+
+                            for (uint32_t p0 = al.start; p0 < al.end;
+                                 p0 += static_cast<uint32_t>(max_qbs_batch)) {
+                                const uint32_t p1 = std::min(
+                                        al.end,
+                                        p0 +
+                                                static_cast<uint32_t>(
+                                                        max_qbs_batch));
+                                const int nc = static_cast<int>(p1 - p0);
+                                const int qbs_list = pq4_preferred_qbs(nc);
+
+                                for (int lq = 0; lq < nc; ++lq) {
+                                    const int qno = csr_qnos[p0 + lq];
+                                    const float* xi =
+                                            x + static_cast<size_t>(qno) * d_sz;
+
+                                    float qr_l2 = 0.0f;
+                                    float v_min = 0.0f;
+                                    float v_max = 0.0f;
+                                    rabitq::subtract_centroid_l2_minmax<SL>(
+                                            xi,
+                                            c_ptr,
+                                            d_sz,
+                                            tls_rotated_q.data(),
+                                            true,
+                                            qr_l2,
+                                            v_min,
+                                            v_max);
+
+                                    const float delta =
+                                            (v_max - v_min) / max_code;
+                                    const float c1 = 2.0f * delta * inv_d_sqrt;
+                                    const float c2 = 2.0f * v_min * inv_d_sqrt;
+                                    size_t sum_qq = 0;
+                                    float b_j = 0.0f;
+                                    float span_j = 0.0f;
+                                    float max_sp_j = -HUGE_VAL;
+                                    if (delta <= 0.0f) {
+                                        std::memset(tls_rqq.data(), 0, d_sz);
+                                        rabitq::rabitq_fs_minmax_span<SL>(
+                                                tls_rqq.data(),
+                                                d_sz,
+                                                M,
+                                                c1,
+                                                c2,
+                                                b_j,
+                                                span_j,
+                                                max_sp_j);
+                                    } else {
+                                        rabitq::quantize_and_minmax_span_fs<SL>(
+                                                tls_rotated_q.data(),
+                                                d_sz,
+                                                M,
+                                                v_min,
+                                                1.0f / delta,
+                                                max_code,
+                                                c1,
+                                                c2,
+                                                tls_rqq.data(),
+                                                sum_qq,
+                                                b_j,
+                                                span_j,
+                                                max_sp_j);
+                                    }
+                                    const float a_j =
+                                            quantize_lut::fastscan_lut_scale(
+                                                    max_sp_j, span_j, M);
+                                    uint8_t* lut_dst =
+                                            tls_unpacked_lut.get() +
+                                            static_cast<size_t>(lq) * dim12_2;
+                                    rabitq::rabitq_fs_build_lut_u8<SL>(
+                                            tls_rqq.data(),
+                                            d_sz,
+                                            M,
+                                            c1,
+                                            c2,
+                                            a_j,
+                                            lut_dst);
+                                    if (M2 > M) {
+                                        std::memset(
+                                                lut_dst + M * 16,
+                                                0,
+                                                (M2 - M) * 16);
+                                    }
+
+                                    batch_one_a[lq] = 1.0f / a_j;
+                                    batch_bias[lq] = b_j;
+                                    batch_c34[lq] = inv_d_sqrt *
+                                            (delta * sum_qq + d_sz * v_min);
+                                    batch_qr_l2[lq] = qr_l2;
+
+                                    const float thr = qsync[qno].thr.load(
+                                            std::memory_order_relaxed);
+                                    float* hd = local_h_dis.data() + lq * k_sz;
+                                    uint32_t* hp =
+                                            local_h_pos.data() + lq * k_sz;
+                                    std::fill(hd, hd + k_sz, thr);
+                                    std::fill(
+                                            hp,
+                                            hp + k_sz,
+                                            std::numeric_limits<
+                                                    uint32_t>::max());
+                                    local_n_pushed[lq] = 0;
+                                }
+
+                                pq4_pack_LUT_qbs(
+                                        qbs_list,
+                                        static_cast<int>(M2),
+                                        tls_unpacked_lut.get(),
+                                        tls_packed_lut.get());
+
+                                pq4_scan_list_major_rabitq1_l2(
+                                        qbs_list,
+                                        ls,
+                                        static_cast<int>(M2),
+                                        codes_ptr,
+                                        tls_packed_lut.get(),
+                                        packed_block_size,
+                                        block_stride,
+                                        batch_one_a.data(),
+                                        batch_bias.data(),
+                                        batch_c34.data(),
+                                        batch_qr_l2.data(),
+                                        static_cast<int>(k),
+                                        local_h_dis.data(),
+                                        local_h_pos.data(),
+                                        local_n_pushed.data());
+
+                                for (int lq = 0; lq < nc; ++lq) {
+                                    if (local_n_pushed[lq] == 0) {
+                                        continue;
+                                    }
+                                    const float* hd =
+                                            local_h_dis.data() + lq * k_sz;
+                                    const uint32_t* hp =
+                                            local_h_pos.data() + lq * k_sz;
+                                    size_t nreal = 0;
+                                    for (size_t j = 0; j < k_sz; ++j) {
+                                        if (hp[j] !=
+                                            std::numeric_limits<
+                                                    uint32_t>::max()) {
+                                            const idx_t rid = ids_ptr[hp[j]];
+                                            if (rid >= 0) {
+                                                resolved_hits[nreal++] = {
+                                                        hd[j], rid};
+                                            }
+                                        }
+                                    }
+                                    if (nreal == 0) {
+                                        continue;
+                                    }
+                                    const int qno = csr_qnos[p0 + lq];
+                                    float* g_dis = distances + qno * k_sz;
+                                    idx_t* g_ids = labels + qno * k_sz;
+                                    if (use_omp) {
+                                        auto& lk = qsync[qno].lock;
+                                        while (lk.exchange(
+                                                       1,
+                                                       std::memory_order_acquire) !=
+                                               0) {
+                                            while (lk.load(std::memory_order_relaxed) !=
+                                                   0) {
+#if defined(__x86_64__) || defined(_M_X64)
+                                                __builtin_ia32_pause();
+#endif
+                                            }
+                                        }
+                                    }
+                                    for (size_t j = 0; j < nreal; ++j) {
+                                        if (resolved_hits[j].first < g_dis[0]) {
+                                            heap_replace_top<
+                                                    CMax<float, idx_t>>(
+                                                    k_sz,
+                                                    g_dis,
+                                                    g_ids,
+                                                    resolved_hits[j].first,
+                                                    resolved_hits[j].second);
+                                        }
+                                    }
+                                    qsync[qno].thr.store(
+                                            g_dis[0],
+                                            std::memory_order_relaxed);
+                                    if (use_omp) {
+                                        qsync[qno].lock.store(
+                                                0, std::memory_order_release);
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+#pragma omp for schedule(static)
+            for (int64_t q = 0; q < n; ++q) {
+                heap_reorder<CMax<float, idx_t>>(
+                        k_sz, distances + q * k_sz, labels + q * k_sz);
+            }
+        }
+        add_search_stats(n, nlist_visited, ndis);
+        return;
     }
 
     std::vector<QueryFactorsData> query_factors_storage(n * cur_nprobe);

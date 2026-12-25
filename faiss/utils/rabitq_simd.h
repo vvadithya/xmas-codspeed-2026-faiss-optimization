@@ -14,6 +14,7 @@
 #include <limits>
 
 #include <faiss/utils/popcount.h>
+#include <faiss/utils/quantize_lut.h>
 #include <faiss/utils/simd_levels.h>
 
 namespace faiss::rabitq {
@@ -523,6 +524,103 @@ int rabitq_fs_eval_32_l2<SIMDLevel::AVX512>(
         float thresh,
         float* out_dis,
         uint8_t* out_idx);
+
+/// Compute a single query's 4-bit PQ L2 uint8 LUT (ksub == 16) in one SIMD pass:
+/// computes all M*16 subquantizer L2 distances, min/max spans, scale `a_out`,
+/// bias `b_out`, and quantizes directly to `out_i` (zero-padding M..M2).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void pq_compute_lut_u8_l2_16(
+        const float* xi,
+        const float* centroids,
+        size_t M,
+        size_t M2,
+        size_t dsub,
+        float* lut_q,
+        float* mins,
+        uint8_t* out_i,
+        float& a_out,
+        float& b_out) {
+    float max_span_LUT = -std::numeric_limits<float>::infinity();
+    float max_span_dis = 0.0f;
+    float b = 0.0f;
+    for (size_t m = 0; m < M; ++m) {
+        const float* qm = xi + m * dsub;
+        const float* cm = centroids + m * 16 * dsub;
+        float* tab = lut_q + m * 16;
+        float mn = std::numeric_limits<float>::infinity();
+        float mx = -std::numeric_limits<float>::infinity();
+        for (size_t c = 0; c < 16; ++c) {
+            const float* cp = cm + c * dsub;
+            float sum = 0.0f;
+            for (size_t j = 0; j < dsub; ++j) {
+                const float diff = qm[j] - cp[j];
+                sum += diff * diff;
+            }
+            tab[c] = sum;
+            if (sum < mn) {
+                mn = sum;
+            }
+            if (sum > mx) {
+                mx = sum;
+            }
+        }
+        mins[m] = mn;
+        const float span = mx - mn;
+        if (span > max_span_LUT) {
+            max_span_LUT = span;
+        }
+        max_span_dis += span;
+        b += mn;
+    }
+    const float a =
+            quantize_lut::fastscan_lut_scale(max_span_LUT, max_span_dis, M);
+    a_out = a;
+    b_out = b;
+    for (size_t m = 0; m < M; ++m) {
+        const float* tab = lut_q + m * 16;
+        const float mn = mins[m];
+        uint8_t* dst = out_i + m * 16;
+        for (size_t c = 0; c < 16; ++c) {
+            const float x = a * (tab[c] - mn);
+            if (x <= 0.0f) {
+                dst[c] = 0;
+            } else if (x >= 255.0f) {
+                dst[c] = 255;
+            } else {
+                dst[c] = static_cast<uint8_t>(static_cast<int>(x + 0.5f));
+            }
+        }
+    }
+    if (M2 > M) {
+        std::memset(out_i + M * 16, 0, (M2 - M) * 16);
+    }
+}
+
+template <>
+void pq_compute_lut_u8_l2_16<SIMDLevel::AVX2>(
+        const float* xi,
+        const float* centroids,
+        size_t M,
+        size_t M2,
+        size_t dsub,
+        float* lut_q,
+        float* mins,
+        uint8_t* out_i,
+        float& a_out,
+        float& b_out);
+
+template <>
+void pq_compute_lut_u8_l2_16<SIMDLevel::AVX512>(
+        const float* xi,
+        const float* centroids,
+        size_t M,
+        size_t M2,
+        size_t dsub,
+        float* lut_q,
+        float* mins,
+        uint8_t* out_i,
+        float& a_out,
+        float& b_out);
 
 /**
  * Compute dot product between query and binary data using popcount on XOR.
