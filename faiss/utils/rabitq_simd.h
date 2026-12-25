@@ -91,6 +91,48 @@ void bitwise_q4_batch_4<SIMDLevel::AVX512_VPOPCNT>(
         size_t size,
         BitwiseAndDotProductResult* results);
 
+/// Contiguous Stage-1 4-bit-plane AND-dot-product scan over `list_size`
+/// compact 64B-padded sign-bit vectors (omits per-vector popcount(x), which
+/// the caller precomputes once per inverted list).
+/// `query_planes` holds 4 * sign_stride bytes; `compact_signs` holds
+/// `list_size * sign_stride` bytes (each zero-padded past `(d + 7) / 8`).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void bitwise_q4_dots_compact(
+        const uint8_t* query_planes,
+        const uint8_t* compact_signs,
+        size_t sign_stride,
+        size_t list_size,
+        uint32_t* dots_out) {
+    for (size_t j = 0; j < list_size; ++j) {
+        dots_out[j] = static_cast<uint32_t>(bitwise_and_dot_product<SL>(
+                query_planes, compact_signs + j * sign_stride, sign_stride, 4));
+    }
+}
+
+template <>
+void bitwise_q4_dots_compact<SIMDLevel::AVX2>(
+        const uint8_t* query_planes,
+        const uint8_t* compact_signs,
+        size_t sign_stride,
+        size_t list_size,
+        uint32_t* dots_out);
+
+template <>
+void bitwise_q4_dots_compact<SIMDLevel::AVX512>(
+        const uint8_t* query_planes,
+        const uint8_t* compact_signs,
+        size_t sign_stride,
+        size_t list_size,
+        uint32_t* dots_out);
+
+template <>
+void bitwise_q4_dots_compact<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* query_planes,
+        const uint8_t* compact_signs,
+        size_t sign_stride,
+        size_t list_size,
+        uint32_t* dots_out);
+
 /// Fused residual + L2sqr + min/max for query-centroid preparation.
 /// Computes out[i] = query[i] - centroid[i] (if centroid != nullptr),
 /// l2sqr = sum(out[i]^2), and optionally min/max of out[0..d-1].
@@ -986,6 +1028,50 @@ inline float compute_inner_product<SIMDLevel::NONE>(
         float cb) {
     return ip_scalar(sign_bits, ex_code, rotated_q, 0, d, ex_bits, cb);
 }
+
+/// Batch-4 inner product for ex_bits == 3 (4-bit RaBitQ): reuses `rotated_q`
+/// loads across 4 surviving Stage-2 candidates and unpacks 3-bit codes with
+/// pure SIMD shifts (zero _pdep_u64).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void compute_ip_3exbit_batch_4(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float* out) {
+    for (int u = 0; u < 4; ++u) {
+        out[u] = compute_inner_product<SL>(
+                sign_ptrs[u], ex_ptrs[u], rotated_q, d, 3, cb);
+    }
+}
+
+template <>
+void compute_ip_3exbit_batch_4<SIMDLevel::AVX2>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float* out);
+
+template <>
+void compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float* out);
+
+template <>
+void compute_ip_3exbit_batch_4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float* out);
 
 /**
  * compute_inner_product with the sign term supplied by the caller:
