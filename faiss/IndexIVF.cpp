@@ -652,30 +652,65 @@ void IndexIVF::search(
                         return a.work > b.work;
                     });
 
-            if (do_heap_init) {
-#pragma omp parallel for if (n >= 64)
-                for (idx_t i = 0; i < n; ++i) {
-                    if (is_sim) {
-                        heap_heapify<HeapForIP>(
-                                k, distances + i * k, labels + i * k);
-                    } else {
-                        heap_heapify<HeapForL2>(
-                                k, distances + i * k, labels + i * k);
-                    }
-                }
-            }
-
-            std::unique_ptr<std::atomic_flag[]> q_locks(
-                    new std::atomic_flag[n]);
-            for (idx_t i = 0; i < n; ++i) {
-                q_locks[i].clear(std::memory_order_relaxed);
-            }
+            const int nt = std::min(
+                    omp_get_max_threads(),
+                    std::max(1, static_cast<int>(active_lists.size())));
 
             size_t nlistv = 0, ndis = 0, nheap = 0;
             std::exception_ptr ex;
             std::atomic<bool> interrupt{false};
 
-#pragma omp parallel if (active_lists.size() > 1) reduction(+ : nlistv, ndis, nheap)
+            // Pad per-query heap stride to >= 64 bytes (16 floats) when k < 16
+            // to prevent false sharing across adjacent queries' heaps during
+            // concurrent list-major updates.
+            const bool pad_heaps = (k < 16);
+            const size_t stride = pad_heaps ? size_t(16) : static_cast<size_t>(k);
+            std::vector<float> padded_dis;
+            std::vector<idx_t> padded_ids;
+            float* work_dis = distances;
+            idx_t* work_ids = labels;
+            if (pad_heaps) {
+                padded_dis.resize(static_cast<size_t>(n) * stride);
+                padded_ids.resize(static_cast<size_t>(n) * stride);
+                work_dis = padded_dis.data();
+                work_ids = padded_ids.data();
+                if (!do_heap_init) {
+                    for (idx_t i = 0; i < n; ++i) {
+                        std::memcpy(
+                                work_dis + size_t(i) * stride,
+                                distances + size_t(i) * k,
+                                sizeof(float) * k);
+                        std::memcpy(
+                                work_ids + size_t(i) * stride,
+                                labels + size_t(i) * k,
+                                sizeof(idx_t) * k);
+                    }
+                }
+            }
+
+            if (do_heap_init) {
+#pragma omp parallel for if (n >= 64)
+                for (idx_t i = 0; i < n; ++i) {
+                    if (is_sim) {
+                        heap_heapify<HeapForIP>(
+                                k,
+                                work_dis + size_t(i) * stride,
+                                work_ids + size_t(i) * stride);
+                    } else {
+                        heap_heapify<HeapForL2>(
+                                k,
+                                work_dis + size_t(i) * stride,
+                                work_ids + size_t(i) * stride);
+                    }
+                }
+            }
+
+            struct alignas(64) PaddedLock {
+                std::atomic_flag flag = ATOMIC_FLAG_INIT;
+            };
+            std::unique_ptr<PaddedLock[]> q_locks(new PaddedLock[n]);
+
+#pragma omp parallel num_threads(nt) reduction(+ : nlistv, ndis, nheap)
             {
                 try {
                     std::unique_ptr<InvertedListScanner> scanner(
@@ -687,7 +722,7 @@ void IndexIVF::search(
                     std::vector<InvertedListScanner::MultiQueryHits> hits(
                             kQueryChunk);
 
-#pragma omp for schedule(guided)
+#pragma omp for schedule(static, 1)
                     for (int64_t ai = 0;
                          ai < static_cast<int64_t>(active_lists.size());
                          ++ai) {
@@ -718,9 +753,8 @@ void IndexIVF::search(
                                     q_indices[qi] = lq.q;
                                     q_ptrs[qi] = x + size_t(lq.q) * d;
                                     q_cdis[qi] = lq.cdis;
-                                    // Monotone global threshold snapshot.
-                                    float thr = distances[size_t(lq.q) * k];
-                                    hits[qi].reset(thr);
+                                    hits[qi].reset(
+                                            work_dis[size_t(lq.q) * stride]);
                                 }
 
                                 ndis += scanner->scan_codes_multi_query(
@@ -741,9 +775,9 @@ void IndexIVF::search(
                                     const uint32_t q = q_indices[qi];
                                     const float* hd = hits[qi].dis.data();
                                     const idx_t* hi = hits[qi].ids.data();
-                                    float* simi = distances + size_t(q) * k;
-                                    idx_t* idxi = labels + size_t(q) * k;
-                                    while (q_locks[q].test_and_set(
+                                    float* simi = work_dis + size_t(q) * stride;
+                                    idx_t* idxi = work_ids + size_t(q) * stride;
+                                    while (q_locks[q].flag.test_and_set(
                                             std::memory_order_acquire)) {
                                     }
                                     if (is_sim) {
@@ -771,7 +805,7 @@ void IndexIVF::search(
                                             }
                                         }
                                     }
-                                    q_locks[q].clear(
+                                    q_locks[q].flag.clear(
                                             std::memory_order_release);
                                 }
                             }
@@ -786,15 +820,27 @@ void IndexIVF::search(
             }
             omp_rethrow_if_exception(ex);
 
-            if (do_heap_init) {
+            if (do_heap_init || pad_heaps) {
 #pragma omp parallel for if (n >= 64)
                 for (idx_t i = 0; i < n; ++i) {
-                    if (is_sim) {
-                        heap_reorder<HeapForIP>(
-                                k, distances + i * k, labels + i * k);
-                    } else {
-                        heap_reorder<HeapForL2>(
-                                k, distances + i * k, labels + i * k);
+                    float* simi = work_dis + size_t(i) * stride;
+                    idx_t* idxi = work_ids + size_t(i) * stride;
+                    if (do_heap_init) {
+                        if (is_sim) {
+                            heap_reorder<HeapForIP>(k, simi, idxi);
+                        } else {
+                            heap_reorder<HeapForL2>(k, simi, idxi);
+                        }
+                    }
+                    if (pad_heaps) {
+                        std::memcpy(
+                                distances + size_t(i) * k,
+                                simi,
+                                sizeof(float) * k);
+                        std::memcpy(
+                                labels + size_t(i) * k,
+                                idxi,
+                                sizeof(idx_t) * k);
                     }
                 }
             }
@@ -936,7 +982,7 @@ void IndexIVF::search_preassigned(
         // caught inside it call std::terminate — they cannot propagate across
         // thread boundaries.  The outer try/catch covers per-thread setup
         // (scanner creation, set_query); the inner try/catch in scan_one_list
-        // covers per-list operations.  Both set interrupt=true to stop furthe
+        // covers per-list operations.  Both set interrupt=true to stop further
         // work and re-throw after the parallel region exits.
         try {
             std::unique_ptr<InvertedListScanner> scanner(
@@ -1079,7 +1125,7 @@ void IndexIVF::search_preassigned(
              ****************************************************/
 
             if (pmode == 0 || pmode == 3) {
-#pragma omp fo
+#pragma omp for
                 for (idx_t i = 0; i < n; i++) {
                     if (interrupt.load(std::memory_order_relaxed)) {
                         continue;
@@ -1124,7 +1170,7 @@ void IndexIVF::search_preassigned(
                     } catch (...) {
                         omp_capture_exception(ex, [&] { interrupt = true; });
                     }
-                } // parallel fo
+                } // parallel for
             } else if (pmode == 1) {
                 std::vector<idx_t> local_idx(k);
                 std::vector<float> local_dis(k);
@@ -1156,13 +1202,13 @@ void IndexIVF::search_preassigned(
 #pragma omp single
                     init_result(simi, idxi);
 
-#pragma omp barrie
+#pragma omp barrier
 #pragma omp critical
                     {
                         add_local_results(
                                 local_dis.data(), local_idx.data(), simi, idxi);
                     }
-#pragma omp barrie
+#pragma omp barrier
 #pragma omp single
                     reorder_result(simi, idxi);
                 }
@@ -1351,7 +1397,7 @@ void IndexIVF::range_search_preassigned(
             };
 
             if (parallel_mode == 0) {
-#pragma omp fo
+#pragma omp for
                 for (idx_t i = 0; i < nx; i++) {
                     try {
                         scanner->set_query(x + i * d);
@@ -1364,7 +1410,7 @@ void IndexIVF::range_search_preassigned(
                         for (idx_t ik = 0; ik < cur_nprobe; ik++) {
                             scan_list_func(i, ik, qres);
                             if (max_empty_result_buckets > 0) {
-                                // Early-stop check: stop range search afte
+                                // Early-stop check: stop range search after
                                 // enough consecutive empty probes.
                                 ndup = (qres.nres == prev_nres) ? ndup + 1 : 0;
                                 if (ndup >= max_empty_result_buckets) {
@@ -1417,10 +1463,10 @@ void IndexIVF::range_search_preassigned(
             if (parallel_mode == 0) {
                 pres.finalize();
             } else {
-#pragma omp barrie
+#pragma omp barrier
 #pragma omp single
                 RangeSearchPartialResult::merge(all_pres, false);
-#pragma omp barrie
+#pragma omp barrier
             }
         } catch (...) {
             omp_capture_exception(ex);
@@ -2033,7 +2079,7 @@ void add_search_times(
 }
 
 /*************************************************************************
- * InvertedListScanne
+ * InvertedListScanner
  *************************************************************************/
 
 // this gets expanded in expanded_scanners

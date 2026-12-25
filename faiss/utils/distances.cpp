@@ -312,7 +312,7 @@ void exhaustive_inner_product_seq(
     {
         SingleResultHandler resi(res);
         with_simd_level([&]<SIMDLevel SL>() {
-#pragma omp fo
+#pragma omp for
             for (int64_t i = 0; i < static_cast<int64_t>(nx); i++) {
                 const float* x_i = x + i * d;
                 const float* y_j = y;
@@ -353,7 +353,7 @@ void exhaustive_L2sqr_seq(
     {
         SingleResultHandler resi(res);
         with_simd_level([&]<SIMDLevel SL>() {
-#pragma omp fo
+#pragma omp for
             for (int64_t i = 0; i < static_cast<int64_t>(nx); i++) {
                 const float* x_i = x + i * d;
                 const float* y_j = y;
@@ -848,7 +848,7 @@ static void knn_db_parallel_impl(
         }
     }
 
-#pragma omp parallel fo
+#pragma omp parallel for
     for (int tid = 0; tid < nt; tid++) {
         size_t j_begin = static_cast<size_t>(tid) * ny / nt;
         size_t j_end = static_cast<size_t>(tid + 1) * ny / nt;
@@ -933,7 +933,7 @@ static void knn_db_parallel_impl(
     }
 
     // Merge per-segment heaps into output, parallelized over queries
-#pragma omp parallel fo
+#pragma omp parallel for
     for (int64_t i = 0; i < static_cast<int64_t>(nx); i++) {
         heap_heapify<C>(k, vals + i * k, ids + i * k);
 
@@ -1391,7 +1391,7 @@ void fvec_inner_products_by_idx(
         size_t nx,
         size_t ny) {
     with_simd_level([&]<SIMDLevel SL>() {
-#pragma omp parallel fo
+#pragma omp parallel for
         for (int64_t j = 0; j < static_cast<int64_t>(nx); j++) {
             const int64_t* __restrict idsj = ids + j * ny;
             const float* xj = x + j * d;
@@ -1418,7 +1418,7 @@ void fvec_L2sqr_by_idx(
         size_t nx,
         size_t ny) {
     with_simd_level([&]<SIMDLevel SL>() {
-#pragma omp parallel fo
+#pragma omp parallel for
         for (int64_t j = 0; j < static_cast<int64_t>(nx); j++) {
             const int64_t* __restrict idsj = ids + j * ny;
             const float* xj = x + j * d;
@@ -1588,7 +1588,7 @@ void pairwise_L2sqr(
             b_norms[i] = fvec_norm_L2sqr<SL>(xb + i * ldb, d);
         }
 
-#pragma omp parallel fo
+#pragma omp parallel for
         for (int64_t i = 1; i < nq; i++) {
             float q_norm = fvec_norm_L2sqr<SL>(xq + i * ldq, d);
             for (int64_t j = 0; j < nb; j++) {
@@ -1630,7 +1630,7 @@ void inner_product_to_L2sqr(
         const float* nr2,
         size_t n1,
         size_t n2) {
-#pragma omp parallel fo
+#pragma omp parallel for
     for (int64_t j = 0; j < static_cast<int64_t>(n1); j++) {
         float* disj = dis + j * n2;
         for (size_t i = 0; i < n2; i++) {

@@ -115,7 +115,7 @@ float fvec_masked_sum<SIMDLevel::AVX2>(
 }
 
 // Internal linkage: the same template is compiled with other -m flags in
-// the other per-SIMD distances TU, and a shared symbol would let the linke
+// the other per-SIMD distances TU, and a shared symbol would let the linker
 // hand one level the other's code.
 namespace {
 
@@ -726,7 +726,7 @@ size_t fvec_L2sqr_ny_nearest_D2<SIMDLevel::AVX2>(
     // current index being processed
     size_t i = 0;
 
-    // min distance and the index of the closest vector so fa
+    // min distance and the index of the closest vector so far
     float current_min_distance = HUGE_VALF;
     size_t current_min_index = 0;
 
@@ -744,7 +744,7 @@ size_t fvec_L2sqr_ny_nearest_D2<SIMDLevel::AVX2>(
         __m256i current_indices = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         const __m256i indices_increment = _mm256_set1_epi32(8);
 
-        // 1 value per registe
+        // 1 value per register
         const __m256 m0 = _mm256_set1_ps(x[0]);
         const __m256 m1 = _mm256_set1_ps(x[1]);
 
@@ -837,7 +837,7 @@ size_t fvec_L2sqr_ny_nearest_D4<SIMDLevel::AVX2>(
     // current index being processed
     size_t i = 0;
 
-    // min distance and the index of the closest vector so fa
+    // min distance and the index of the closest vector so far
     float current_min_distance = HUGE_VALF;
     size_t current_min_index = 0;
 
@@ -853,7 +853,7 @@ size_t fvec_L2sqr_ny_nearest_D4<SIMDLevel::AVX2>(
         __m256i current_indices = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         const __m256i indices_increment = _mm256_set1_epi32(8);
 
-        // 1 value per registe
+        // 1 value per register
         const __m256 m0 = _mm256_set1_ps(x[0]);
         const __m256 m1 = _mm256_set1_ps(x[1]);
         const __m256 m2 = _mm256_set1_ps(x[2]);
@@ -952,7 +952,7 @@ size_t fvec_L2sqr_ny_nearest_D8<SIMDLevel::AVX2>(
     // current index being processed
     size_t i = 0;
 
-    // min distance and the index of the closest vector so fa
+    // min distance and the index of the closest vector so far
     float current_min_distance = HUGE_VALF;
     size_t current_min_index = 0;
 
@@ -967,7 +967,7 @@ size_t fvec_L2sqr_ny_nearest_D8<SIMDLevel::AVX2>(
         __m256i current_indices = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         const __m256i indices_increment = _mm256_set1_epi32(8);
 
-        // 1 value per registe
+        // 1 value per register
         const __m256 m0 = _mm256_set1_ps(x[0]);
         const __m256 m1 = _mm256_set1_ps(x[1]);
         const __m256 m2 = _mm256_set1_ps(x[2]);
@@ -1099,7 +1099,7 @@ size_t fvec_L2sqr_ny_nearest<SIMDLevel::AVX2>(
 }
 
 // Internal linkage: the same template is compiled with other -m flags in
-// the other per-SIMD distances TU, and a shared symbol would let the linke
+// the other per-SIMD distances TU, and a shared symbol would let the linker
 // hand one level the other's code.
 namespace {
 
@@ -1116,7 +1116,7 @@ size_t fvec_L2sqr_ny_nearest_y_transposed_D(
     // current index being processed
     size_t i = 0;
 
-    // min distance and the index of the closest vector so fa
+    // min distance and the index of the closest vector so far
     float current_min_distance = HUGE_VALF;
     size_t current_min_index = 0;
 
@@ -1421,7 +1421,7 @@ void exhaustive_L2sqr_blas_cmax_avx2(
                 float current_min_distance = res.dis_tab[i];
                 uint32_t current_min_index = res.ids_tab[i];
 
-                // This unusual comparison is needed to maintain the behavio
+                // This unusual comparison is needed to maintain the behavior
                 // of the original implementation: if two indices are
                 // represented with equal distance values, then
                 // the index with the min value is returned.

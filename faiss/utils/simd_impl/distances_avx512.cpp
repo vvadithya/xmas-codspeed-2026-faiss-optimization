@@ -88,7 +88,7 @@ float fvec_masked_sum<SIMDLevel::AVX512>(
 }
 
 // Internal linkage: the same template is compiled with other -m flags in
-// the other per-SIMD distances TU, and a shared symbol would let the linke
+// the other per-SIMD distances TU, and a shared symbol would let the linker
 // hand one level the other's code.
 namespace {
 
@@ -1022,7 +1022,7 @@ size_t fvec_L2sqr_ny_nearest<SIMDLevel::AVX512>(
 }
 
 // Internal linkage: the same template is compiled with other -m flags in
-// the other per-SIMD distances TU, and a shared symbol would let the linke
+// the other per-SIMD distances TU, and a shared symbol would let the linker
 // hand one level the other's code.
 namespace {
 
@@ -1039,7 +1039,7 @@ size_t fvec_L2sqr_ny_nearest_y_transposed_D(
     // Current index being processed
     size_t i = 0;
 
-    // Min distance and the index of the closest vector so fa
+    // Min distance and the index of the closest vector so far
     float current_min_distance = HUGE_VALF;
     size_t current_min_index = 0;
 

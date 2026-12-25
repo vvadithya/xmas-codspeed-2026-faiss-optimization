@@ -334,7 +334,7 @@ void fvec_add(size_t d, const float* a, const float* b, float* c);
 template <SIMDLevel>
 void fvec_add(size_t d, const float* a, const float* b, float* c);
 
-/** compute c := a + b for a, c vectors and b a scala
+/** compute c := a + b for a, c vectors and b a scalar
  *
  * c and a can overlap
  *

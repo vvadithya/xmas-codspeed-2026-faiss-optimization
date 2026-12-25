@@ -36,11 +36,11 @@ struct Level1Quantizer {
 
     /**
      * = 0: use the quantizer as index in a kmeans training
-     * = 1: just pass on the training set to the train() of the quantize
-     * = 2: kmeans training on a flat index + add the centroids to the quantize
+     * = 1: just pass on the training set to the train() of the quantizer
+     * = 2: kmeans training on a flat index + add the centroids to the quantizer
      */
     char quantizer_trains_alone = 0;
-    bool own_fields = false; ///< whether object owns the quantize
+    bool own_fields = false; ///< whether object owns the quantizer
 
     ClusteringParameters cp; ///< to override default clustering params
     /// to override index used during clustering
@@ -98,7 +98,7 @@ struct SearchParametersIVF : SearchParameters {
     size_t max_codes = 0; ///< max nb of codes to visit to do a query
 
     /// FastScan k-NN only: maximum number of inverted lists to visit.
-    /// 0 means unlimited, i.e. bounded only by nprobe. When set togethe
+    /// 0 means unlimited, i.e. bounded only by nprobe. When set together
     /// with max_codes, either budget may stop the scan. With
     /// ensure_topk_full, this limit is treated as at least k lists.
     size_t max_lists_num = 0;
@@ -115,7 +115,7 @@ struct SearchParametersIVF : SearchParameters {
     /// uses implementation 10 for this option.
     size_t max_empty_result_buckets = 0;
 
-    /// k-NN only: test the IDSelector only on codes whose distance would ente
+    /// k-NN only: test the IDSelector only on codes whose distance would enter
     /// the result heap. Faster when the selector costs more than a distance
     /// and accepts most codes; slower when it rejects most codes.
     ///
@@ -125,7 +125,7 @@ struct SearchParametersIVF : SearchParameters {
     /// IndexIVFStats::ndis counts every scanned code.
     ///
     /// Only the batched IVF-SQ scan implements it, and only with unlimited
-    /// max_codes. The uniform, TurboQuant and 0-bit SQ types and the othe
+    /// max_codes. The uniform, TurboQuant and 0-bit SQ types and the other
     /// IVF indexes test the selector first.
     bool sel_after_distance = false;
 
@@ -500,7 +500,7 @@ struct IndexIVF : Index, IndexIVFInterface {
 
     virtual void merge_from(Index& otherIndex, idx_t add_id) override;
 
-    // returns a new instance of a CodePacke
+    // returns a new instance of a CodePacker
     virtual CodePacker* get_CodePacker() const;
 
     /** copy a subset of the entries index to the other index
@@ -610,7 +610,7 @@ struct InvertedListScanner {
             idx_t* labels,
             size_t k) const;
 
-    // same as scan_codes, using an iterato
+    // same as scan_codes, using an iterator
     virtual size_t iterate_codes(
             InvertedListsIterator* iterator,
             float* distances,
@@ -629,14 +629,14 @@ struct InvertedListScanner {
             float radius,
             RangeQueryResult& result) const;
 
-    // same as scan_codes_range, using an iterato
+    // same as scan_codes_range, using an iterator
     virtual void iterate_codes_range(
             InvertedListsIterator* iterator,
             float radius,
             RangeQueryResult& result,
             size_t& list_size) const;
 
-    // accumulate results with a ResultHandle
+    // accumulate results with a ResultHandler
     virtual size_t scan_codes(
             size_t n,
             const uint8_t* codes,
