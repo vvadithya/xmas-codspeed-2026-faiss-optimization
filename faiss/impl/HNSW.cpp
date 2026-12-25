@@ -1212,10 +1212,12 @@ int search_from_candidates_fixVT(
         float d0 = 0;
         int v0 = candidates.pop_min(&d0);
 
-        if (do_dis_check) {
-            // tricky stopping condition: there are more that ef
+        if (do_dis_check && candidates.k > efSearch) {
+            // tricky stopping condition: there are more than ef
             // distances that are processed already that are smaller
-            // than d0
+            // than d0. Since d0 itself is in candidates.dis[0..k-1] and
+            // is not strictly better than d0, count_below(d0) <= k - 1,
+            // so count_below(d0) >= efSearch is impossible unless k > efSearch.
 
             int n_dis_below = candidates.count_below(d0);
             if (n_dis_below >= efSearch) {
