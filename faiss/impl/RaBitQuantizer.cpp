@@ -690,6 +690,86 @@ struct RaBitQDistanceComputerQ final : RaBitQDistanceComputer {
 
         auto scan = [&](auto multibit) {
             size_t nup = 0;
+            constexpr bool is_multibit = decltype(multibit)::value;
+            if constexpr (is_multibit) {
+                if (qb == 4 && !centered && sel == nullptr) {
+                    const uint8_t* ptrs[4];
+                    rabitq::BitwiseAndDotProductResult results[4];
+                    size_t j = 0;
+                    for (; j + 4 <= list_size; j += 4) {
+                        for (int u = 0; u < 4; ++u) {
+                            ptrs[u] = list_codes + (j + u) * list_code_size;
+                        }
+                        rabitq::bitwise_q4_batch_4<SL>(
+                                rearranged_rotated_qq.data(),
+                                ptrs,
+                                code_size_base,
+                                results);
+                        for (int u = 0; u < 4; ++u) {
+                            const uint8_t* c = ptrs[u];
+                            const auto* base_fac = reinterpret_cast<
+                                    const SignBitFactorsWithError*>(
+                                    c + code_size_base);
+                            float final_dot = query_fac.c1 *
+                                            results[u].dot_product +
+                                    query_fac.c2 * results[u].popcount -
+                                    query_fac.c34;
+                            const float pre_dist = base_fac->or_minus_c_l2sqr +
+                                    query_fac.qr_to_c_L2sqr -
+                                    2 * base_fac->dp_multiplier * final_dot;
+                            float dis = metric_type == METRIC_L2
+                                    ? std::max(0.0f, pre_dist)
+                                    : -0.5f *
+                                            (pre_dist -
+                                             query_fac.qr_norm_L2sqr);
+                            if (!rabitq_utils::should_refine_candidate(
+                                        dis,
+                                        base_fac->f_error,
+                                        g_error,
+                                        handler.threshold,
+                                        keep_max)) {
+                                continue;
+                            }
+                            dis = distance_to_code_full(c);
+                            handler.stats.scan_cnt++;
+                            idx_t id = store_pairs ? lo_build(list_no, j + u)
+                                                   : ids[j + u];
+                            if ((keep_max ? dis > handler.threshold
+                                          : dis < handler.threshold) &&
+                                handler.add_result(dis, id)) {
+                                handler.stats.nheap_updates++;
+                                nup++;
+                            }
+                        }
+                    }
+                    for (; j < list_size; ++j) {
+                        const uint8_t* c = list_codes + j * list_code_size;
+                        const auto* base_fac = reinterpret_cast<
+                                const SignBitFactorsWithError*>(
+                                c + code_size_base);
+                        float dis = distance_to_code_1bit_impl(
+                                c, base_fac, code_size_base);
+                        if (!rabitq_utils::should_refine_candidate(
+                                    dis,
+                                    base_fac->f_error,
+                                    g_error,
+                                    handler.threshold,
+                                    keep_max)) {
+                            continue;
+                        }
+                        dis = distance_to_code_full(c);
+                        handler.stats.scan_cnt++;
+                        idx_t id = store_pairs ? lo_build(list_no, j) : ids[j];
+                        if ((keep_max ? dis > handler.threshold
+                                      : dis < handler.threshold) &&
+                            handler.add_result(dis, id)) {
+                            handler.stats.nheap_updates++;
+                            nup++;
+                        }
+                    }
+                    return nup;
+                }
+            }
             for (size_t j = 0; j < list_size;
                  j++, list_codes += list_code_size) {
                 if (sel != nullptr) {
@@ -706,7 +786,7 @@ struct RaBitQDistanceComputerQ final : RaBitQDistanceComputer {
                 float dis = distance_to_code_1bit_impl(
                         list_codes, base_fac, code_size_base);
 
-                if constexpr (decltype(multibit)::value) {
+                if constexpr (is_multibit) {
                     if (!rabitq_utils::should_refine_candidate(
                                 dis,
                                 base_fac->f_error,

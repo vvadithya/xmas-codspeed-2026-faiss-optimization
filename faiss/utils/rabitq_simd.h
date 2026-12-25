@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include <faiss/utils/popcount.h>
 #include <faiss/utils/simd_levels.h>
@@ -69,11 +70,94 @@ inline void bitwise_q4_batch_4(
 }
 
 template <>
+void bitwise_q4_batch_4<SIMDLevel::AVX2>(
+        const uint8_t* query,
+        const uint8_t* const* data,
+        size_t size,
+        BitwiseAndDotProductResult* results);
+
+template <>
+void bitwise_q4_batch_4<SIMDLevel::AVX512>(
+        const uint8_t* query,
+        const uint8_t* const* data,
+        size_t size,
+        BitwiseAndDotProductResult* results);
+
+template <>
 void bitwise_q4_batch_4<SIMDLevel::AVX512_VPOPCNT>(
         const uint8_t* query,
         const uint8_t* const* data,
         size_t size,
         BitwiseAndDotProductResult* results);
+
+/// Fused residual + L2sqr + min/max for query-centroid preparation.
+/// Computes out[i] = query[i] - centroid[i] (if centroid != nullptr),
+/// l2sqr = sum(out[i]^2), and optionally min/max of out[0..d-1].
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void subtract_centroid_l2_minmax(
+        const float* query,
+        const float* centroid,
+        size_t d,
+        float* out,
+        bool compute_minmax,
+        float& l2sqr,
+        float& mn,
+        float& mx) {
+    float s = 0.0f;
+    float lo = std::numeric_limits<float>::max();
+    float hi = std::numeric_limits<float>::lowest();
+    if (centroid != nullptr) {
+        for (size_t i = 0; i < d; ++i) {
+            float v = query[i] - centroid[i];
+            out[i] = v;
+            s += v * v;
+            if (compute_minmax) {
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+        }
+    } else {
+        const bool aliased = (query == out);
+        for (size_t i = 0; i < d; ++i) {
+            float v = query[i];
+            if (!aliased) {
+                out[i] = v;
+            }
+            s += v * v;
+            if (compute_minmax) {
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+        }
+    }
+    l2sqr = s;
+    if (compute_minmax) {
+        mn = lo;
+        mx = hi;
+    }
+}
+
+template <>
+void subtract_centroid_l2_minmax<SIMDLevel::AVX2>(
+        const float* query,
+        const float* centroid,
+        size_t d,
+        float* out,
+        bool compute_minmax,
+        float& l2sqr,
+        float& mn,
+        float& mx);
+
+template <>
+void subtract_centroid_l2_minmax<SIMDLevel::AVX512>(
+        const float* query,
+        const float* centroid,
+        size_t d,
+        float* out,
+        bool compute_minmax,
+        float& l2sqr,
+        float& mn,
+        float& mx);
 
 /**
  * Compute dot product between query and binary data using popcount on XOR.

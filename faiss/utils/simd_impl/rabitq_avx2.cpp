@@ -358,6 +358,188 @@ BitwiseAndDotProductResult bitwise_and_dot_product_with_popcount<
 }
 
 template <>
+void subtract_centroid_l2_minmax<SIMDLevel::AVX2>(
+        const float* query,
+        const float* centroid,
+        size_t d,
+        float* out,
+        bool compute_minmax,
+        float& l2sqr,
+        float& mn,
+        float& mx) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 vmin = _mm256_set1_ps(std::numeric_limits<float>::max());
+    __m256 vmax = _mm256_set1_ps(std::numeric_limits<float>::lowest());
+    size_t i = 0;
+    if (centroid != nullptr) {
+        for (; i + 16 <= d; i += 16) {
+            __m256 v0 = _mm256_sub_ps(
+                    _mm256_loadu_ps(query + i), _mm256_loadu_ps(centroid + i));
+            __m256 v1 = _mm256_sub_ps(
+                    _mm256_loadu_ps(query + i + 8),
+                    _mm256_loadu_ps(centroid + i + 8));
+            _mm256_storeu_ps(out + i, v0);
+            _mm256_storeu_ps(out + i + 8, v1);
+            acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+            acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+            if (compute_minmax) {
+                vmin = _mm256_min_ps(vmin, _mm256_min_ps(v0, v1));
+                vmax = _mm256_max_ps(vmax, _mm256_max_ps(v0, v1));
+            }
+        }
+        for (; i + 8 <= d; i += 8) {
+            __m256 v0 = _mm256_sub_ps(
+                    _mm256_loadu_ps(query + i), _mm256_loadu_ps(centroid + i));
+            _mm256_storeu_ps(out + i, v0);
+            acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+            if (compute_minmax) {
+                vmin = _mm256_min_ps(vmin, v0);
+                vmax = _mm256_max_ps(vmax, v0);
+            }
+        }
+    } else {
+        const bool aliased = (query == out);
+        for (; i + 16 <= d; i += 16) {
+            __m256 v0 = _mm256_loadu_ps(query + i);
+            __m256 v1 = _mm256_loadu_ps(query + i + 8);
+            if (!aliased) {
+                _mm256_storeu_ps(out + i, v0);
+                _mm256_storeu_ps(out + i + 8, v1);
+            }
+            acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+            acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+            if (compute_minmax) {
+                vmin = _mm256_min_ps(vmin, _mm256_min_ps(v0, v1));
+                vmax = _mm256_max_ps(vmax, _mm256_max_ps(v0, v1));
+            }
+        }
+        for (; i + 8 <= d; i += 8) {
+            __m256 v0 = _mm256_loadu_ps(query + i);
+            if (!aliased) {
+                _mm256_storeu_ps(out + i, v0);
+            }
+            acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+            if (compute_minmax) {
+                vmin = _mm256_min_ps(vmin, v0);
+                vmax = _mm256_max_ps(vmax, v0);
+            }
+        }
+    }
+    __m256 sum256 = _mm256_add_ps(acc0, acc1);
+    __m128 sum128 = _mm_add_ps(
+            _mm256_castps256_ps128(sum256), _mm256_extractf128_ps(sum256, 1));
+    sum128 = _mm_add_ps(sum128, _mm_movehl_ps(sum128, sum128));
+    sum128 = _mm_add_ss(sum128, _mm_shuffle_ps(sum128, sum128, 1));
+    float s = _mm_cvtss_f32(sum128);
+    float lo = compute_minmax ? reduce_min_256(vmin) : 0.0f;
+    float hi = compute_minmax ? reduce_max_256(vmax) : 0.0f;
+    for (; i < d; ++i) {
+        float v = centroid ? (query[i] - centroid[i]) : query[i];
+        if (centroid || query != out) {
+            out[i] = v;
+        }
+        s += v * v;
+        if (compute_minmax) {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+    }
+    l2sqr = s;
+    if (compute_minmax) {
+        mn = lo;
+        mx = hi;
+    }
+}
+
+template <>
+void bitwise_q4_batch_4<SIMDLevel::AVX2>(
+        const uint8_t* query,
+        const uint8_t* const* data,
+        size_t size,
+        BitwiseAndDotProductResult* results) {
+    const __m256i lookup = get_lookup_256();
+    const __m256i low_mask = _mm256_set1_epi8(0x0f);
+    const __m256i zero = _mm256_setzero_si256();
+
+    auto pop_bytes = [&](__m256i v) -> __m256i {
+        const __m256i lo = _mm256_and_si256(v, low_mask);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
+        return _mm256_add_epi8(
+                _mm256_shuffle_epi8(lookup, lo),
+                _mm256_shuffle_epi8(lookup, hi));
+    };
+
+    uint64_t dots[4] = {0, 0, 0, 0};
+    uint64_t pops[4] = {0, 0, 0, 0};
+    size_t offset = 0;
+    if (offset + 32 <= size) {
+        __m256i acc[4] = {zero, zero, zero, zero};
+        __m256i pacc[4] = {zero, zero, zero, zero};
+        for (; offset + 32 <= size; offset += 32) {
+            const __m256i q3 =
+                    _mm256_loadu_si256((const __m256i*)(query + 3 * size + offset));
+            const __m256i q2 =
+                    _mm256_loadu_si256((const __m256i*)(query + 2 * size + offset));
+            const __m256i q1 =
+                    _mm256_loadu_si256((const __m256i*)(query + 1 * size + offset));
+            const __m256i q0 =
+                    _mm256_loadu_si256((const __m256i*)(query + 0 * size + offset));
+            for (int i = 0; i < 4; ++i) {
+                const __m256i vx =
+                        _mm256_loadu_si256((const __m256i*)(data[i] + offset));
+                pacc[i] = _mm256_add_epi64(
+                        pacc[i], _mm256_sad_epu8(zero, pop_bytes(vx)));
+                __m256i acc8 = pop_bytes(_mm256_and_si256(q3, vx));
+                acc8 = _mm256_add_epi8(
+                        _mm256_add_epi8(acc8, acc8),
+                        pop_bytes(_mm256_and_si256(q2, vx)));
+                acc8 = _mm256_add_epi8(
+                        _mm256_add_epi8(acc8, acc8),
+                        pop_bytes(_mm256_and_si256(q1, vx)));
+                acc8 = _mm256_add_epi8(
+                        _mm256_add_epi8(acc8, acc8),
+                        pop_bytes(_mm256_and_si256(q0, vx)));
+                acc[i] = _mm256_add_epi64(acc[i], _mm256_sad_epu8(zero, acc8));
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            dots[i] += reduce_add_256(acc[i]);
+            pops[i] += reduce_add_256(pacc[i]);
+        }
+    }
+    for (; offset + 8 <= size; offset += 8) {
+        uint64_t q0, q1, q2, q3;
+        std::memcpy(&q0, query + 0 * size + offset, sizeof(uint64_t));
+        std::memcpy(&q1, query + 1 * size + offset, sizeof(uint64_t));
+        std::memcpy(&q2, query + 2 * size + offset, sizeof(uint64_t));
+        std::memcpy(&q3, query + 3 * size + offset, sizeof(uint64_t));
+        for (int i = 0; i < 4; ++i) {
+            uint64_t xv;
+            std::memcpy(&xv, data[i] + offset, sizeof(uint64_t));
+            pops[i] += popcount64(xv);
+            dots[i] += popcount64(q0 & xv) + (popcount64(q1 & xv) << 1) +
+                    (popcount64(q2 & xv) << 2) + (popcount64(q3 & xv) << 3);
+        }
+    }
+    for (; offset < size; ++offset) {
+        const uint32_t q0 = query[0 * size + offset];
+        const uint32_t q1 = query[1 * size + offset];
+        const uint32_t q2 = query[2 * size + offset];
+        const uint32_t q3 = query[3 * size + offset];
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t xv = data[i][offset];
+            pops[i] += popcount32(xv);
+            dots[i] += popcount32(q0 & xv) + (popcount32(q1 & xv) << 1) +
+                    (popcount32(q2 & xv) << 2) + (popcount32(q3 & xv) << 3);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        results[i] = {dots[i], pops[i]};
+    }
+}
+
+template <>
 uint64_t bitwise_xor_dot_product<SIMDLevel::AVX2>(
         const uint8_t* query,
         const uint8_t* data,
@@ -552,29 +734,53 @@ inline float ip_bitplane_avx2(
         size_t d,
         size_t ex_bits,
         float cb) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
     const __m256i bit_pos = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
     const __m256i zero = _mm256_setzero_si256();
     const __m256 v_cb = _mm256_set1_ps(cb);
     const BitplaneTablesAVX2 tables(ex_bits);
+    const __m256 v_cb_sw = _mm256_add_ps(v_cb, tables.sign_weight);
 
     size_t i = 0;
+    for (; i + 16 <= d; i += 16) {
+        __m256i sb_cmp0 = _mm256_cmpgt_epi32(
+                _mm256_and_si256(_mm256_set1_epi32(sign_bits[i / 8]), bit_pos),
+                zero);
+        __m256i sb_cmp1 = _mm256_cmpgt_epi32(
+                _mm256_and_si256(
+                        _mm256_set1_epi32(sign_bits[i / 8 + 1]), bit_pos),
+                zero);
+        __m256 base0 =
+                _mm256_blendv_ps(v_cb, v_cb_sw, _mm256_castsi256_ps(sb_cmp0));
+        __m256 base1 =
+                _mm256_blendv_ps(v_cb, v_cb_sw, _mm256_castsi256_ps(sb_cmp1));
+
+        uint64_t ex0 = 0, ex1 = 0;
+        memcpy(&ex0, ex_code + (i / 8) * ex_bits, sizeof(uint64_t));
+        memcpy(&ex1, ex_code + ((i / 8) + 1) * ex_bits, sizeof(uint64_t));
+        __m256 recon0 = add_bitplanes_avx2(base0, ex0, tables);
+        __m256 recon1 = add_bitplanes_avx2(base1, ex1, tables);
+
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(rotated_q + i), recon0, acc0);
+        acc1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(rotated_q + i + 8), recon1, acc1);
+    }
     for (; i + 8 <= d; i += 8) {
         __m256i sb_cmp = _mm256_cmpgt_epi32(
                 _mm256_and_si256(_mm256_set1_epi32(sign_bits[i / 8]), bit_pos),
                 zero);
-        __m256 recon =
-                _mm256_and_ps(_mm256_castsi256_ps(sb_cmp), tables.sign_weight);
+        __m256 base =
+                _mm256_blendv_ps(v_cb, v_cb_sw, _mm256_castsi256_ps(sb_cmp));
 
         uint64_t ex64 = 0;
         memcpy(&ex64, ex_code + (i / 8) * ex_bits, sizeof(uint64_t));
-        recon = add_bitplanes_avx2(recon, ex64, tables);
+        __m256 recon = add_bitplanes_avx2(base, ex64, tables);
 
-        __m256 rq = _mm256_loadu_ps(rotated_q + i);
-        acc = _mm256_fmadd_ps(rq, _mm256_add_ps(recon, v_cb), acc);
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(rotated_q + i), recon, acc0);
     }
 
-    float result = hsum_avx2(acc);
+    float result = hsum_avx2(_mm256_add_ps(acc0, acc1));
     result += ip_scalar(sign_bits, ex_code, rotated_q, i, d, ex_bits, cb);
     return result;
 }
