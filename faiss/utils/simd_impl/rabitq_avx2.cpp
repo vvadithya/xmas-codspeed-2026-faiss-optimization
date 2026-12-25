@@ -606,6 +606,207 @@ void rabitq_fs_minmax_span<SIMDLevel::AVX2>(
 }
 
 template <>
+void quantize_and_minmax_span_fs<SIMDLevel::AVX2>(
+        const float* rq,
+        size_t d,
+        size_t M,
+        float v_min,
+        float inv_delta,
+        uint8_t max_code,
+        float c1,
+        float c2,
+        uint8_t* rqq,
+        size_t& sum_qq,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    const __m256 inv_delta_vec = _mm256_set1_ps(inv_delta);
+    const __m256 v_min_inv = _mm256_set1_ps(v_min * inv_delta);
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 max_code_ps = _mm256_set1_ps(static_cast<float>(max_code));
+    const __m256 vc1 = _mm256_set1_ps(c1);
+    const __m256 vc2 = _mm256_set1_ps(c2);
+    const __m256i v_abs_mask = _mm256_set1_epi32(0x7fffffff);
+
+    __m256i v_sum = _mm256_setzero_si256();
+    __m256 v_b = _mm256_setzero_ps();
+    __m256 v_span = _mm256_setzero_ps();
+    __m256 v_max_span =
+            _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+
+    const size_t full_M = d / 4;
+    const size_t d8 = (full_M / 2) * 8;
+    size_t i = 0;
+    for (; i < d8; i += 8) {
+        const __m256 vals = _mm256_loadu_ps(rq + i);
+        __m256 scaled = _mm256_fmsub_ps(vals, inv_delta_vec, v_min_inv);
+        scaled = _mm256_min_ps(_mm256_max_ps(scaled, v_zero), max_code_ps);
+        const __m256i rounded = round_nonnegative_ps_to_i32(scaled);
+        v_sum = _mm256_add_epi32(v_sum, rounded);
+        store_i32_as_u8_8(rounded, rqq + i);
+
+        const __m256 f8 = _mm256_cvtepi32_ps(rounded);
+        const __m256 v = _mm256_fmadd_ps(vc1, f8, vc2);
+        v_b = _mm256_add_ps(v_b, _mm256_min_ps(v_zero, v));
+        const __m256 av = _mm256_castsi256_ps(
+                _mm256_and_si256(_mm256_castps_si256(v), v_abs_mask));
+        v_span = _mm256_add_ps(v_span, av);
+        const __m256 s2 = _mm256_add_ps(
+                av, _mm256_shuffle_ps(av, av, _MM_SHUFFLE(1, 0, 3, 2)));
+        const __m256 s4 = _mm256_add_ps(
+                s2, _mm256_shuffle_ps(s2, s2, _MM_SHUFFLE(2, 3, 0, 1)));
+        v_max_span = _mm256_max_ps(v_max_span, s4);
+    }
+
+    alignas(32) int32_t sum_lanes[8];
+    alignas(32) float b_lanes[8], sp_lanes[8], mx_lanes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(sum_lanes), v_sum);
+    _mm256_store_ps(b_lanes, v_b);
+    _mm256_store_ps(sp_lanes, v_span);
+    _mm256_store_ps(mx_lanes, v_max_span);
+    size_t sq = 0;
+    float b_j = 0.0f, span_j = 0.0f;
+    float max_sp = -std::numeric_limits<float>::infinity();
+    for (int l = 0; l < 8; ++l) {
+        sq += static_cast<size_t>(sum_lanes[l]);
+        b_j += b_lanes[l];
+        span_j += sp_lanes[l];
+        if (mx_lanes[l] > max_sp) {
+            max_sp = mx_lanes[l];
+        }
+    }
+
+    for (size_t k = i; k < d; ++k) {
+        float sc = (rq[k] - v_min) * inv_delta;
+        if (sc < 0.0f) {
+            sc = 0.0f;
+        } else if (sc > static_cast<float>(max_code)) {
+            sc = static_cast<float>(max_code);
+        }
+        uint8_t qv = static_cast<uint8_t>(static_cast<int>(sc + 0.5f));
+        rqq[k] = qv;
+        sq += qv;
+    }
+    for (size_t m = i / 4; m < M; ++m) {
+        const size_t ds = m * 4;
+        float mn = 0.0f;
+        float sp = 0.0f;
+        for (size_t k = 0; k < 4 && ds + k < d; ++k) {
+            const float vk = c1 * rqq[ds + k] + c2;
+            mn += std::min(0.0f, vk);
+            sp += std::abs(vk);
+        }
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+
+    sum_qq = sq;
+    b_out = b_j;
+    span_out = span_j;
+    max_span_out = max_sp;
+}
+
+template <>
+void quantize_and_rearrange_q4<SIMDLevel::AVX2>(
+        const float* rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* rearranged_out,
+        size_t& sum_qq) {
+    const size_t offset = (d + 7) / 8;
+    const __m256 inv_delta_vec = _mm256_set1_ps(inv_delta);
+    const __m256 v_min_inv = _mm256_set1_ps(v_min * inv_delta);
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 max_code_ps = _mm256_set1_ps(15.0f);
+    const __m256i shuf_u8 = _mm256_setr_epi8(
+            0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+
+    __m256i v_sum = _mm256_setzero_si256();
+    size_t i = 0;
+    for (; i + 32 <= d; i += 32) {
+        auto quant8_to_u64 = [&](size_t off) -> uint64_t {
+            __m256 sc = _mm256_fmsub_ps(
+                    _mm256_loadu_ps(rq + off), inv_delta_vec, v_min_inv);
+            sc = _mm256_min_ps(_mm256_max_ps(sc, v_zero), max_code_ps);
+            __m256i r = round_nonnegative_ps_to_i32(sc);
+            v_sum = _mm256_add_epi32(v_sum, r);
+            __m256i b = _mm256_shuffle_epi8(r, shuf_u8);
+            uint32_t lo = static_cast<uint32_t>(
+                    _mm_cvtsi128_si32(_mm256_castsi256_si128(b)));
+            uint32_t hi = static_cast<uint32_t>(
+                    _mm_cvtsi128_si32(_mm256_extracti128_si256(b, 1)));
+            return static_cast<uint64_t>(lo) |
+                    (static_cast<uint64_t>(hi) << 32);
+        };
+        uint64_t w0 = quant8_to_u64(i + 0);
+        uint64_t w1 = quant8_to_u64(i + 8);
+        uint64_t w2 = quant8_to_u64(i + 16);
+        uint64_t w3 = quant8_to_u64(i + 24);
+        __m256i vals = _mm256_set_epi64x(
+                static_cast<long long>(w3),
+                static_cast<long long>(w2),
+                static_cast<long long>(w1),
+                static_cast<long long>(w0));
+        const size_t boff = i >> 3;
+        uint32_t p0 = static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_slli_epi16(vals, 7)));
+        uint32_t p1 = static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_slli_epi16(vals, 6)));
+        uint32_t p2 = static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_slli_epi16(vals, 5)));
+        uint32_t p3 = static_cast<uint32_t>(
+                _mm256_movemask_epi8(_mm256_slli_epi16(vals, 4)));
+        std::memcpy(rearranged_out + 0 * offset + boff, &p0, 4);
+        std::memcpy(rearranged_out + 1 * offset + boff, &p1, 4);
+        std::memcpy(rearranged_out + 2 * offset + boff, &p2, 4);
+        std::memcpy(rearranged_out + 3 * offset + boff, &p3, 4);
+    }
+
+    alignas(32) int32_t sum_lanes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(sum_lanes), v_sum);
+    size_t sq = 0;
+    for (int l = 0; l < 8; ++l) {
+        sq += static_cast<size_t>(sum_lanes[l]);
+    }
+    if (i < d) {
+        const size_t rem_bytes = offset - (i >> 3);
+        for (size_t bp = 0; bp < 4; ++bp) {
+            std::memset(rearranged_out + bp * offset + (i >> 3), 0, rem_bytes);
+        }
+        for (; i < d; ++i) {
+            float sc = (rq[i] - v_min) * inv_delta;
+            if (sc < 0.0f) {
+                sc = 0.0f;
+            } else if (sc > 15.0f) {
+                sc = 15.0f;
+            }
+            uint8_t qv = static_cast<uint8_t>(static_cast<int>(sc + 0.5f));
+            sq += qv;
+            const size_t bi = i >> 3;
+            const uint8_t bit = static_cast<uint8_t>(1u << (i & 7));
+            if (qv & 1u) {
+                rearranged_out[0 * offset + bi] |= bit;
+            }
+            if (qv & 2u) {
+                rearranged_out[1 * offset + bi] |= bit;
+            }
+            if (qv & 4u) {
+                rearranged_out[2 * offset + bi] |= bit;
+            }
+            if (qv & 8u) {
+                rearranged_out[3 * offset + bi] |= bit;
+            }
+        }
+    }
+    sum_qq = sq;
+}
+
+template <>
 int rabitq_fs_eval_32_l2<SIMDLevel::AVX2>(
         const uint16_t* d32tab,
         const uint8_t* aux_base,

@@ -582,6 +582,22 @@ void compute_code_dot_lut_batch_16_avx512(
         size_t packed_size,
         float dots[16]);
 
+void compute_4bit_dots_8x3_avx512(
+        const float* q0,
+        const float* q1,
+        const float* q2,
+        const float* q3,
+        const float* q4,
+        const float* q5,
+        const float* q6,
+        const float* q7,
+        const uint8_t* c0,
+        const uint8_t* c1,
+        const uint8_t* c2,
+        const float* scalar_centroids,
+        size_t d,
+        float out[24]);
+
 void compute_4bit_dots_8x2_avx512(
         const float* q0,
         const float* q1,
@@ -987,6 +1003,27 @@ void scan_4bit_multi_query(
                 const float* q6 = dot_queries + (qi + 6) * d;
                 const float* q7 = dot_queries + (qi + 7) * d;
                 size_t j = 0;
+                for (; j + 3 <= list_size; j += 3) {
+                    const uint8_t* c0 = codes + (j + 0) * code_size;
+                    const uint8_t* c1 = codes + (j + 1) * code_size;
+                    const uint8_t* c2 = codes + (j + 2) * code_size;
+                    float dots[24];
+                    eden_distance::compute_4bit_dots_8x3_avx512(
+                            q0, q1, q2, q3, q4, q5, q6, q7, c0, c1, c2,
+                            scalar_centroids, d, dots);
+                    const auto* f0 = reinterpret_cast<const EDENCodeFactors*>(
+                            c0 + packed_size);
+                    const auto* f1 = reinterpret_cast<const EDENCodeFactors*>(
+                            c1 + packed_size);
+                    const auto* f2 = reinterpret_cast<const EDENCodeFactors*>(
+                            c2 + packed_size);
+                    idx_t id0 = ids[j + 0], id1 = ids[j + 1], id2 = ids[j + 2];
+                    for (size_t q = 0; q < 8; ++q) {
+                        eval_push(qi + q, f0, dots[q * 3 + 0], id0);
+                        eval_push(qi + q, f1, dots[q * 3 + 1], id1);
+                        eval_push(qi + q, f2, dots[q * 3 + 2], id2);
+                    }
+                }
                 for (; j + 2 <= list_size; j += 2) {
                     const uint8_t* c0 = codes + (j + 0) * code_size;
                     const uint8_t* c1 = codes + (j + 1) * code_size;

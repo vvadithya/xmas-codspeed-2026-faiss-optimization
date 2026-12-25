@@ -338,6 +338,133 @@ void rabitq_fs_minmax_span<SIMDLevel::AVX512>(
         float& span_out,
         float& max_span_out);
 
+/// Fused single-pass non-centered RaBitQFastScan query quantization + subset-sum
+/// min/span computation (reads rq[0..d-1] once, writes rqq[0..d-1], returns
+/// sum_qq, b_out, span_out, and max_span_out).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void quantize_and_minmax_span_fs(
+        const float* rq,
+        size_t d,
+        size_t M,
+        float v_min,
+        float inv_delta,
+        uint8_t max_code,
+        float c1,
+        float c2,
+        uint8_t* rqq,
+        size_t& sum_qq,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    size_t sq = 0;
+    const float max_f = static_cast<float>(max_code);
+    for (size_t i = 0; i < d; ++i) {
+        float sc = (rq[i] - v_min) * inv_delta;
+        if (sc < 0.0f) {
+            sc = 0.0f;
+        } else if (sc > max_f) {
+            sc = max_f;
+        }
+        uint8_t qv = static_cast<uint8_t>(static_cast<int>(sc + 0.5f));
+        rqq[i] = qv;
+        sq += qv;
+    }
+    sum_qq = sq;
+    rabitq_fs_minmax_span<SL>(
+            rqq, d, M, c1, c2, b_out, span_out, max_span_out);
+}
+
+template <>
+void quantize_and_minmax_span_fs<SIMDLevel::AVX2>(
+        const float* rq,
+        size_t d,
+        size_t M,
+        float v_min,
+        float inv_delta,
+        uint8_t max_code,
+        float c1,
+        float c2,
+        uint8_t* rqq,
+        size_t& sum_qq,
+        float& b_out,
+        float& span_out,
+        float& max_span_out);
+
+template <>
+void quantize_and_minmax_span_fs<SIMDLevel::AVX512>(
+        const float* rq,
+        size_t d,
+        size_t M,
+        float v_min,
+        float inv_delta,
+        uint8_t max_code,
+        float c1,
+        float c2,
+        uint8_t* rqq,
+        size_t& sum_qq,
+        float& b_out,
+        float& span_out,
+        float& max_span_out);
+
+/// Fused single-pass non-centered qb==4 RaBitQ quantization + bitplane
+/// rearrangement (reads rq[0..d-1] once, writes 4 bitplanes directly into
+/// rearranged_out[4 * ((d+7)/8)] without intermediate rqq buffer).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void quantize_and_rearrange_q4(
+        const float* rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* rearranged_out,
+        size_t& sum_qq) {
+    const size_t offset = (d + 7) / 8;
+    std::memset(rearranged_out, 0, offset * 4);
+    size_t acc = 0;
+    for (size_t i = 0; i < d; ++i) {
+        float scaled = (rq[i] - v_min) * inv_delta;
+        if (scaled < 0.0f) {
+            scaled = 0.0f;
+        } else if (scaled > 15.0f) {
+            scaled = 15.0f;
+        }
+        uint8_t qv = static_cast<uint8_t>(static_cast<int>(scaled + 0.5f));
+        acc += qv;
+        const size_t bi = i >> 3;
+        const uint8_t bit = static_cast<uint8_t>(1u << (i & 7));
+        if (qv & 1u) {
+            rearranged_out[0 * offset + bi] |= bit;
+        }
+        if (qv & 2u) {
+            rearranged_out[1 * offset + bi] |= bit;
+        }
+        if (qv & 4u) {
+            rearranged_out[2 * offset + bi] |= bit;
+        }
+        if (qv & 8u) {
+            rearranged_out[3 * offset + bi] |= bit;
+        }
+    }
+    sum_qq = acc;
+}
+
+template <>
+void quantize_and_rearrange_q4<SIMDLevel::AVX2>(
+        const float* rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* rearranged_out,
+        size_t& sum_qq);
+
+template <>
+void quantize_and_rearrange_q4<SIMDLevel::AVX512>(
+        const float* rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* rearranged_out,
+        size_t& sum_qq);
+
 /// Evaluate up to 32 1-bit RaBitQFastScan L2 distances from uint16 FastScan
 /// sums and packed SignBitFactors ({or_minus_c_l2sqr, dp_multiplier}),
 /// returning only lanes strictly below `thresh`.

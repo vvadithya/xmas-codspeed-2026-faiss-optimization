@@ -8,6 +8,7 @@
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFRaBitQFastScan.h>
 
+#include <omp.h>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -632,15 +633,30 @@ void IndexIVFRaBitQFastScan::compute_LUT_uint8(
         const uint8_t max_code = static_cast<uint8_t>((1u << used_qb) - 1u);
         const bool is_ip = (metric_type == MetricType::METRIC_INNER_PRODUCT);
         const bool is_multibit = (rabitq.nb_bits > 1);
-#pragma omp parallel if (n > 1)
+#pragma omp parallel if (n > 1 && !omp_in_parallel())
         {
-            std::vector<float> rotated_q(d_sz);
-            std::vector<float> centroid_buf(d_sz);
-            std::vector<uint8_t> probe_rqq(cur_nprobe * d_sz);
-            std::vector<float> probe_c1(cur_nprobe);
-            std::vector<float> probe_c2(cur_nprobe);
-            std::vector<float> probe_b(cur_nprobe);
-            std::vector<float> probe_span(cur_nprobe);
+            static thread_local std::vector<float> rotated_q;
+            static thread_local std::vector<float> centroid_buf;
+            static thread_local std::vector<uint8_t> probe_rqq;
+            static thread_local std::vector<float> probe_c1;
+            static thread_local std::vector<float> probe_c2;
+            static thread_local std::vector<float> probe_b;
+            static thread_local std::vector<float> probe_span;
+            if (rotated_q.size() < d_sz) {
+                rotated_q.resize(d_sz);
+            }
+            if (centroid_buf.size() < d_sz) {
+                centroid_buf.resize(d_sz);
+            }
+            if (probe_rqq.size() < cur_nprobe * d_sz) {
+                probe_rqq.resize(cur_nprobe * d_sz);
+            }
+            if (probe_c1.size() < cur_nprobe) {
+                probe_c1.resize(cur_nprobe);
+                probe_c2.resize(cur_nprobe);
+                probe_b.resize(cur_nprobe);
+                probe_span.resize(cur_nprobe);
+            }
 
             with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
                     [&]<SIMDLevel SL>() {
@@ -686,24 +702,39 @@ void IndexIVFRaBitQFastScan::compute_LUT_uint8(
                                             probe_rqq.data() + j * d_sz;
                                     const float delta =
                                             (v_max - v_min) / max_code;
+                                    const float c1 = 2.0f * delta * inv_d_sqrt;
+                                    const float c2 = 2.0f * v_min * inv_d_sqrt;
                                     size_t sum_qq = 0;
-                                    int64_t dummy_sum2 = 0;
+                                    float b_j = 0.0f;
+                                    float span_j = 0.0f;
+                                    float max_sp_j = -HUGE_VAL;
                                     if (delta <= 0.0f) {
                                         std::memset(rqq_j, 0, d_sz);
+                                        rabitq::rabitq_fs_minmax_span<SL>(
+                                                rqq_j,
+                                                d_sz,
+                                                M,
+                                                c1,
+                                                c2,
+                                                b_j,
+                                                span_j,
+                                                max_sp_j);
                                     } else {
-                                        rabitq::quantize_query_values<SL>(
+                                        rabitq::quantize_and_minmax_span_fs<SL>(
                                                 rotated_q.data(),
                                                 d_sz,
+                                                M,
                                                 v_min,
                                                 1.0f / delta,
                                                 max_code,
-                                                false,
+                                                c1,
+                                                c2,
                                                 rqq_j,
                                                 sum_qq,
-                                                dummy_sum2);
+                                                b_j,
+                                                span_j,
+                                                max_sp_j);
                                     }
-                                    const float c1 = 2.0f * delta * inv_d_sqrt;
-                                    const float c2 = 2.0f * v_min * inv_d_sqrt;
                                     const float c34 = inv_d_sqrt *
                                             (delta * sum_qq + d_sz * v_min);
                                     probe_c1[j] = c1;
@@ -731,24 +762,12 @@ void IndexIVFRaBitQFastScan::compute_LUT_uint8(
                                                 : 0.0f;
                                         if (is_multibit &&
                                             context.rotated_q == nullptr) {
-                                            qf.rotated_q = rotated_q;
+                                            qf.rotated_q.assign(
+                                                    rotated_q.data(),
+                                                    rotated_q.data() + d_sz);
                                         }
                                     }
 
-                                    // Vectorized closed-form min & span of
-                                    // 4-dim subset-sum LUTs (AVX-512 / AVX2).
-                                    float b_j = 0.0f;
-                                    float span_j = 0.0f;
-                                    float max_sp_j = -HUGE_VAL;
-                                    rabitq::rabitq_fs_minmax_span<SL>(
-                                            rqq_j,
-                                            d_sz,
-                                            M,
-                                            c1,
-                                            c2,
-                                            b_j,
-                                            span_j,
-                                            max_sp_j);
                                     if (max_sp_j > glob_max_span) {
                                         glob_max_span = max_sp_j;
                                     }
