@@ -766,6 +766,69 @@ int rabitq_fs_eval_32_l2<SIMDLevel::AVX512>(
 }
 
 template <>
+void rabitq_fs_minmax_span<SIMDLevel::AVX512>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    const __m512 vc1 = _mm512_set1_ps(c1);
+    const __m512 vc2 = _mm512_set1_ps(c2);
+    const __m512 v_zero = _mm512_setzero_ps();
+    const __m512i v_abs_mask = _mm512_set1_epi32(0x7fffffff);
+    __m512 v_b = _mm512_setzero_ps();
+    __m512 v_span = _mm512_setzero_ps();
+    __m512 v_max_span =
+            _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+
+    const size_t full_M = d / 4;
+    const size_t d16 = (full_M / 4) * 16;
+    size_t i = 0;
+    for (; i < d16; i += 16) {
+        const __m128i b16 =
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(rqq + i));
+        const __m512 f16 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(b16));
+        const __m512 v = _mm512_fmadd_ps(vc1, f16, vc2);
+        v_b = _mm512_add_ps(v_b, _mm512_min_ps(v_zero, v));
+        const __m512 av = _mm512_castsi512_ps(
+                _mm512_and_si512(_mm512_castps_si512(v), v_abs_mask));
+        v_span = _mm512_add_ps(v_span, av);
+        const __m512 s2 = _mm512_add_ps(
+                av, _mm512_shuffle_ps(av, av, _MM_SHUFFLE(1, 0, 3, 2)));
+        const __m512 s4 = _mm512_add_ps(
+                s2, _mm512_shuffle_ps(s2, s2, _MM_SHUFFLE(2, 3, 0, 1)));
+        v_max_span = _mm512_max_ps(v_max_span, s4);
+    }
+
+    float b_j = _mm512_reduce_add_ps(v_b);
+    float span_j = _mm512_reduce_add_ps(v_span);
+    float max_sp = _mm512_reduce_max_ps(v_max_span);
+
+    for (size_t m = i / 4; m < M; ++m) {
+        const size_t ds = m * 4;
+        float mn = 0.0f;
+        float sp = 0.0f;
+        for (size_t k = 0; k < 4 && ds + k < d; ++k) {
+            const float vk = c1 * rqq[ds + k] + c2;
+            mn += std::min(0.0f, vk);
+            sp += std::abs(vk);
+        }
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+
+    b_out = b_j;
+    span_out = span_j;
+    max_span_out = max_sp;
+}
+
+template <>
 uint64_t bitwise_xor_dot_product<SIMDLevel::AVX512>(
         const uint8_t* query,
         const uint8_t* data,

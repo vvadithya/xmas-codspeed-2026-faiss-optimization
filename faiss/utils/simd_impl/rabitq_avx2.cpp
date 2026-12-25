@@ -535,6 +535,77 @@ void rabitq_fs_build_lut_u8<SIMDLevel::AVX2>(
 }
 
 template <>
+void rabitq_fs_minmax_span<SIMDLevel::AVX2>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    const __m256 vc1 = _mm256_set1_ps(c1);
+    const __m256 vc2 = _mm256_set1_ps(c2);
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_sign = _mm256_set1_ps(-0.0f);
+    __m256 v_b = _mm256_setzero_ps();
+    __m256 v_span = _mm256_setzero_ps();
+    __m256 v_max_span =
+            _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+
+    const size_t full_M = d / 4;
+    const size_t d8 = (full_M / 2) * 8;
+    size_t i = 0;
+    for (; i < d8; i += 8) {
+        const __m128i b8 =
+                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(rqq + i));
+        const __m256 f8 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b8));
+        const __m256 v = _mm256_fmadd_ps(vc1, f8, vc2);
+        v_b = _mm256_add_ps(v_b, _mm256_min_ps(v_zero, v));
+        const __m256 av = _mm256_andnot_ps(v_sign, v);
+        v_span = _mm256_add_ps(v_span, av);
+        const __m256 s2 = _mm256_add_ps(
+                av, _mm256_shuffle_ps(av, av, _MM_SHUFFLE(1, 0, 3, 2)));
+        const __m256 s4 = _mm256_add_ps(
+                s2, _mm256_shuffle_ps(s2, s2, _MM_SHUFFLE(2, 3, 0, 1)));
+        v_max_span = _mm256_max_ps(v_max_span, s4);
+    }
+
+    auto hsum256 = [](__m256 v) -> float {
+        __m128 lo = _mm256_castps256_ps128(v);
+        __m128 hi = _mm256_extractf128_ps(v, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        return _mm_cvtss_f32(s);
+    };
+
+    float b_j = hsum256(v_b);
+    float span_j = hsum256(v_span);
+    float max_sp = reduce_max_256(v_max_span);
+
+    for (size_t m = i / 4; m < M; ++m) {
+        const size_t ds = m * 4;
+        float mn = 0.0f;
+        float sp = 0.0f;
+        for (size_t k = 0; k < 4 && ds + k < d; ++k) {
+            const float vk = c1 * rqq[ds + k] + c2;
+            mn += std::min(0.0f, vk);
+            sp += std::abs(vk);
+        }
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+
+    b_out = b_j;
+    span_out = span_j;
+    max_span_out = max_sp;
+}
+
+template <>
 int rabitq_fs_eval_32_l2<SIMDLevel::AVX2>(
         const uint16_t* d32tab,
         const uint8_t* aux_base,

@@ -264,6 +264,80 @@ void rabitq_fs_build_lut_u8<SIMDLevel::AVX512>(
         float a,
         uint8_t* out);
 
+/// Compute closed-form RaBitQ FastScan subset-sum bias, total span, and max
+/// 4-dim subquantizer span directly from quantized query bytes `rqq[0..d-1]`.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void rabitq_fs_minmax_span(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    float b_j = 0.0f;
+    float span_j = 0.0f;
+    float max_sp = -std::numeric_limits<float>::infinity();
+    const size_t full_M = d / 4;
+    for (size_t m = 0; m < full_M; ++m) {
+        const uint8_t* rp = rqq + m * 4;
+        const float v0 = c1 * rp[0] + c2;
+        const float v1 = c1 * rp[1] + c2;
+        const float v2 = c1 * rp[2] + c2;
+        const float v3 = c1 * rp[3] + c2;
+        const float mn = std::min(0.0f, v0) + std::min(0.0f, v1) +
+                std::min(0.0f, v2) + std::min(0.0f, v3);
+        const float sp =
+                std::abs(v0) + std::abs(v1) + std::abs(v2) + std::abs(v3);
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+    for (size_t m = full_M; m < M; ++m) {
+        const size_t ds = m * 4;
+        float mn = 0.0f;
+        float sp = 0.0f;
+        for (size_t k = 0; k < 4 && ds + k < d; ++k) {
+            const float vk = c1 * rqq[ds + k] + c2;
+            mn += std::min(0.0f, vk);
+            sp += std::abs(vk);
+        }
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+    b_out = b_j;
+    span_out = span_j;
+    max_span_out = max_sp;
+}
+
+template <>
+void rabitq_fs_minmax_span<SIMDLevel::AVX2>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out);
+
+template <>
+void rabitq_fs_minmax_span<SIMDLevel::AVX512>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out);
+
 /// Evaluate up to 32 1-bit RaBitQFastScan L2 distances from uint16 FastScan
 /// sums and packed SignBitFactors ({or_minus_c_l2sqr, dp_multiplier}),
 /// returning only lanes strictly below `thresh`.
