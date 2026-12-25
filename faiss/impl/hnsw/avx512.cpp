@@ -159,4 +159,58 @@ void hnsw_flat_add_l2_impl<SIMDLevel::AVX512>(
             verbose);
 }
 
+template <>
+void hnsw_flat_search_impl<SIMDLevel::AVX512, true>(
+        const HNSW& hnsw,
+        const float* xb,
+        size_t ntotal,
+        size_t d,
+        idx_t n,
+        const float* x,
+        idx_t k,
+        float* distances,
+        idx_t* labels,
+        int efSearch,
+        bool do_dis_check) {
+    hnsw_flat_detail::hnsw_flat_search_core<SIMDLevel::AVX512, true>(
+            hnsw,
+            xb,
+            ntotal,
+            d,
+            n,
+            x,
+            k,
+            distances,
+            labels,
+            efSearch,
+            do_dis_check);
+}
+
+template <>
+void hnsw_flat_search_impl<SIMDLevel::AVX512, false>(
+        const HNSW& hnsw,
+        const float* xb,
+        size_t ntotal,
+        size_t d,
+        idx_t n,
+        const float* x,
+        idx_t k,
+        float* distances,
+        idx_t* labels,
+        int efSearch,
+        bool do_dis_check) {
+    hnsw_flat_detail::hnsw_flat_search_core<SIMDLevel::AVX512, false>(
+            hnsw,
+            xb,
+            ntotal,
+            d,
+            n,
+            x,
+            k,
+            distances,
+            labels,
+            efSearch,
+            do_dis_check);
+}
+
 } // namespace faiss

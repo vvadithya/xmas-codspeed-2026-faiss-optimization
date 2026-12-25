@@ -1214,6 +1214,47 @@ bool try_hnsw_flat_search_fast(
         return false;
     }
     const float* xb = flat->get_xb();
+    bool dispatched = false;
+    if (flat->metric_type == METRIC_L2) {
+        with_simd_level([&]<SIMDLevel SL>() {
+            if constexpr (SL == SIMDLevel::AVX512 || SL == SIMDLevel::AVX2) {
+                hnsw_flat_search_impl<SL, true>(
+                        hnsw,
+                        xb,
+                        static_cast<size_t>(index->ntotal),
+                        static_cast<size_t>(index->d),
+                        n,
+                        x,
+                        k,
+                        distances,
+                        labels,
+                        efSearch,
+                        do_dis_check);
+                dispatched = true;
+            }
+        });
+    } else {
+        with_simd_level([&]<SIMDLevel SL>() {
+            if constexpr (SL == SIMDLevel::AVX512 || SL == SIMDLevel::AVX2) {
+                hnsw_flat_search_impl<SL, false>(
+                        hnsw,
+                        xb,
+                        static_cast<size_t>(index->ntotal),
+                        static_cast<size_t>(index->d),
+                        n,
+                        x,
+                        k,
+                        distances,
+                        labels,
+                        efSearch,
+                        do_dis_check);
+                dispatched = true;
+            }
+        });
+    }
+    if (dispatched) {
+        return true;
+    }
     if (flat->metric_type == METRIC_L2) {
         with_simd_level_with_sve([&]<SIMDLevel SL>() {
             hnsw_flat_search_amac_impl<SL, true>(
