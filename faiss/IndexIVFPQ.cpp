@@ -7,6 +7,7 @@
 
 // -*- c++ -*-
 
+#include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFPQ.h>
 
 #include <cinttypes>
@@ -583,10 +584,20 @@ void IndexIVFPQ::search(
             new float[static_cast<size_t>(n) * cur_nprobe]);
 
     double t0 = getmillisecs();
-    // Stage 1: Parallel sliced coarse quantization inside OpenMP with small
-    // dynamic chunks so threads finish together without stragglers or OpenBLAS
-    // pthread contention.
-    {
+    // Stage 1: For small Flat L2 coarse quantizers, run a single-team parallel
+    // micro-GEMM once (1x y_norms, zero OpenBLAS contention).
+    const bool flat_small_l2 = quantizer->metric_type == METRIC_L2 &&
+            quantizer->ntotal >= 256 && quantizer->ntotal <= 4096 && d >= 32 &&
+            dynamic_cast<const IndexFlat*>(quantizer) != nullptr;
+    if (flat_small_l2) {
+        quantizer->search(
+                n,
+                x,
+                cur_nprobe,
+                coarse_dis.get(),
+                idx.get(),
+                params ? params->quantizer_params : nullptr);
+    } else {
         constexpr idx_t kCoarseChunk = 16;
         const idx_t nchunks = (n + kCoarseChunk - 1) / kCoarseChunk;
         std::exception_ptr ex;
@@ -687,7 +698,6 @@ void IndexIVFPQ::search(
                         all_list_bias.data() + list_ofs[l]);
             }
 
-            std::vector<float> q_neg2(d);
             std::vector<float> neg2_tab(M * ksub);
             std::vector<float> local_dis(k);
             std::vector<idx_t> local_ids(k);
@@ -710,10 +720,8 @@ void IndexIVFPQ::search(
                     }
 
                     const float* xq = x + static_cast<size_t>(q) * d;
-                    for (int i = 0; i < d; ++i) {
-                        q_neg2[i] = -2.0f * xq[i];
-                    }
-                    pq.compute_inner_prod_table(q_neg2.data(), neg2_tab.data());
+                    pq_code_distance::pq_compute_neg2_ip_table_impl<SL>(
+                            M, pq.dsub, pq.centroids.data(), xq, neg2_tab.data());
 
                     const idx_t* q_keys =
                             idx.get() + static_cast<size_t>(q) * cur_nprobe;

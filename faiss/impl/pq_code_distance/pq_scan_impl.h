@@ -12,7 +12,13 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
+
+#if defined(__AVX2__) || defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 #include <faiss/impl/pq_code_distance/pq_code_distance-inl.h>
 #include <faiss/utils/Heap.h>
@@ -307,6 +313,89 @@ size_t pq_scan_8bit_with_bias_impl<THE_SIMD_LEVEL>(
         }
     }
     return nheap;
+}
+
+// NOLINTNEXTLINE(facebook-hte-MisplacedTemplateSpecialization,facebook-modularize-issue-check)
+template <>
+void pq_compute_neg2_ip_table_impl<THE_SIMD_LEVEL>(
+        size_t M,
+        size_t dsub,
+        const float* __restrict centroids,
+        const float* __restrict xq,
+        float* __restrict neg2_tab) {
+    constexpr size_t ksub = 256;
+#if defined(__AVX512F__)
+    if (dsub == 8) {
+        const __m512 v_m2 = _mm512_set1_ps(-2.0f);
+        for (size_t m = 0; m < M; ++m) {
+            const __m256 q8 = _mm256_loadu_ps(xq + m * 8);
+            const __m512 q16 = _mm512_mul_ps(
+                    _mm512_insertf32x8(_mm512_castps256_ps512(q8), q8, 1),
+                    v_m2);
+            const float* cm = centroids + m * (ksub * 8);
+            float* out = neg2_tab + m * ksub;
+            for (size_t c = 0; c < ksub; c += 4) {
+                const __m512 p01 =
+                        _mm512_mul_ps(q16, _mm512_loadu_ps(cm + (c + 0) * 8));
+                const __m512 p23 =
+                        _mm512_mul_ps(q16, _mm512_loadu_ps(cm + (c + 2) * 8));
+                const __m256 p0 = _mm512_castps512_ps256(p01);
+                const __m256 p1 = _mm512_extractf32x8_ps(p01, 1);
+                const __m256 p2 = _mm512_castps512_ps256(p23);
+                const __m256 p3 = _mm512_extractf32x8_ps(p23, 1);
+                const __m256 h01 = _mm256_hadd_ps(p0, p1);
+                const __m256 h23 = _mm256_hadd_ps(p2, p3);
+                const __m256 h0123 = _mm256_hadd_ps(h01, h23);
+                const __m128 res = _mm_add_ps(
+                        _mm256_castps256_ps128(h0123),
+                        _mm256_extractf128_ps(h0123, 1));
+                _mm_storeu_ps(out + c, res);
+            }
+        }
+        return;
+    }
+#elif defined(__AVX2__)
+    if (dsub == 8) {
+        const __m256 v_m2 = _mm256_set1_ps(-2.0f);
+        for (size_t m = 0; m < M; ++m) {
+            const __m256 q =
+                    _mm256_mul_ps(_mm256_loadu_ps(xq + m * 8), v_m2);
+            const float* cm = centroids + m * (ksub * 8);
+            float* out = neg2_tab + m * ksub;
+            for (size_t c = 0; c < ksub; c += 4) {
+                const __m256 p0 =
+                        _mm256_mul_ps(q, _mm256_loadu_ps(cm + (c + 0) * 8));
+                const __m256 p1 =
+                        _mm256_mul_ps(q, _mm256_loadu_ps(cm + (c + 1) * 8));
+                const __m256 p2 =
+                        _mm256_mul_ps(q, _mm256_loadu_ps(cm + (c + 2) * 8));
+                const __m256 p3 =
+                        _mm256_mul_ps(q, _mm256_loadu_ps(cm + (c + 3) * 8));
+                const __m256 h01 = _mm256_hadd_ps(p0, p1);
+                const __m256 h23 = _mm256_hadd_ps(p2, p3);
+                const __m256 h0123 = _mm256_hadd_ps(h01, h23);
+                const __m128 res = _mm_add_ps(
+                        _mm256_castps256_ps128(h0123),
+                        _mm256_extractf128_ps(h0123, 1));
+                _mm_storeu_ps(out + c, res);
+            }
+        }
+        return;
+    }
+#endif
+    for (size_t m = 0; m < M; ++m) {
+        const float* xm = xq + m * dsub;
+        const float* cm = centroids + m * (ksub * dsub);
+        float* out = neg2_tab + m * ksub;
+        for (size_t c = 0; c < ksub; ++c) {
+            const float* y = cm + c * dsub;
+            float s = 0.0f;
+            for (size_t j = 0; j < dsub; ++j) {
+                s += xm[j] * y[j];
+            }
+            out[c] = -2.0f * s;
+        }
+    }
 }
 
 } // namespace pq_code_distance

@@ -413,6 +413,14 @@ size_t pq_scan_8bit_with_bias_impl(
         float* heap_dis,
         int64_t* heap_ids);
 
+template <SIMDLevel SL>
+void pq_compute_neg2_ip_table_impl(
+        size_t M,
+        size_t dsub,
+        const float* centroids,
+        const float* xq,
+        float* neg2_tab);
+
 /// Scan all ncodes 8-bit PQ codes, dispatching to the best SIMD level.
 /// max_heap=true for L2 (CMax), false for IP (CMin).
 FAISS_API void pq_scan_8bit(
