@@ -21,6 +21,7 @@
 
 #include <faiss/utils/Heap.h>
 #include <faiss/utils/distances.h>
+#include <faiss/utils/simd_impl/gemm_bf16_inl.h>
 
 namespace faiss {
 
@@ -490,7 +491,182 @@ FAISS_ALWAYS_INLINE void filter_panel_ivf_avx512(
     }
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+FAISS_ALWAYS_INLINE void filter_panel_ivf_bf16_avx512(
+        const float* xq,
+        const float* y,
+        const idx_t* ids,
+        const float* yn_panel,
+        const float* ip_row,
+        size_t d,
+        size_t j0,
+        size_t nr,
+        float xnq,
+        float bf16_margin,
+        InvertedListScanner::MultiQueryHits& hq,
+        bool& heap_built,
+        float& local_thr) {
+    const __m512 vxnq = _mm512_set1_ps(xnq);
+    const __m512 vneg2 = _mm512_set1_ps(-2.0f);
+    const __m512 vmarg = _mm512_set1_ps(bf16_margin);
+    __m512 vtq = _mm512_set1_ps(local_thr);
+
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        __m512 vnsum = _mm512_add_ps(vxnq, _mm512_loadu_ps(yn_panel + c));
+        __m512 vraw = _mm512_fmadd_ps(vneg2, _mm512_load_ps(ip_row + c), vnsum);
+        __m512 vlb = _mm512_fnmadd_ps(vmarg, vnsum, vraw);
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vlb, vtq, _CMP_NGE_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float nsum = xnq + yn_panel[cc];
+            const float lb = nsum - 2.0f * ip_row[cc] - nsum * bf16_margin;
+            if (!(lb >= local_thr) || nsum < 1e-30f) {
+                const float exact =
+                        fvec_L2sqr<SIMDLevel::AVX512>(xq, y + j * d, d);
+                if (exact < local_thr) {
+                    push_ivf_hit_bounded(hq, exact, ids[j], heap_built, local_thr);
+                    vtq = _mm512_set1_ps(local_thr);
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float nsum = xnq + yn_panel[c];
+        const float lb = nsum - 2.0f * ip_row[c] - nsum * bf16_margin;
+        if (!(lb >= local_thr) || nsum < 1e-30f) {
+            const float exact = fvec_L2sqr<SIMDLevel::AVX512>(xq, y + j * d, d);
+            if (exact < local_thr) {
+                push_ivf_hit_bounded(hq, exact, ids[j], heap_built, local_thr);
+            }
+        }
+    }
+}
+#endif
+
 #elif defined(__AVX2__)
+
+FAISS_ALWAYS_INLINE __m128 hsum_4x8_avx2(
+        __m256 a0,
+        __m256 a1,
+        __m256 a2,
+        __m256 a3) {
+    __m128 b0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    __m128 b1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+    __m128 b2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+    __m128 b3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+    __m128 t0 = _mm_unpacklo_ps(b0, b1);
+    __m128 t1 = _mm_unpackhi_ps(b0, b1);
+    __m128 t2 = _mm_unpacklo_ps(b2, b3);
+    __m128 t3 = _mm_unpackhi_ps(b2, b3);
+    __m128 s0 = _mm_add_ps(t0, t1);
+    __m128 s1 = _mm_add_ps(t2, t3);
+    return _mm_add_ps(_mm_movelh_ps(s0, s1), _mm_movehl_ps(s1, s0));
+}
+
+// Zero-pack direct-stream 4 queries x 3 DB vectors in AVX2 (12 YMM dot accs
+// + 3 YMM norm accs + 1 YMM vy = 16/16 YMMs, zero spills, zero b_pack!).
+FAISS_ALWAYS_INLINE void direct_4x3_avx2(
+        const float* __restrict q0,
+        const float* __restrict q1,
+        const float* __restrict q2,
+        const float* __restrict q3,
+        const float* __restrict y0,
+        const float* __restrict y1,
+        const float* __restrict y2,
+        size_t d,
+        bool compute_yn,
+        float yn_out[3],
+        float ip_out[4][3]) {
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps(), c22 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps(), c32 = _mm256_setzero_ps();
+    __m256 n0 = _mm256_setzero_ps(), n1 = _mm256_setzero_ps(), n2 = _mm256_setzero_ps();
+
+    size_t i = 0;
+    if (compute_yn) {
+        for (; i + 8 <= d; i += 8) {
+            __m256 vy = _mm256_loadu_ps(y0 + i);
+            n0 = _mm256_fmadd_ps(vy, vy, n0);
+            c00 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q0 + i), c00);
+            c10 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q1 + i), c10);
+            c20 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q2 + i), c20);
+            c30 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q3 + i), c30);
+
+            vy = _mm256_loadu_ps(y1 + i);
+            n1 = _mm256_fmadd_ps(vy, vy, n1);
+            c01 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q0 + i), c01);
+            c11 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q1 + i), c11);
+            c21 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q2 + i), c21);
+            c31 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q3 + i), c31);
+
+            vy = _mm256_loadu_ps(y2 + i);
+            n2 = _mm256_fmadd_ps(vy, vy, n2);
+            c02 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q0 + i), c02);
+            c12 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q1 + i), c12);
+            c22 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q2 + i), c22);
+            c32 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q3 + i), c32);
+        }
+    } else {
+        for (; i + 8 <= d; i += 8) {
+            __m256 vy = _mm256_loadu_ps(y0 + i);
+            c00 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q0 + i), c00);
+            c10 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q1 + i), c10);
+            c20 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q2 + i), c20);
+            c30 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q3 + i), c30);
+
+            vy = _mm256_loadu_ps(y1 + i);
+            c01 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q0 + i), c01);
+            c11 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q1 + i), c11);
+            c21 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q2 + i), c21);
+            c31 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q3 + i), c31);
+
+            vy = _mm256_loadu_ps(y2 + i);
+            c02 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q0 + i), c02);
+            c12 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q1 + i), c12);
+            c22 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q2 + i), c22);
+            c32 = _mm256_fmadd_ps(vy, _mm256_loadu_ps(q3 + i), c32);
+        }
+    }
+
+    alignas(16) float r0[4], r1[4], r2[4];
+    _mm_store_ps(r0, hsum_4x8_avx2(c00, c10, c20, c30));
+    _mm_store_ps(r1, hsum_4x8_avx2(c01, c11, c21, c31));
+    _mm_store_ps(r2, hsum_4x8_avx2(c02, c12, c22, c32));
+    float s_n0 = 0.0f, s_n1 = 0.0f, s_n2 = 0.0f;
+    if (compute_yn) {
+        alignas(16) float rn[4];
+        _mm_store_ps(rn, hsum_4x8_avx2(n0, n1, n2, _mm256_setzero_ps()));
+        s_n0 = rn[0]; s_n1 = rn[1]; s_n2 = rn[2];
+    }
+    for (; i < d; ++i) {
+        float v0 = y0[i], v1 = y1[i], v2 = y2[i];
+        if (compute_yn) {
+            s_n0 += v0 * v0; s_n1 += v1 * v1; s_n2 += v2 * v2;
+        }
+        float fq0 = q0[i], fq1 = q1[i], fq2 = q2[i], fq3 = q3[i];
+        r0[0] += v0 * fq0; r0[1] += v0 * fq1; r0[2] += v0 * fq2; r0[3] += v0 * fq3;
+        r1[0] += v1 * fq0; r1[1] += v1 * fq1; r1[2] += v1 * fq2; r1[3] += v1 * fq3;
+        r2[0] += v2 * fq0; r2[1] += v2 * fq1; r2[2] += v2 * fq2; r2[3] += v2 * fq3;
+    }
+    for (int u = 0; u < 4; ++u) {
+        ip_out[u][0] = r0[u];
+        ip_out[u][1] = r1[u];
+        ip_out[u][2] = r2[u];
+    }
+    if (compute_yn) {
+        yn_out[0] = s_n0;
+        yn_out[1] = s_n1;
+        yn_out[2] = s_n2;
+    }
+}
 
 static constexpr size_t kMR = 4;
 static constexpr size_t kNR = 24;
@@ -935,24 +1111,177 @@ void knn_L2sqr_packed_core(
     }
 
     // Small-nx regime (e.g., flat_l2_k10: nx=16, ny=4096, d=384):
-    // Partition ny across <= 8 threads, pack one L1D-resident Kc x NR tile on
-    // stack per panel, and multiply all nx queries against it (zero 6MB pack,
-    // zero y_norms barrier, minimal OMP synchronization!).
+    // Zero-pack direct-stream kernel (no 6MB B-pack transpose, no heap allocs
+    // for k <= 64, fused y_norm2 in the first query group, <=4-6 threads).
     if (nx <= 24) {
+        constexpr size_t kMaxStackTiles = 8;
+        constexpr size_t kMaxStackK = 64;
+        const size_t min_per_thr = 1024;
+        const size_t n_tiles = std::min<size_t>(
+                std::min<size_t>(nt, kMaxStackTiles),
+                std::max<size_t>(1, ny / min_per_thr));
+        const size_t tile_stride = std::max<size_t>(k, 16);
+
+        alignas(64) float stack_dis[kMaxStackTiles * 24 * kMaxStackK];
+        alignas(64) int64_t stack_ids[kMaxStackTiles * 24 * kMaxStackK];
+        std::vector<float> heap_dis;
+        std::vector<int64_t> heap_ids;
+        float* tile_dis_ptr = stack_dis;
+        int64_t* tile_ids_ptr = stack_ids;
+        if (n_tiles > 1 && tile_stride > kMaxStackK) {
+            heap_dis.resize(n_tiles * nx * tile_stride);
+            heap_ids.resize(n_tiles * nx * tile_stride);
+            tile_dis_ptr = heap_dis.data();
+            tile_ids_ptr = heap_ids.data();
+        }
+
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+        if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
+            const size_t k2 = (d + 1) >> 1;
+            const size_t k2_pad = (k2 + 15) & ~size_t(15);
+            const float bf16_margin = 0.0082f + eps_margin;
+            alignas(64) float x_norms[24];
+            static thread_local std::vector<uint32_t> s_qbf16;
+            if (s_qbf16.size() < 24 * k2_pad + 16) {
+                s_qbf16.resize(24 * k2_pad + 16);
+            }
+            uint32_t* q_bf16 = reinterpret_cast<uint32_t*>(
+                    (reinterpret_cast<uintptr_t>(s_qbf16.data()) + 63) &
+                    ~uintptr_t(63));
+            for (size_t i = 0; i < nx; ++i) {
+                uint32_t* dst = q_bf16 + i * k2_pad;
+                x_norms[i] = gemm_bf16_detail::convert_vec_f32_to_bf16_norm2(
+                        x + i * d, d, dst);
+                if (k2 < k2_pad) {
+                    std::memset(dst + k2, 0, (k2_pad - k2) * sizeof(uint32_t));
+                }
+            }
+
+#pragma omp parallel num_threads(static_cast<int>(n_tiles)) if (n_tiles > 1)
+            {
+                const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                const size_t j_begin = tid * ny / n_tiles;
+                const size_t j_end = (tid + 1) * ny / n_tiles;
+
+                float* my_dis = (n_tiles == 1)
+                        ? vals
+                        : (tile_dis_ptr + tid * nx * tile_stride);
+                int64_t* my_ids = (n_tiles == 1)
+                        ? ids
+                        : (tile_ids_ptr + tid * nx * tile_stride);
+                const size_t my_stride = (n_tiles == 1) ? k : tile_stride;
+
+                for (size_t i = 0; i < nx; ++i) {
+                    heap_heapify<C>(
+                            k, my_dis + i * my_stride, my_ids + i * my_stride);
+                }
+
+                constexpr size_t kBlk = 48; // 16 x 3 vectors (multiple of 16)
+                alignas(64) float yn_buf[kBlk];
+                alignas(64) float ip_buf[24][kBlk];
+
+                for (size_t j0 = j_begin; j0 < j_end; j0 += kBlk) {
+                    const size_t nr = std::min<size_t>(kBlk, j_end - j0);
+                    const float* yn_ptr = y_norm2 ? (y_norm2 + j0) : yn_buf;
+                    size_t b = 0;
+                    for (; b + 3 <= nr; b += 3) {
+                        const float* y0 = y + (j0 + b + 0) * d;
+                        const float* y1 = y + (j0 + b + 1) * d;
+                        const float* y2 = y + (j0 + b + 2) * d;
+                        for (size_t q0 = 0; q0 < nx; q0 += 8) {
+                            const size_t qcnt = std::min<size_t>(8, nx - q0);
+                            const uint32_t* qs[8];
+                            for (size_t u = 0; u < qcnt; ++u) {
+                                qs[u] = q_bf16 + (q0 + u) * k2_pad;
+                            }
+                            for (size_t u = qcnt; u < 8; ++u) {
+                                qs[u] = qs[0];
+                            }
+                            float ip3[8][3];
+                            gemm_bf16_detail::direct_8x3_bf16_avx512(
+                                    qs,
+                                    y0,
+                                    y1,
+                                    y2,
+                                    d,
+                                    (!y_norm2 && q0 == 0),
+                                    yn_buf + b,
+                                    ip3);
+                            for (size_t u = 0; u < qcnt; ++u) {
+                                ip_buf[q0 + u][b + 0] = ip3[u][0];
+                                ip_buf[q0 + u][b + 1] = ip3[u][1];
+                                ip_buf[q0 + u][b + 2] = ip3[u][2];
+                            }
+                        }
+                    }
+                    if (b < nr) {
+                        for (size_t r = b; r < nr; ++r) {
+                            const float* yr = y + (j0 + r) * d;
+                            for (size_t i = 0; i < nx; ++i) {
+                                const float exact = fvec_L2sqr<SL>(
+                                        x + i * d, yr, d);
+                                float* hd = my_dis + i * my_stride;
+                                int64_t* hi = my_ids + i * my_stride;
+                                if (exact < hd[0]) {
+                                    maxheap_replace_top(
+                                            k, hd, hi, exact, int64_t(j0 + r));
+                                }
+                            }
+                        }
+                    }
+                    if (b > 0) {
+                        for (size_t i = 0; i < nx; ++i) {
+                            gemm_bf16_detail::filter_panel_knn_bf16_avx512(
+                                    x + i * d,
+                                    y,
+                                    yn_ptr,
+                                    ip_buf[i],
+                                    d,
+                                    j0,
+                                    b,
+                                    k,
+                                    x_norms[i],
+                                    bf16_margin,
+                                    my_dis + i * my_stride,
+                                    my_ids + i * my_stride);
+                        }
+                    }
+                }
+                if (n_tiles == 1) {
+                    for (size_t i = 0; i < nx; ++i) {
+                        heap_reorder<C>(k, vals + i * k, ids + i * k);
+                    }
+                }
+            }
+
+            if (n_tiles > 1) {
+                for (size_t i = 0; i < nx; ++i) {
+                    float* out_d = vals + i * k;
+                    int64_t* out_i = ids + i * k;
+                    heap_heapify<C>(k, out_d, out_i);
+                    for (size_t t = 0; t < n_tiles; ++t) {
+                        const float* td =
+                                tile_dis_ptr + (t * nx + i) * tile_stride;
+                        const int64_t* ti =
+                                tile_ids_ptr + (t * nx + i) * tile_stride;
+                        for (size_t r = 0; r < k; ++r) {
+                            if (ti[r] >= 0 && td[r] < out_d[0]) {
+                                maxheap_replace_top(
+                                        k, out_d, out_i, td[r], ti[r]);
+                            }
+                        }
+                    }
+                    heap_reorder<C>(k, out_d, out_i);
+                }
+            }
+            return;
+        }
+#endif
+
         alignas(64) float x_norms[24];
         for (size_t i = 0; i < nx; ++i) {
             x_norms[i] = fvec_norm_L2sqr<SL>(x + i * d, d);
-        }
-        const size_t min_per_thr = 512;
-        const size_t n_tiles = std::min<size_t>(
-                std::min<size_t>(nt, 8),
-                std::max<size_t>(1, ny / min_per_thr));
-        const size_t tile_stride = std::max<size_t>(k, 16);
-        std::vector<float> tile_dis;
-        std::vector<int64_t> tile_ids;
-        if (n_tiles > 1) {
-            tile_dis.resize(n_tiles * nx * tile_stride);
-            tile_ids.resize(n_tiles * nx * tile_stride);
         }
 
 #pragma omp parallel num_threads(static_cast<int>(n_tiles)) if (n_tiles > 1)
@@ -963,16 +1292,92 @@ void knn_L2sqr_packed_core(
 
             float* my_dis = (n_tiles == 1)
                     ? vals
-                    : (tile_dis.data() + tid * nx * tile_stride);
+                    : (tile_dis_ptr + tid * nx * tile_stride);
             int64_t* my_ids = (n_tiles == 1)
                     ? ids
-                    : (tile_ids.data() + tid * nx * tile_stride);
+                    : (tile_ids_ptr + tid * nx * tile_stride);
             const size_t my_stride = (n_tiles == 1) ? k : tile_stride;
 
             for (size_t i = 0; i < nx; ++i) {
                 heap_heapify<C>(k, my_dis + i * my_stride, my_ids + i * my_stride);
             }
 
+#if defined(__AVX2__) && !defined(__AVX512F__)
+            constexpr size_t kBlk = 24; // 8 x 3 vectors (multiple of 8)
+            alignas(64) float yn_buf[kBlk];
+            alignas(64) float ip_buf[24][kBlk];
+
+            for (size_t j0 = j_begin; j0 < j_end; j0 += kBlk) {
+                const size_t nr = std::min<size_t>(kBlk, j_end - j0);
+                const float* yn_ptr = y_norm2 ? (y_norm2 + j0) : yn_buf;
+                size_t b = 0;
+                for (; b + 3 <= nr; b += 3) {
+                    const float* y0 = y + (j0 + b + 0) * d;
+                    const float* y1 = y + (j0 + b + 1) * d;
+                    const float* y2 = y + (j0 + b + 2) * d;
+                    for (size_t q0 = 0; q0 < nx; q0 += 4) {
+                        const size_t qcnt = std::min<size_t>(4, nx - q0);
+                        const float* qs[4];
+                        for (size_t u = 0; u < qcnt; ++u) {
+                            qs[u] = x + (q0 + u) * d;
+                        }
+                        for (size_t u = qcnt; u < 4; ++u) {
+                            qs[u] = qs[0];
+                        }
+                        float ip3[4][3];
+                        direct_4x3_avx2(
+                                qs[0],
+                                qs[1],
+                                qs[2],
+                                qs[3],
+                                y0,
+                                y1,
+                                y2,
+                                d,
+                                (!y_norm2 && q0 == 0),
+                                yn_buf + b,
+                                ip3);
+                        for (size_t u = 0; u < qcnt; ++u) {
+                            ip_buf[q0 + u][b + 0] = ip3[u][0];
+                            ip_buf[q0 + u][b + 1] = ip3[u][1];
+                            ip_buf[q0 + u][b + 2] = ip3[u][2];
+                        }
+                    }
+                }
+                if (b < nr) {
+                    for (size_t r = b; r < nr; ++r) {
+                        const float* yr = y + (j0 + r) * d;
+                        for (size_t i = 0; i < nx; ++i) {
+                            const float exact =
+                                    fvec_L2sqr<SL>(x + i * d, yr, d);
+                            float* hd = my_dis + i * my_stride;
+                            int64_t* hi = my_ids + i * my_stride;
+                            if (exact < hd[0]) {
+                                maxheap_replace_top(
+                                        k, hd, hi, exact, int64_t(j0 + r));
+                            }
+                        }
+                    }
+                }
+                if (b > 0) {
+                    for (size_t i = 0; i < nx; ++i) {
+                        run_filter_knn<SL>(
+                                x + i * d,
+                                y,
+                                yn_ptr,
+                                ip_buf[i],
+                                d,
+                                j0,
+                                b,
+                                k,
+                                x_norms[i],
+                                eps_margin,
+                                my_dis + i * my_stride,
+                                my_ids + i * my_stride);
+                    }
+                }
+            }
+#else
             constexpr size_t kKc = 128;
             alignas(64) float b_tile[kKc * kNR];
             alignas(64) float yn_loc[kNR];
@@ -1033,6 +1438,7 @@ void knn_L2sqr_packed_core(
                             my_ids + i * my_stride);
                 }
             }
+#endif
             if (n_tiles == 1) {
                 for (size_t i = 0; i < nx; ++i) {
                     rescore_topk_exact<SL>(
@@ -1048,9 +1454,9 @@ void knn_L2sqr_packed_core(
                 heap_heapify<C>(k, out_d, out_i);
                 for (size_t t = 0; t < n_tiles; ++t) {
                     const float* td =
-                            tile_dis.data() + (t * nx + i) * tile_stride;
+                            tile_dis_ptr + (t * nx + i) * tile_stride;
                     const int64_t* ti =
-                            tile_ids.data() + (t * nx + i) * tile_stride;
+                            tile_ids_ptr + (t * nx + i) * tile_stride;
                     for (size_t r = 0; r < k; ++r) {
                         if (ti[r] >= 0 && td[r] < out_d[0]) {
                             maxheap_replace_top(k, out_d, out_i, td[r], ti[r]);
@@ -1062,6 +1468,139 @@ void knn_L2sqr_packed_core(
         }
         return;
     }
+
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+    // Zen 5 / SPR AVX512_BF16 large-nx regime (e.g., coarse_q 1000 x 1024):
+    // 1024 centroids in BF16 = 768 KB (fits 100% in Zen 5's 1 MB L2!),
+    // 12x32 vdpbf16ps runs at 128 FLOP/cycle (2x FP32) with exact Cauchy-Schwarz
+    // lower-bound guard and exact FP32 L2 rescoring of passing candidates.
+    if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
+        const size_t k2 = (d + 1) >> 1;
+        const size_t npanels = (ny + 31) >> 5;
+        const float bf16_margin = 0.0082f + eps_margin;
+
+        static thread_local std::vector<uint32_t> s_bpack_bf16;
+        static thread_local std::vector<uint32_t> s_qpack_bf16;
+        const size_t b_u32 = npanels * k2 * 32 + 16;
+        const size_t q_u32 = nx * k2 + 16;
+        if (s_bpack_bf16.size() < b_u32) {
+            s_bpack_bf16.resize(b_u32);
+        }
+        if (s_qpack_bf16.size() < q_u32) {
+            s_qpack_bf16.resize(q_u32);
+        }
+        uint32_t* b_base = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(s_bpack_bf16.data()) + 63) &
+                ~uintptr_t(63));
+        uint32_t* q_base = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(s_qpack_bf16.data()) + 63) &
+                ~uintptr_t(63));
+
+        std::vector<float> x_norms(nx);
+        std::vector<float> y_norms_vec;
+        float* y_norms_owned = nullptr;
+        const float* yn_all = y_norm2;
+        if (!yn_all) {
+            y_norms_vec.resize(ny);
+            y_norms_owned = y_norms_vec.data();
+            yn_all = y_norms_owned;
+        }
+
+        const size_t n_mrgroups = (nx + 11) / 12;
+        const size_t groups_per_blk = std::clamp<size_t>(
+                n_mrgroups / std::max<size_t>(nt * 2, 1), 1, 4);
+        const size_t kQBlk = groups_per_blk * 12;
+        const size_t n_qblks = (nx + kQBlk - 1) / kQBlk;
+        const size_t use_nt = std::min(nt, std::max(n_qblks, size_t(1)));
+
+#pragma omp parallel num_threads(static_cast<int>(use_nt)) if (use_nt > 1)
+        {
+#pragma omp for schedule(static) nowait
+            for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
+                x_norms[i] = gemm_bf16_detail::convert_vec_f32_to_bf16_norm2(
+                        x + static_cast<size_t>(i) * d,
+                        d,
+                        q_base + static_cast<size_t>(i) * k2);
+            }
+
+            std::vector<uint32_t> tmp_rows(32 * k2);
+#pragma omp for schedule(static)
+            for (int64_t p = 0; p < static_cast<int64_t>(npanels); ++p) {
+                const size_t j0 = static_cast<size_t>(p) * 32;
+                const size_t nr = std::min<size_t>(32, ny - j0);
+                gemm_bf16_detail::pack_b_panel_bf16_32(
+                        y + j0 * d,
+                        d,
+                        nr,
+                        b_base + static_cast<size_t>(p) * k2 * 32,
+                        y_norms_owned ? (y_norms_owned + j0) : nullptr,
+                        tmp_rows.data());
+            }
+
+            alignas(64) float out[12][32];
+            std::vector<float> loc_d(kQBlk * k);
+            std::vector<int64_t> loc_i(kQBlk * k);
+
+#pragma omp for schedule(static)
+            for (int64_t qb = 0; qb < static_cast<int64_t>(n_qblks); ++qb) {
+                const size_t q_start = static_cast<size_t>(qb) * kQBlk;
+                const size_t q_cnt = std::min(kQBlk, nx - q_start);
+                for (size_t q = 0; q < q_cnt; ++q) {
+                    heap_heapify<C>(
+                            k, loc_d.data() + q * k, loc_i.data() + q * k);
+                }
+
+                for (size_t p = 0; p < npanels; ++p) {
+                    const size_t j0 = p * 32;
+                    const size_t nr = std::min<size_t>(32, ny - j0);
+                    const uint32_t* b_panel = b_base + p * k2 * 32;
+                    const float* yn_panel = yn_all + j0;
+
+                    for (size_t q_off = 0; q_off < q_cnt; q_off += 12) {
+                        const size_t m_cnt = std::min<size_t>(12, q_cnt - q_off);
+                        const uint32_t* qs[12];
+                        for (size_t u = 0; u < m_cnt; ++u) {
+                            qs[u] = q_base + (q_start + q_off + u) * k2;
+                        }
+                        for (size_t u = m_cnt; u < 12; ++u) {
+                            qs[u] = qs[0];
+                        }
+                        gemm_bf16_detail::micro_12x32_bf16_avx512(
+                                qs, b_panel, k2, out);
+                        for (size_t u = 0; u < m_cnt; ++u) {
+                            const size_t lq = q_off + u;
+                            gemm_bf16_detail::filter_panel_knn_bf16_avx512(
+                                    x + (q_start + lq) * d,
+                                    y,
+                                    yn_panel,
+                                    out[u],
+                                    d,
+                                    j0,
+                                    nr,
+                                    k,
+                                    x_norms[q_start + lq],
+                                    bf16_margin,
+                                    loc_d.data() + lq * k,
+                                    loc_i.data() + lq * k);
+                        }
+                    }
+                }
+
+                for (size_t q = 0; q < q_cnt; ++q) {
+                    float* hd = loc_d.data() + q * k;
+                    int64_t* hi = loc_i.data() + q * k;
+                    heap_reorder<C>(k, hd, hi);
+                    std::memcpy(
+                            vals + (q_start + q) * k, hd, sizeof(float) * k);
+                    std::memcpy(
+                            ids + (q_start + q) * k, hi, sizeof(int64_t) * k);
+                }
+            }
+        }
+        return;
+    }
+#endif
 
     // Large-nx multi-threaded regime (e.g., coarse_q: nx=1000, ny=1024, d=384):
     // Pack B once in parallel across a single OpenMP team, then run L2-blocked
@@ -1196,6 +1735,97 @@ size_t ivf_flat_scan_packed_l2_core(
 
     const float eps_margin =
             std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
+
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+    if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
+        const size_t k2 = (d + 1) >> 1;
+        const float bf16_margin = 0.0082f + eps_margin;
+
+        static thread_local std::vector<float> s_ynorms_bf;
+        static thread_local std::vector<uint32_t> s_bpack_bf;
+        static thread_local std::vector<uint32_t> s_tmp_bf;
+        static thread_local std::vector<uint32_t> s_qpack_bf;
+        static thread_local std::vector<float> s_qnorms_bf;
+        static thread_local std::vector<float> s_lthr_bf;
+        static thread_local std::vector<uint8_t> s_hbuilt_bf;
+
+        if (s_ynorms_bf.size() < list_size) {
+            s_ynorms_bf.resize(list_size);
+        }
+        if (s_qnorms_bf.size() < nq) {
+            s_qnorms_bf.resize(nq);
+            s_lthr_bf.resize(nq);
+            s_hbuilt_bf.resize(nq);
+        }
+        if (s_qpack_bf.size() < nq * k2 + 16) {
+            s_qpack_bf.resize(nq * k2 + 16);
+        }
+        if (s_bpack_bf.size() < k2 * 32 + 16) {
+            s_bpack_bf.resize(k2 * 32 + 16);
+        }
+        if (s_tmp_bf.size() < 32 * k2) {
+            s_tmp_bf.resize(32 * k2);
+        }
+
+        uint32_t* q_base = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(s_qpack_bf.data()) + 63) &
+                ~uintptr_t(63));
+        uint32_t* b_panel = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(s_bpack_bf.data()) + 63) &
+                ~uintptr_t(63));
+
+        for (size_t q = 0; q < nq; ++q) {
+            s_qnorms_bf[q] = gemm_bf16_detail::convert_vec_f32_to_bf16_norm2(
+                    queries[q], d, q_base + q * k2);
+            s_lthr_bf[q] = hits[q].threshold;
+            s_hbuilt_bf[q] = 0;
+        }
+
+        const size_t npanels = (list_size + 31) >> 5;
+        alignas(64) float out[12][32];
+
+        for (size_t p = 0; p < npanels; ++p) {
+            const size_t j0 = p * 32;
+            const size_t nr = std::min<size_t>(32, list_size - j0);
+            float* yn_panel = s_ynorms_bf.data() + j0;
+            gemm_bf16_detail::pack_b_panel_bf16_32(
+                    y + j0 * d, d, nr, b_panel, yn_panel, s_tmp_bf.data());
+
+            for (size_t qi = 0; qi < nq; qi += 12) {
+                const size_t m_cnt = std::min<size_t>(12, nq - qi);
+                const uint32_t* qs[12];
+                for (size_t u = 0; u < m_cnt; ++u) {
+                    qs[u] = q_base + (qi + u) * k2;
+                }
+                for (size_t u = m_cnt; u < 12; ++u) {
+                    qs[u] = qs[0];
+                }
+                gemm_bf16_detail::micro_12x32_bf16_avx512(qs, b_panel, k2, out);
+                for (size_t u = 0; u < m_cnt; ++u) {
+                    const size_t q = qi + u;
+                    bool hb = (s_hbuilt_bf[q] != 0);
+                    filter_panel_ivf_bf16_avx512(
+                            queries[q],
+                            y,
+                            ids,
+                            yn_panel,
+                            out[u],
+                            d,
+                            j0,
+                            nr,
+                            s_qnorms_bf[q],
+                            bf16_margin,
+                            hits[q],
+                            hb,
+                            s_lthr_bf[q]);
+                    s_hbuilt_bf[q] = hb ? 1 : 0;
+                }
+            }
+        }
+        return nq * list_size;
+    }
+#endif
 
     static thread_local std::vector<float> s_ynorms;
     static thread_local std::vector<float> s_bpack;
