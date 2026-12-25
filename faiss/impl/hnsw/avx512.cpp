@@ -6,6 +6,7 @@
  */
 
 #include <faiss/impl/hnsw/MinimaxHeap.h>
+#include <faiss/impl/hnsw/flat_kernels_inl.h>
 
 #include <immintrin.h>
 #include <cassert>
@@ -133,6 +134,29 @@ int pop_min_tpl<CMin<float, int32_t>, SIMDLevel::AVX512>(
         MinimaxHeapT<CMin<float, int32_t>>* heap,
         float* vmin_out) {
     return pop_best_avx512<CMin<float, int32_t>>(*heap, vmin_out);
+}
+
+template <>
+void hnsw_flat_add_l2_impl<SIMDLevel::AVX512>(
+        HNSW& hnsw,
+        const float* xb,
+        size_t n0,
+        size_t n,
+        size_t d,
+        bool init_level0,
+        bool keep_max_size_level0,
+        bool preset_levels,
+        bool verbose) {
+    hnsw_flat_detail::hnsw_flat_add_l2_core(
+            hnsw,
+            xb,
+            n0,
+            n,
+            d,
+            init_level0,
+            keep_max_size_level0,
+            preset_levels,
+            verbose);
 }
 
 } // namespace faiss

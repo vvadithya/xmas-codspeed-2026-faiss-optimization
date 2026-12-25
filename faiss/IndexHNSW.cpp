@@ -33,6 +33,7 @@
 #include <faiss/impl/ResultHandler.h>
 #include <faiss/impl/VisitedTable.h>
 #include <faiss/impl/hnsw/LockVector.h>
+#include <faiss/impl/hnsw/flat_kernels.h>
 #include <faiss/impl/hnsw/MinimaxHeap.h>
 #include <faiss/impl/platform_macros.h>
 #include <faiss/utils/distances_dispatch.h>
@@ -1293,6 +1294,37 @@ void IndexHNSW::add(idx_t n, const float* x) {
     ntotal = storage->ntotal;
 
     bool preset_levels = hnsw.levels.size() == static_cast<size_t>(ntotal);
+
+    if (const auto* flat = dynamic_cast<const IndexFlat*>(storage);
+        flat != nullptr && flat->metric_type == METRIC_L2 &&
+        metric_type == METRIC_L2 && !hnsw.is_similarity && flat->d == d &&
+        d >= 16 && flat->code_size == static_cast<size_t>(d) * sizeof(float) &&
+        ntotal <= (1LL << 22) && !hnsw.use_visited_hashset.value_or(false)) {
+        constexpr int AVAILABLE_HNSW_FLAT = (1 << int(SIMDLevel::NONE)) |
+                (1 << int(SIMDLevel::AVX2)) | (1 << int(SIMDLevel::AVX512));
+        bool handled = with_selected_simd_levels<AVAILABLE_HNSW_FLAT>(
+                [&]<SIMDLevel SL>() -> bool {
+                    if constexpr (
+                            SL == SIMDLevel::AVX2 || SL == SIMDLevel::AVX512) {
+                        hnsw_flat_add_l2_impl<SL>(
+                                hnsw,
+                                flat->get_xb(),
+                                n0,
+                                n,
+                                d,
+                                init_level0,
+                                keep_max_size_level0,
+                                preset_levels,
+                                verbose);
+                        return true;
+                    } else {
+                        return false;
+                    }
+                });
+        if (handled) {
+            return;
+        }
+    }
 
     hnsw_add_vertices_deterministic(
             hnsw,
