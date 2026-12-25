@@ -7,6 +7,8 @@
 
 #include <faiss/IndexIVFFastScan.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <set>
 
@@ -14,6 +16,7 @@
 
 #include <memory>
 
+#include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/impl/AuxIndexStructures.h>
 #include <faiss/impl/FaissAssert.h>
@@ -639,6 +642,17 @@ void IndexIVFFastScan::search_dispatch_implem(
                 }
             }
         } else {
+            // For small Flat L2 coarse quantizers, run coarse quantization
+            // once across all queries (packed single-team micro-GEMM, 1x
+            // y_norms) instead of repeating it per thread slice.
+            if (!cq.done() && n >= 16 &&
+                quantizer->metric_type == METRIC_L2 &&
+                quantizer->ntotal >= 256 && quantizer->ntotal <= 4096 &&
+                d >= 32 &&
+                dynamic_cast<const IndexFlat*>(quantizer) != nullptr) {
+                cq.quantize(quantizer, n, x, quantizer_params);
+            }
+
             // explicitly slice over threads
             int nslice = compute_search_nslice(this, n, cq.nprobe);
             if (impl == 14 || impl == 15) {
@@ -647,77 +661,73 @@ void IndexIVFFastScan::search_dispatch_implem(
                 search_implem_14(
                         n, x, k, distances, labels, cq, impl, context, params);
             } else {
-                // Size each thread's LUT here, on the calling thread: a
-                // heap-profiler sample taken on an OpenMP worker unwinds
-                // through libomp, which is very slow on aarch64. The tables
-                // keep their capacity, so smaller slices do not reallocate.
-                std::vector<AlignedTable<uint8_t>> thread_dis_tables(
-                        omp_get_max_threads());
                 const size_t max_slice_n = (n + nslice - 1) / nslice;
                 const size_t lut_per_query =
                         ksub * M2 * (lookup_table_is_3d() ? cur_nprobe : 1);
-                for (auto& t : thread_dis_tables) {
-                    t.keep_capacity = true;
-                    t.resize(max_slice_n * lut_per_query);
-                }
-#pragma omp parallel for reduction(+ : ndis, nlist_visited)
-                for (int slice = 0; slice < nslice; slice++) {
-                    AlignedTable<uint8_t>* dis_tables_buf =
-                            &thread_dis_tables.at(omp_get_thread_num());
-                    idx_t i0 = n * slice / nslice;
-                    idx_t i1 = n * (slice + 1) / nslice;
-                    float* dis_i = distances + i0 * k;
-                    idx_t* lab_i = labels + i0 * k;
-                    CoarseQuantizedSlice cq_i(cq, i0, i1);
-                    if (!cq_i.done()) {
-                        cq_i.quantize_slice(quantizer, x, quantizer_params);
-                    }
+#pragma omp parallel reduction(+ : ndis, nlist_visited)
+                {
+                    static thread_local AlignedTable<uint8_t> tls_dis_tables;
+                    tls_dis_tables.keep_capacity = true;
+                    tls_dis_tables.resize(max_slice_n * lut_per_query);
+#pragma omp for
+                    for (int slice = 0; slice < nslice; slice++) {
+                        AlignedTable<uint8_t>* dis_tables_buf = &tls_dis_tables;
+                        idx_t i0 = n * slice / nslice;
+                        idx_t i1 = n * (slice + 1) / nslice;
+                        float* dis_i = distances + i0 * k;
+                        idx_t* lab_i = labels + i0 * k;
+                        CoarseQuantizedSlice cq_i(cq, i0, i1);
+                        if (!cq_i.done()) {
+                            cq_i.quantize_slice(
+                                    quantizer, x, quantizer_params);
+                        }
 
-                    // Create per-thread context with adjusted query_factors
-                    // pointer
-                    FastScanDistancePostProcessing thread_context = context;
-                    if (thread_context.query_factors != nullptr) {
-                        thread_context.query_factors += i0 * cur_nprobe;
-                    }
-                    if (thread_context.rotated_q != nullptr) {
-                        thread_context.rotated_q += i0 * cur_nprobe * d;
-                    }
+                        // Create per-thread context with adjusted
+                        // query_factors pointer
+                        FastScanDistancePostProcessing thread_context = context;
+                        if (thread_context.query_factors != nullptr) {
+                            thread_context.query_factors += i0 * cur_nprobe;
+                        }
+                        if (thread_context.rotated_q != nullptr) {
+                            thread_context.rotated_q += i0 * cur_nprobe * d;
+                        }
 
-                    auto scanner = make_knn_scanner(
-                            is_max,
-                            i1 - i0,
-                            k,
-                            dis_i,
-                            lab_i,
-                            sel,
-                            impl,
-                            thread_context);
-                    auto* handler = scanner->handler();
-                    if (impl == 12 || impl == 13) {
-                        search_implem_12(
+                        auto scanner = make_knn_scanner(
+                                is_max,
                                 i1 - i0,
-                                x + i0 * d,
-                                *handler,
-                                cq_i,
-                                &ndis,
-                                &nlist_visited,
-                                thread_context,
-                                params,
-                                *scanner,
-                                dis_tables_buf);
-                    } else {
-                        search_implem_10(
-                                i1 - i0,
-                                x + i0 * d,
                                 k,
-                                *handler,
-                                cq_i,
-                                &ndis,
-                                &nlist_visited,
-                                thread_context,
-                                params,
-                                *scanner,
-                                dis_tables_buf);
+                                dis_i,
+                                lab_i,
+                                sel,
+                                impl,
+                                thread_context);
+                        auto* handler = scanner->handler();
+                        if (impl == 12 || impl == 13) {
+                            search_implem_12(
+                                    i1 - i0,
+                                    x + i0 * d,
+                                    *handler,
+                                    cq_i,
+                                    &ndis,
+                                    &nlist_visited,
+                                    thread_context,
+                                    params,
+                                    *scanner,
+                                    dis_tables_buf);
+                        } else {
+                            search_implem_10(
+                                    i1 - i0,
+                                    x + i0 * d,
+                                    k,
+                                    *handler,
+                                    cq_i,
+                                    &ndis,
+                                    &nlist_visited,
+                                    thread_context,
+                                    params,
+                                    *scanner,
+                                    dis_tables_buf);
+                        }
                     }
                 }
             }

@@ -9,6 +9,7 @@
 
 #include <faiss/IndexIVFFlat.h>
 #include <faiss/impl/expanded_scanners.h>
+#include <faiss/utils/simd_impl/gemm_packed.h>
 
 #ifndef THE_SIMD_LEVEL
 #error "THE_SIMD_LEVEL not defined"
@@ -45,6 +46,20 @@ constexpr faiss::SIMDLevel THE_SL = THE_SIMD_LEVEL;
             MultiQueryHits* hits) {                                            \
         if constexpr (mt == METRIC_L2) {                                       \
             if (!sel && !store_pairs && list_size > 0) {                       \
+                if constexpr (                                                 \
+                        THE_SL == SIMDLevel::AVX512 ||                         \
+                        THE_SL == SIMDLevel::AVX2) {                           \
+                    if (nq >= 4 && list_size >= 16 && vd.d >= 32) {            \
+                        return ivf_flat_scan_packed_l2<THE_SL>(                \
+                                nq,                                            \
+                                queries,                                       \
+                                list_size,                                     \
+                                reinterpret_cast<const float*>(codes),         \
+                                ids,                                           \
+                                vd.d,                                          \
+                                hits);                                         \
+                    }                                                          \
+                }                                                              \
                 constexpr SIMDLevel L2_4X4_SL =                                \
                         (THE_SL == SIMDLevel::AVX2 ||                          \
                          THE_SL == SIMDLevel::AVX512)                          \

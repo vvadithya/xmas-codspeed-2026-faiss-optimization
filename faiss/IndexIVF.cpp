@@ -544,7 +544,7 @@ void IndexIVF::search(
         if (n >= 8 && cur_max_codes == 0 && !ensure_topk_full &&
             !invlists->use_iterator && !sel && nlist > 0 &&
             nlist <= (1ULL << 20) &&
-            static_cast<size_t>(n) * cur_nprobe >= nlist) {
+            static_cast<size_t>(n) * cur_nprobe * 2 >= nlist) {
             probe_scanner.reset(
                     get_InvertedListScanner(false, nullptr, params));
         }
@@ -704,23 +704,6 @@ void IndexIVF::search(
                 }
             }
 
-            if (do_heap_init) {
-#pragma omp parallel for if (n >= 64)
-                for (idx_t i = 0; i < n; ++i) {
-                    if (is_sim) {
-                        heap_heapify<HeapForIP>(
-                                k,
-                                work_dis + size_t(i) * stride,
-                                work_ids + size_t(i) * stride);
-                    } else {
-                        heap_heapify<HeapForL2>(
-                                k,
-                                work_dis + size_t(i) * stride,
-                                work_ids + size_t(i) * stride);
-                    }
-                }
-            }
-
             struct alignas(64) PaddedLock {
                 std::atomic_flag flag = ATOMIC_FLAG_INIT;
             };
@@ -728,6 +711,22 @@ void IndexIVF::search(
 
 #pragma omp parallel num_threads(nt) reduction(+ : nlistv, ndis, nheap)
             {
+                if (do_heap_init) {
+#pragma omp for schedule(static)
+                    for (idx_t i = 0; i < n; ++i) {
+                        if (is_sim) {
+                            heap_heapify<HeapForIP>(
+                                    k,
+                                    work_dis + size_t(i) * stride,
+                                    work_ids + size_t(i) * stride);
+                        } else {
+                            heap_heapify<HeapForL2>(
+                                    k,
+                                    work_dis + size_t(i) * stride,
+                                    work_ids + size_t(i) * stride);
+                        }
+                    }
+                }
                 try {
                     std::unique_ptr<InvertedListScanner> scanner(
                             get_InvertedListScanner(false, nullptr, params));
@@ -770,7 +769,8 @@ void IndexIVF::search(
                                     q_ptrs[qi] = x + size_t(lq.q) * d;
                                     q_cdis[qi] = lq.cdis;
                                     hits[qi].reset(
-                                            work_dis[size_t(lq.q) * stride]);
+                                            work_dis[size_t(lq.q) * stride],
+                                            static_cast<size_t>(k));
                                 }
 
                                 ndis += scanner->scan_codes_multi_query(
@@ -795,6 +795,12 @@ void IndexIVF::search(
                                     idx_t* idxi = work_ids + size_t(q) * stride;
                                     while (q_locks[q].flag.test_and_set(
                                             std::memory_order_acquire)) {
+                                        while (q_locks[q].flag.test(
+                                                std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+                                            __builtin_ia32_pause();
+#endif
+                                        }
                                     }
                                     if (is_sim) {
                                         for (size_t r = 0; r < nh; ++r) {
@@ -833,33 +839,33 @@ void IndexIVF::search(
                 } catch (...) {
                     omp_capture_exception(ex, [&] { interrupt = true; });
                 }
-            }
-            omp_rethrow_if_exception(ex);
 
-            if (do_heap_init || pad_heaps) {
-#pragma omp parallel for if (n >= 64)
-                for (idx_t i = 0; i < n; ++i) {
-                    float* simi = work_dis + size_t(i) * stride;
-                    idx_t* idxi = work_ids + size_t(i) * stride;
-                    if (do_heap_init) {
-                        if (is_sim) {
-                            heap_reorder<HeapForIP>(k, simi, idxi);
-                        } else {
-                            heap_reorder<HeapForL2>(k, simi, idxi);
+                if (do_heap_init || pad_heaps) {
+#pragma omp for schedule(static)
+                    for (idx_t i = 0; i < n; ++i) {
+                        float* simi = work_dis + size_t(i) * stride;
+                        idx_t* idxi = work_ids + size_t(i) * stride;
+                        if (do_heap_init) {
+                            if (is_sim) {
+                                heap_reorder<HeapForIP>(k, simi, idxi);
+                            } else {
+                                heap_reorder<HeapForL2>(k, simi, idxi);
+                            }
                         }
-                    }
-                    if (pad_heaps) {
-                        std::memcpy(
-                                distances + size_t(i) * k,
-                                simi,
-                                sizeof(float) * k);
-                        std::memcpy(
-                                labels + size_t(i) * k,
-                                idxi,
-                                sizeof(idx_t) * k);
+                        if (pad_heaps) {
+                            std::memcpy(
+                                    distances + size_t(i) * k,
+                                    simi,
+                                    sizeof(float) * k);
+                            std::memcpy(
+                                    labels + size_t(i) * k,
+                                    idxi,
+                                    sizeof(idx_t) * k);
+                        }
                     }
                 }
             }
+            omp_rethrow_if_exception(ex);
 
             double t2 = getmillisecs();
             IndexIVFStats search_stats;
@@ -876,6 +882,57 @@ void IndexIVF::search(
         int nt = std::min(omp_get_max_threads(), int(n));
         std::vector<IndexIVFStats> stats(nt);
         std::exception_ptr ex;
+
+        const bool flat_small_l2_qm =
+                n >= 16 && quantizer->metric_type == METRIC_L2 &&
+                quantizer->ntotal >= 256 && quantizer->ntotal <= 4096 &&
+                d >= 32 &&
+                dynamic_cast<const IndexFlat*>(quantizer) != nullptr;
+        if (flat_small_l2_qm) {
+            std::unique_ptr<idx_t[]> all_idx(new idx_t[n * cur_nprobe]);
+            std::unique_ptr<float[]> all_cdis(new float[n * cur_nprobe]);
+            double t0 = getmillisecs();
+            quantizer->search(
+                    n,
+                    x,
+                    cur_nprobe,
+                    all_cdis.get(),
+                    all_idx.get(),
+                    params ? params->quantizer_params : nullptr);
+            double t1 = getmillisecs();
+#pragma omp parallel for if (nt > 1)
+            for (idx_t slice = 0; slice < nt; slice++) {
+                try {
+                    idx_t i0 = n * slice / nt;
+                    idx_t i1 = n * (slice + 1) / nt;
+                    if (i1 > i0) {
+                        search_preassigned(
+                                i1 - i0,
+                                x + i0 * d,
+                                k,
+                                all_idx.get() + i0 * cur_nprobe,
+                                all_cdis.get() + i0 * cur_nprobe,
+                                distances + i0 * k,
+                                labels + i0 * k,
+                                false,
+                                params,
+                                &stats[slice]);
+                    }
+                } catch (...) {
+                    omp_capture_exception(ex);
+                }
+            }
+            omp_rethrow_if_exception(ex);
+            double t2 = getmillisecs();
+            IndexIVFStats search_stats;
+            for (idx_t slice = 0; slice < nt; slice++) {
+                search_stats.add(stats[slice]);
+            }
+            search_stats.quantization_time += t1 - t0;
+            search_stats.search_time += t2 - t0;
+            indexIVF_stats.add(search_stats);
+            return;
+        }
 
 #pragma omp parallel for if (nt > 1)
         for (idx_t slice = 0; slice < nt; slice++) {

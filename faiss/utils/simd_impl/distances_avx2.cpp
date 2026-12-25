@@ -1833,3 +1833,37 @@ void exhaustive_L2sqr_blas_cmax_fp16<SIMDLevel::AVX2>(
 }
 
 } // namespace faiss
+
+#include <faiss/utils/simd_impl/gemm_packed_inl.h>
+
+namespace faiss {
+
+template <>
+void knn_L2sqr_packed_impl<SIMDLevel::AVX2>(
+        const float* x,
+        const float* y,
+        size_t d,
+        size_t nx,
+        size_t ny,
+        size_t k,
+        float* vals,
+        int64_t* ids,
+        const float* y_norm2) {
+    gemm_packed_detail::knn_L2sqr_packed_core<SIMDLevel::AVX2>(
+            x, y, d, nx, ny, k, vals, ids, y_norm2);
+}
+
+template <>
+size_t ivf_flat_scan_packed_l2<SIMDLevel::AVX2>(
+        size_t nq,
+        const float* const* queries,
+        size_t list_size,
+        const float* y,
+        const idx_t* ids,
+        size_t d,
+        InvertedListScanner::MultiQueryHits* hits) {
+    return gemm_packed_detail::ivf_flat_scan_packed_l2_core<SIMDLevel::AVX2>(
+            nq, queries, list_size, y, ids, d, hits);
+}
+
+} // namespace faiss

@@ -654,11 +654,13 @@ struct InvertedListScanner {
         std::vector<float> dis;
         std::vector<idx_t> ids;
         float threshold = 0.0f;
+        size_t k = 0;
 
-        void reset(float thr) {
+        void reset(float thr, size_t k_in = 0) {
             dis.clear();
             ids.clear();
             threshold = thr;
+            k = k_in;
         }
     };
 

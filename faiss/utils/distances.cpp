@@ -14,6 +14,7 @@
  */
 
 #include <faiss/utils/distances.h>
+#include <faiss/utils/simd_impl/gemm_packed.h>
 
 #include <algorithm>
 #include <cassert>
@@ -1437,7 +1438,22 @@ void knn_L2sqr(
 
     if (!sel && nx >= 4 && ny >= 256 && k > 0 &&
         (!should_use_blas(nx, ny, d) || (ny <= 4096 && d >= 32))) {
-        knn_L2sqr_small_nx_4x4(x, y, d, nx, ny, k, vals, ids, y_norm2);
+        bool dispatched_packed = false;
+        if (d >= 32) {
+            with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_L2_4X4>(
+                    [&]<SIMDLevel SL>() {
+                        if constexpr (
+                                SL == SIMDLevel::AVX512 ||
+                                SL == SIMDLevel::AVX2) {
+                            knn_L2sqr_packed_impl<SL>(
+                                    x, y, d, nx, ny, k, vals, ids, y_norm2);
+                            dispatched_packed = true;
+                        }
+                    });
+        }
+        if (!dispatched_packed) {
+            knn_L2sqr_small_nx_4x4(x, y, d, nx, ny, k, vals, ids, y_norm2);
+        }
     } else if (should_use_db_parallel(nx, ny, k, sel)) {
         knn_db_parallel_impl<CMax<float, int64_t>>(
                 x, y, d, nx, ny, k, vals, ids, y_norm2);
