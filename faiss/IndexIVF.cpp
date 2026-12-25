@@ -554,9 +554,25 @@ void IndexIVF::search(
             std::unique_ptr<float[]> coarse_dis(new float[n * cur_nprobe]);
 
             double t0 = getmillisecs();
-            // Run coarse quantizer in parallel slices inside OpenMP to avoid
-            // OpenBLAS pthread pool contention with libgomp.
-            {
+            // For small Flat L2 coarse quantizers (ntotal <= 4096), call
+            // quantizer->search once so knn_L2sqr computes centroid norms once
+            // and runs its single-team OpenMP pure-FMA micro-GEMM (zero
+            // OpenBLAS contention). For other quantizers (e.g. HNSW), slice
+            // across OpenMP threads.
+            const bool flat_small_l2 =
+                    quantizer->metric_type == METRIC_L2 &&
+                    quantizer->ntotal >= 256 && quantizer->ntotal <= 4096 &&
+                    d >= 32 &&
+                    dynamic_cast<const IndexFlat*>(quantizer) != nullptr;
+            if (flat_small_l2) {
+                quantizer->search(
+                        n,
+                        x,
+                        cur_nprobe,
+                        coarse_dis.get(),
+                        idx.get(),
+                        params ? params->quantizer_params : nullptr);
+            } else {
                 int nt = std::min(omp_get_max_threads(), int(n));
                 std::exception_ptr ex;
 #pragma omp parallel for if (nt > 1)

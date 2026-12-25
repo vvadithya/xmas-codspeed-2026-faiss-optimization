@@ -1081,20 +1081,26 @@ void knn_L2sqr_small_nx_4x4(
         const float* y_norm2) {
     using C = CMax<float, int64_t>;
     const size_t n_qgroups = (nx + 3) / 4;
-    const size_t nt = static_cast<size_t>(std::max(1, omp_get_max_threads()));
-    // Only split along ny when each y-tile has enough work to amortize OpenMP
-    // wake/merge overhead (~4M multiply-adds per tile).
-    const size_t min_tile_ny =
-            std::max<size_t>(2048, (4ULL << 20) / std::max<size_t>(d, 1));
+    const bool in_omp = (omp_in_parallel() != 0);
+    const size_t nt = in_omp
+            ? size_t(1)
+            : static_cast<size_t>(std::max(1, omp_get_max_threads()));
+    // Split along ny when n_qgroups < nt and total work is large enough to
+    // keep all cores busy (e.g. flat_l2_k10: 16 x 4096 x 384 -> 16 tasks).
+    const size_t min_tile_ny = (nx * ny * d >= 16000000ULL)
+            ? size_t(1024)
+            : std::max<size_t>(2048, (4ULL << 20) / std::max<size_t>(d, 1));
     const size_t n_ytiles = std::max<size_t>(
             1,
             std::min<size_t>(
                     ny / min_tile_ny, (nt + n_qgroups - 1) / n_qgroups));
     const size_t n_tasks = n_qgroups * n_ytiles;
 
-    // Conservative FP32 cancellation error margin for norm-based L2 lower bound.
-    // Every candidate whose lower bound beats the current exact top-k threshold
-    // is rescored with exact fvec_L2sqr<SL> before entering the heap.
+    // Conservative FP32 cancellation error margin for norm-based L2 bounds.
+    // Near-zero pairs (raw <= 1e-2 * nsum) and boundary-band pairs are
+    // rescored immediately; all final top-k winners are rescored with exact
+    // fvec_L2sqr_batch_4<SL> / fvec_L2sqr<SL> before output (exact recall &
+    // exact L2sqr distances).
     const float eps_margin =
             std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
 
@@ -1104,6 +1110,20 @@ void knn_L2sqr_small_nx_4x4(
     if (nx > 64) {
         x_norms_vec.resize(nx);
         x_norms = x_norms_vec.data();
+    }
+
+    alignas(64) float y_norms_stack[4096];
+    std::vector<float> y_norms_vec;
+    float* y_norms_owned = nullptr;
+    const float* yn_all = y_norm2;
+    if (!yn_all) {
+        if (ny <= 4096) {
+            y_norms_owned = y_norms_stack;
+        } else {
+            y_norms_vec.resize(ny);
+            y_norms_owned = y_norms_vec.data();
+        }
+        yn_all = y_norms_owned;
     }
 
     // Pad per-task output blocks to 64B boundaries to avoid false sharing.
@@ -1127,16 +1147,101 @@ void knn_L2sqr_small_nx_4x4(
         }
     }
 
+    const int use_nt = static_cast<int>(
+            std::min(nt, std::max(n_tasks, size_t(1))));
+
     with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_L2_4X4>(
             [&]<SIMDLevel SL>() {
-                for (size_t i = 0; i < nx; ++i) {
-                    x_norms[i] = fvec_norm_L2sqr<SL>(x + i * d, d);
-                }
+                auto rescore_topk = [&](const float* xq,
+                                        float* hd,
+                                        int64_t* hi,
+                                        bool do_sort) {
+                    size_t valid_pos[64];
+                    std::vector<size_t> valid_vec;
+                    size_t* vpos = valid_pos;
+                    if (k > 64) {
+                        valid_vec.resize(k);
+                        vpos = valid_vec.data();
+                    }
+                    size_t nv = 0;
+                    for (size_t r = 0; r < k; ++r) {
+                        if (hi[r] >= 0) {
+                            vpos[nv++] = r;
+                        }
+                    }
+                    size_t r = 0;
+                    for (; r + 4 <= nv; r += 4) {
+                        float d0, d1, d2, d3;
+                        fvec_L2sqr_batch_4<SL>(
+                                xq,
+                                y + static_cast<size_t>(hi[vpos[r + 0]]) * d,
+                                y + static_cast<size_t>(hi[vpos[r + 1]]) * d,
+                                y + static_cast<size_t>(hi[vpos[r + 2]]) * d,
+                                y + static_cast<size_t>(hi[vpos[r + 3]]) * d,
+                                d,
+                                d0,
+                                d1,
+                                d2,
+                                d3);
+                        hd[vpos[r + 0]] = d0;
+                        hd[vpos[r + 1]] = d1;
+                        hd[vpos[r + 2]] = d2;
+                        hd[vpos[r + 3]] = d3;
+                    }
+                    for (; r < nv; ++r) {
+                        hd[vpos[r]] = fvec_L2sqr<SL>(
+                                xq,
+                                y + static_cast<size_t>(hi[vpos[r]]) * d,
+                                d);
+                    }
+                    if (do_sort) {
+                        struct Pair {
+                            float d;
+                            int64_t id;
+                        };
+                        Pair pstack[64];
+                        std::vector<Pair> pvec;
+                        Pair* parr = pstack;
+                        if (k > 64) {
+                            pvec.resize(k);
+                            parr = pvec.data();
+                        }
+                        for (size_t i = 0; i < k; ++i) {
+                            parr[i] = {hd[i], hi[i]};
+                        }
+                        std::sort(
+                                parr,
+                                parr + k,
+                                [](const Pair& a, const Pair& b) {
+                                    if ((a.id < 0) != (b.id < 0)) {
+                                        return a.id >= 0;
+                                    }
+                                    return a.d < b.d;
+                                });
+                        for (size_t i = 0; i < k; ++i) {
+                            hd[i] = parr[i].d;
+                            hi[i] = parr[i].id;
+                        }
+                    }
+                };
 
-                // Single OpenMP parallel-for with ZERO internal barriers.
-#pragma omp parallel for schedule(static) num_threads(static_cast<int>(std::min(nt, std::max(n_tasks, size_t(1))))) if (n_tasks > 1)
-                for (int64_t task = 0; task < static_cast<int64_t>(n_tasks);
-                     ++task) {
+#pragma omp parallel num_threads(use_nt) if (use_nt > 1)
+                {
+#pragma omp for schedule(static) nowait
+                    for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
+                        x_norms[i] = fvec_norm_L2sqr<SL>(
+                                x + static_cast<size_t>(i) * d, d);
+                    }
+                    if (y_norms_owned) {
+#pragma omp for schedule(static)
+                        for (int64_t j = 0; j < static_cast<int64_t>(ny); ++j) {
+                            y_norms_owned[j] = fvec_norm_L2sqr<SL>(
+                                    y + static_cast<size_t>(j) * d, d);
+                        }
+                    } else {
+#pragma omp barrier
+                    }
+
                     alignas(64) float loc_d_stack[4 * 64];
                     alignas(64) int64_t loc_i_stack[4 * 64];
                     std::vector<float> loc_d_vec;
@@ -1151,121 +1256,137 @@ void knn_L2sqr_small_nx_4x4(
                     }
 
                     constexpr size_t kBlockY = 128;
-                    alignas(64) float yn_buf[kBlockY];
                     alignas(64) float ip_buf[4 * kBlockY];
 
-                    const size_t qg = static_cast<size_t>(task) / n_ytiles;
-                    const size_t yt = static_cast<size_t>(task) % n_ytiles;
-                    const size_t q0_idx = qg * 4;
-                    const size_t q_cnt = std::min<size_t>(4, nx - q0_idx);
-                    const size_t j_begin = yt * ny / n_ytiles;
-                    const size_t j_end = (yt + 1) * ny / n_ytiles;
+#pragma omp for schedule(static)
+                    for (int64_t task = 0; task < static_cast<int64_t>(n_tasks);
+                         ++task) {
+                        const size_t qg = static_cast<size_t>(task) / n_ytiles;
+                        const size_t yt = static_cast<size_t>(task) % n_ytiles;
+                        const size_t q0_idx = qg * 4;
+                        const size_t q_cnt = std::min<size_t>(4, nx - q0_idx);
+                        const size_t j_begin = yt * ny / n_ytiles;
+                        const size_t j_end = (yt + 1) * ny / n_ytiles;
 
-                    for (size_t q = 0; q < q_cnt; ++q) {
-                        heap_heapify<C>(k, loc_d + q * k, loc_i + q * k);
-                    }
+                        for (size_t q = 0; q < q_cnt; ++q) {
+                            heap_heapify<C>(k, loc_d + q * k, loc_i + q * k);
+                        }
 
-                    if (q_cnt == 4) {
-                        const float* x0 = x + (q0_idx + 0) * d;
-                        const float* x1 = x + (q0_idx + 1) * d;
-                        const float* x2 = x + (q0_idx + 2) * d;
-                        const float* x3 = x + (q0_idx + 3) * d;
-                        const float* xs[4] = {x0, x1, x2, x3};
-                        const float xn[4] = {
-                                x_norms[q0_idx + 0],
-                                x_norms[q0_idx + 1],
-                                x_norms[q0_idx + 2],
-                                x_norms[q0_idx + 3]};
-                        float thr[4] = {
-                                loc_d[0 * k],
-                                loc_d[1 * k],
-                                loc_d[2 * k],
-                                loc_d[3 * k]};
+                        if (q_cnt == 4) {
+                            const float* x0 = x + (q0_idx + 0) * d;
+                            const float* x1 = x + (q0_idx + 1) * d;
+                            const float* x2 = x + (q0_idx + 2) * d;
+                            const float* x3 = x + (q0_idx + 3) * d;
+                            const float* xs[4] = {x0, x1, x2, x3};
+                            const float xn[4] = {
+                                    x_norms[q0_idx + 0],
+                                    x_norms[q0_idx + 1],
+                                    x_norms[q0_idx + 2],
+                                    x_norms[q0_idx + 3]};
+                            float thr[4] = {
+                                    loc_d[0 * k],
+                                    loc_d[1 * k],
+                                    loc_d[2 * k],
+                                    loc_d[3 * k]};
 
-                        for (size_t j0 = j_begin; j0 < j_end; j0 += kBlockY) {
-                            const size_t bny = std::min(kBlockY, j_end - j0);
-                            const float* y_blk = y + j0 * d;
-                            const float* yn_blk =
-                                    y_norm2 ? (y_norm2 + j0) : yn_buf;
-                            if (!y_norm2) {
-                                for (size_t jj = 0; jj < bny; ++jj) {
-                                    yn_buf[jj] = fvec_norm_L2sqr<SL>(
-                                            y_blk + jj * d, d);
-                                }
-                            }
-                            fvec_ip_4q_block<SL>(
-                                    x0, x1, x2, x3, y_blk, d, bny, ip_buf);
-                            for (size_t q = 0; q < 4; ++q) {
-                                float* hd = loc_d + q * k;
-                                int64_t* hi = loc_i + q * k;
-                                const float* ip_q = ip_buf + q * bny;
-                                const float xnq = xn[q];
-                                float tq = thr[q];
-                                for (size_t jj = 0; jj < bny; ++jj) {
-                                    float nsum = xnq + yn_blk[jj];
-                                    float lb = nsum - 2.0f * ip_q[jj] -
-                                            nsum * eps_margin;
-                                    if (lb < tq) {
-                                        size_t j = j0 + jj;
-                                        float exact = fvec_L2sqr<SL>(
-                                                xs[q], y + j * d, d);
-                                        if (exact < tq) {
-                                            maxheap_replace_top(
-                                                    k,
-                                                    hd,
-                                                    hi,
-                                                    exact,
-                                                    static_cast<int64_t>(j));
-                                            tq = hd[0];
+                            for (size_t j0 = j_begin; j0 < j_end;
+                                 j0 += kBlockY) {
+                                const size_t bny =
+                                        std::min(kBlockY, j_end - j0);
+                                const float* y_blk = y + j0 * d;
+                                const float* yn_blk = yn_all + j0;
+                                fvec_ip_4q_block<SL>(
+                                        x0, x1, x2, x3, y_blk, d, bny, ip_buf);
+                                for (size_t q = 0; q < 4; ++q) {
+                                    float* hd = loc_d + q * k;
+                                    int64_t* hi = loc_i + q * k;
+                                    const float* ip_q = ip_buf + q * bny;
+                                    const float xnq = xn[q];
+                                    float tq = thr[q];
+                                    for (size_t jj = 0; jj < bny; ++jj) {
+                                        const float nsum = xnq + yn_blk[jj];
+                                        const float raw =
+                                                nsum - 2.0f * ip_q[jj];
+                                        const float err = nsum * eps_margin;
+                                        if (raw - 2.0f * err < tq) {
+                                            const size_t j = j0 + jj;
+                                            float cand_d;
+                                            if (raw <= nsum * 1e-2f ||
+                                                raw + 2.0f * err >= tq) {
+                                                cand_d = fvec_L2sqr<SL>(
+                                                        xs[q], y + j * d, d);
+                                            } else {
+                                                cand_d = raw;
+                                            }
+                                            if (cand_d < tq) {
+                                                maxheap_replace_top(
+                                                        k,
+                                                        hd,
+                                                        hi,
+                                                        cand_d,
+                                                        static_cast<int64_t>(
+                                                                j));
+                                                tq = hd[0];
+                                            }
                                         }
                                     }
-                                }
-                                thr[q] = tq;
-                            }
-                        }
-                    } else {
-                        for (size_t q = 0; q < q_cnt; ++q) {
-                            const float* xq = x + (q0_idx + q) * d;
-                            float* hd = loc_d + q * k;
-                            int64_t* hi = loc_i + q * k;
-                            float tq = hd[0];
-                            for (size_t j = j_begin; j < j_end; ++j) {
-                                float dj = fvec_L2sqr<SL>(xq, y + j * d, d);
-                                if (dj < tq) {
-                                    maxheap_replace_top(
-                                            k, hd, hi, dj, int64_t(j));
-                                    tq = hd[0];
+                                    thr[q] = tq;
                                 }
                             }
-                        }
-                    }
 
-                    if (n_ytiles == 1) {
-                        for (size_t q = 0; q < q_cnt; ++q) {
-                            heap_reorder<C>(k, loc_d + q * k, loc_i + q * k);
-                            std::memcpy(
-                                    vals + (q0_idx + q) * k,
-                                    loc_d + q * k,
-                                    sizeof(float) * k);
-                            std::memcpy(
-                                    ids + (q0_idx + q) * k,
-                                    loc_i + q * k,
-                                    sizeof(int64_t) * k);
+                            for (size_t q = 0; q < 4; ++q) {
+                                rescore_topk(
+                                        xs[q],
+                                        loc_d + q * k,
+                                        loc_i + q * k,
+                                        n_ytiles == 1);
+                            }
+                        } else {
+                            for (size_t q = 0; q < q_cnt; ++q) {
+                                const float* xq = x + (q0_idx + q) * d;
+                                float* hd = loc_d + q * k;
+                                int64_t* hi = loc_i + q * k;
+                                float tq = hd[0];
+                                for (size_t j = j_begin; j < j_end; ++j) {
+                                    float dj = fvec_L2sqr<SL>(xq, y + j * d, d);
+                                    if (dj < tq) {
+                                        maxheap_replace_top(
+                                                k, hd, hi, dj, int64_t(j));
+                                        tq = hd[0];
+                                    }
+                                }
+                                if (n_ytiles == 1) {
+                                    heap_reorder<C>(k, hd, hi);
+                                }
+                            }
                         }
-                    } else {
-                        for (size_t q = 0; q < q_cnt; ++q) {
-                            std::memcpy(
-                                    tile_dis +
-                                            (yt * nx + q0_idx + q) *
-                                                    tile_stride,
-                                    loc_d + q * k,
-                                    sizeof(float) * k);
-                            std::memcpy(
-                                    tile_ids +
-                                            (yt * nx + q0_idx + q) *
-                                                    tile_stride,
-                                    loc_i + q * k,
-                                    sizeof(int64_t) * k);
+
+                        if (n_ytiles == 1) {
+                            for (size_t q = 0; q < q_cnt; ++q) {
+                                std::memcpy(
+                                        vals + (q0_idx + q) * k,
+                                        loc_d + q * k,
+                                        sizeof(float) * k);
+                                std::memcpy(
+                                        ids + (q0_idx + q) * k,
+                                        loc_i + q * k,
+                                        sizeof(int64_t) * k);
+                            }
+                        } else {
+                            for (size_t q = 0; q < q_cnt; ++q) {
+                                std::memcpy(
+                                        tile_dis +
+                                                (yt * nx + q0_idx + q) *
+                                                        tile_stride,
+                                        loc_d + q * k,
+                                        sizeof(float) * k);
+                                std::memcpy(
+                                        tile_ids +
+                                                (yt * nx + q0_idx + q) *
+                                                        tile_stride,
+                                        loc_i + q * k,
+                                        sizeof(int64_t) * k);
+                            }
                         }
                     }
                 }
@@ -1275,9 +1396,8 @@ void knn_L2sqr_small_nx_4x4(
         for (size_t i = 0; i < nx; ++i) {
             float* out_d = vals + i * k;
             int64_t* out_i = ids + i * k;
-            std::memcpy(out_d, tile_dis + i * tile_stride, sizeof(float) * k);
-            std::memcpy(out_i, tile_ids + i * tile_stride, sizeof(int64_t) * k);
-            for (size_t yt = 1; yt < n_ytiles; ++yt) {
+            heap_heapify<C>(k, out_d, out_i);
+            for (size_t yt = 0; yt < n_ytiles; ++yt) {
                 const float* td = tile_dis + (yt * nx + i) * tile_stride;
                 const int64_t* ti = tile_ids + (yt * nx + i) * tile_stride;
                 for (size_t r = 0; r < k; ++r) {
@@ -1315,7 +1435,8 @@ void knn_L2sqr(
         return;
     }
 
-    if (!sel && nx >= 4 && !should_use_blas(nx, ny, d) && ny >= 256 && k > 0) {
+    if (!sel && nx >= 4 && ny >= 256 && k > 0 &&
+        (!should_use_blas(nx, ny, d) || (ny <= 4096 && d >= 32))) {
         knn_L2sqr_small_nx_4x4(x, y, d, nx, ny, k, vals, ids, y_norm2);
     } else if (should_use_db_parallel(nx, ny, k, sel)) {
         knn_db_parallel_impl<CMax<float, int64_t>>(

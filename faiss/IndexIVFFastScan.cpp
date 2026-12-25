@@ -16,6 +16,7 @@
 
 #include <memory>
 
+#include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/impl/AuxIndexStructures.h>
 #include <faiss/impl/FaissAssert.h>
@@ -526,25 +527,42 @@ void search_implem_12_list_major(
     const size_t block_stride = index->get_block_stride();
     const int actual_qbs2 = static_cast<int>(index->qbs2 ? index->qbs2 : 11);
 
-    // 1. Parallel chunked coarse quantization (chunks <= 16 stay below
-    // distance_compute_blas_threshold=20, avoiding 16-thread OpenBLAS
-    // contention inside OpenMP).
+    // 1. Parallel coarse quantization: for small Flat L2 quantizers
+    // (ntotal <= 4096), call quantizer->search once so knn_L2sqr computes
+    // centroid norms once and runs its single-team OpenMP pure-FMA micro-GEMM.
     if (!cq.done()) {
         cq.dis_buffer.resize(static_cast<size_t>(n) * cur_nprobe);
         cq.ids_buffer.resize(static_cast<size_t>(n) * cur_nprobe);
-        constexpr idx_t cq_chunk = 16;
-        const idx_t n_chunks = (n + cq_chunk - 1) / cq_chunk;
-#pragma omp parallel for schedule(static)
-        for (idx_t c = 0; c < n_chunks; ++c) {
-            const idx_t i0 = c * cq_chunk;
-            const idx_t i1 = std::min(i0 + cq_chunk, n);
+        const bool flat_small_l2 =
+                index->quantizer->metric_type == METRIC_L2 &&
+                index->quantizer->ntotal >= 256 &&
+                index->quantizer->ntotal <= 4096 && d >= 32 &&
+                dynamic_cast<const IndexFlat*>(index->quantizer) != nullptr;
+        if (flat_small_l2) {
             index->quantizer->search(
-                    i1 - i0,
-                    x + static_cast<size_t>(i0) * d,
+                    n,
+                    x,
                     cur_nprobe,
-                    cq.dis_buffer.data() + static_cast<size_t>(i0) * cur_nprobe,
-                    cq.ids_buffer.data() + static_cast<size_t>(i0) * cur_nprobe,
+                    cq.dis_buffer.data(),
+                    cq.ids_buffer.data(),
                     quantizer_params);
+        } else {
+            constexpr idx_t cq_chunk = 16;
+            const idx_t n_chunks = (n + cq_chunk - 1) / cq_chunk;
+#pragma omp parallel for schedule(static)
+            for (idx_t c = 0; c < n_chunks; ++c) {
+                const idx_t i0 = c * cq_chunk;
+                const idx_t i1 = std::min(i0 + cq_chunk, n);
+                index->quantizer->search(
+                        i1 - i0,
+                        x + static_cast<size_t>(i0) * d,
+                        cur_nprobe,
+                        cq.dis_buffer.data() +
+                                static_cast<size_t>(i0) * cur_nprobe,
+                        cq.ids_buffer.data() +
+                                static_cast<size_t>(i0) * cur_nprobe,
+                        quantizer_params);
+            }
         }
         cq.dis = cq.dis_buffer.data();
         cq.ids = cq.ids_buffer.data();
