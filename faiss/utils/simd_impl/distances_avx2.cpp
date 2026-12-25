@@ -37,8 +37,94 @@ int sgemm_(
 }
 
 #define THE_SIMD_LEVEL SIMDLevel::AVX2
+#define FAISS_CUSTOM_L2SQR_BATCH_4
 // NOLINTNEXTLINE(facebook-hte-InlineHeader)
 #include <faiss/utils/simd_impl/distances_autovec-inl.h>
+
+namespace faiss {
+
+template <>
+void fvec_L2sqr_batch_4<SIMDLevel::AVX2>(
+        const float* __restrict x,
+        const float* __restrict y0,
+        const float* __restrict y1,
+        const float* __restrict y2,
+        const float* __restrict y3,
+        const size_t d,
+        float& dis0,
+        float& dis1,
+        float& dis2,
+        float& dis3) {
+    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+
+    size_t i = 0;
+    for (; i + 16 <= d; i += 16) {
+        __m256 vx_a = _mm256_loadu_ps(x + i);
+        __m256 t0 = _mm256_sub_ps(vx_a, _mm256_loadu_ps(y0 + i));
+        __m256 t1 = _mm256_sub_ps(vx_a, _mm256_loadu_ps(y1 + i));
+        a0 = _mm256_fmadd_ps(t0, t0, a0);
+        a1 = _mm256_fmadd_ps(t1, t1, a1);
+        t0 = _mm256_sub_ps(vx_a, _mm256_loadu_ps(y2 + i));
+        t1 = _mm256_sub_ps(vx_a, _mm256_loadu_ps(y3 + i));
+        a2 = _mm256_fmadd_ps(t0, t0, a2);
+        a3 = _mm256_fmadd_ps(t1, t1, a3);
+
+        __m256 vx_b = _mm256_loadu_ps(x + i + 8);
+        t0 = _mm256_sub_ps(vx_b, _mm256_loadu_ps(y0 + i + 8));
+        t1 = _mm256_sub_ps(vx_b, _mm256_loadu_ps(y1 + i + 8));
+        b0 = _mm256_fmadd_ps(t0, t0, b0);
+        b1 = _mm256_fmadd_ps(t1, t1, b1);
+        t0 = _mm256_sub_ps(vx_b, _mm256_loadu_ps(y2 + i + 8));
+        t1 = _mm256_sub_ps(vx_b, _mm256_loadu_ps(y3 + i + 8));
+        b2 = _mm256_fmadd_ps(t0, t0, b2);
+        b3 = _mm256_fmadd_ps(t1, t1, b3);
+    }
+
+    a0 = _mm256_add_ps(a0, b0);
+    a1 = _mm256_add_ps(a1, b1);
+    a2 = _mm256_add_ps(a2, b2);
+    a3 = _mm256_add_ps(a3, b3);
+
+    for (; i + 8 <= d; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 t0 = _mm256_sub_ps(vx, _mm256_loadu_ps(y0 + i));
+        __m256 t1 = _mm256_sub_ps(vx, _mm256_loadu_ps(y1 + i));
+        a0 = _mm256_fmadd_ps(t0, t0, a0);
+        a1 = _mm256_fmadd_ps(t1, t1, a1);
+        t0 = _mm256_sub_ps(vx, _mm256_loadu_ps(y2 + i));
+        t1 = _mm256_sub_ps(vx, _mm256_loadu_ps(y3 + i));
+        a2 = _mm256_fmadd_ps(t0, t0, a2);
+        a3 = _mm256_fmadd_ps(t1, t1, a3);
+    }
+
+    auto hsum8 = [](__m256 v) -> float {
+        __m128 lo = _mm256_castps256_ps128(v);
+        __m128 hi = _mm256_extractf128_ps(v, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+
+    float s0 = hsum8(a0), s1 = hsum8(a1), s2 = hsum8(a2), s3 = hsum8(a3);
+    for (; i < d; ++i) {
+        float fx = x[i];
+        float q0 = fx - y0[i]; s0 += q0 * q0;
+        float q1 = fx - y1[i]; s1 += q1 * q1;
+        float q2 = fx - y2[i]; s2 += q2 * q2;
+        float q3 = fx - y3[i]; s3 += q3 * q3;
+    }
+
+    dis0 = s0;
+    dis1 = s1;
+    dis2 = s2;
+    dis3 = s3;
+}
+
+} // namespace faiss
 
 // NOLINTNEXTLINE(facebook-hte-InlineHeader)
 #include <faiss/utils/simd_impl/distances_simdlib256.h>

@@ -464,6 +464,8 @@ void hnsw_search(
             } catch (...) {
                 omp_capture_exception(ex, [&] { interrupt = true; });
             }
+            auto* rq = dis ? dynamic_cast<RaBitQDistanceComputer*>(dis.get())
+                           : nullptr;
 
 #pragma omp for reduction(                                               \
                 + : n1, n2, ndis, nhops, n_rabitq_1bit, n_rabitq_refine) \
@@ -475,7 +477,6 @@ void hnsw_search(
                 try {
                     res->begin(i);
                     dis->set_query(x + i * index->d);
-                    auto* rq = dynamic_cast<RaBitQDistanceComputer*>(dis.get());
                     if (rq) {
                         rq->stats.reset();
                     }

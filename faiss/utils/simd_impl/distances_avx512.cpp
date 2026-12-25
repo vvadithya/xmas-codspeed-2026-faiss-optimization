@@ -40,7 +40,90 @@ int sgemm_(
 }
 
 #define THE_SIMD_LEVEL SIMDLevel::AVX512
+#define FAISS_CUSTOM_L2SQR_BATCH_4
 #include <faiss/utils/simd_impl/distances_autovec-inl.h>
+
+namespace faiss {
+
+template <>
+void fvec_L2sqr_batch_4<SIMDLevel::AVX512>(
+        const float* __restrict x,
+        const float* __restrict y0,
+        const float* __restrict y1,
+        const float* __restrict y2,
+        const float* __restrict y3,
+        const size_t d,
+        float& dis0,
+        float& dis1,
+        float& dis2,
+        float& dis3) {
+    __m512 a0 = _mm512_setzero_ps(), b0 = _mm512_setzero_ps();
+    __m512 a1 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), b2 = _mm512_setzero_ps();
+    __m512 a3 = _mm512_setzero_ps(), b3 = _mm512_setzero_ps();
+
+    size_t i = 0;
+    for (; i + 32 <= d; i += 32) {
+        __m512 vx_a = _mm512_loadu_ps(x + i);
+        __m512 vx_b = _mm512_loadu_ps(x + i + 16);
+
+        __m512 t0 = _mm512_sub_ps(vx_a, _mm512_loadu_ps(y0 + i));
+        __m512 t1 = _mm512_sub_ps(vx_a, _mm512_loadu_ps(y1 + i));
+        __m512 t2 = _mm512_sub_ps(vx_a, _mm512_loadu_ps(y2 + i));
+        __m512 t3 = _mm512_sub_ps(vx_a, _mm512_loadu_ps(y3 + i));
+        a0 = _mm512_fmadd_ps(t0, t0, a0);
+        a1 = _mm512_fmadd_ps(t1, t1, a1);
+        a2 = _mm512_fmadd_ps(t2, t2, a2);
+        a3 = _mm512_fmadd_ps(t3, t3, a3);
+
+        t0 = _mm512_sub_ps(vx_b, _mm512_loadu_ps(y0 + i + 16));
+        t1 = _mm512_sub_ps(vx_b, _mm512_loadu_ps(y1 + i + 16));
+        t2 = _mm512_sub_ps(vx_b, _mm512_loadu_ps(y2 + i + 16));
+        t3 = _mm512_sub_ps(vx_b, _mm512_loadu_ps(y3 + i + 16));
+        b0 = _mm512_fmadd_ps(t0, t0, b0);
+        b1 = _mm512_fmadd_ps(t1, t1, b1);
+        b2 = _mm512_fmadd_ps(t2, t2, b2);
+        b3 = _mm512_fmadd_ps(t3, t3, b3);
+    }
+
+    a0 = _mm512_add_ps(a0, b0);
+    a1 = _mm512_add_ps(a1, b1);
+    a2 = _mm512_add_ps(a2, b2);
+    a3 = _mm512_add_ps(a3, b3);
+
+    for (; i + 16 <= d; i += 16) {
+        __m512 vx = _mm512_loadu_ps(x + i);
+        __m512 t0 = _mm512_sub_ps(vx, _mm512_loadu_ps(y0 + i));
+        __m512 t1 = _mm512_sub_ps(vx, _mm512_loadu_ps(y1 + i));
+        __m512 t2 = _mm512_sub_ps(vx, _mm512_loadu_ps(y2 + i));
+        __m512 t3 = _mm512_sub_ps(vx, _mm512_loadu_ps(y3 + i));
+        a0 = _mm512_fmadd_ps(t0, t0, a0);
+        a1 = _mm512_fmadd_ps(t1, t1, a1);
+        a2 = _mm512_fmadd_ps(t2, t2, a2);
+        a3 = _mm512_fmadd_ps(t3, t3, a3);
+    }
+
+    if (i < d) {
+        __mmask16 mask = static_cast<__mmask16>((1u << (d - i)) - 1u);
+        __m512 vx = _mm512_maskz_loadu_ps(mask, x + i);
+        __m512 t0 = _mm512_sub_ps(vx, _mm512_maskz_loadu_ps(mask, y0 + i));
+        __m512 t1 = _mm512_sub_ps(vx, _mm512_maskz_loadu_ps(mask, y1 + i));
+        __m512 t2 = _mm512_sub_ps(vx, _mm512_maskz_loadu_ps(mask, y2 + i));
+        __m512 t3 = _mm512_sub_ps(vx, _mm512_maskz_loadu_ps(mask, y3 + i));
+        a0 = _mm512_fmadd_ps(t0, t0, a0);
+        a1 = _mm512_fmadd_ps(t1, t1, a1);
+        a2 = _mm512_fmadd_ps(t2, t2, a2);
+        a3 = _mm512_fmadd_ps(t3, t3, a3);
+    }
+
+    dis0 = _mm512_reduce_add_ps(a0);
+    dis1 = _mm512_reduce_add_ps(a1);
+    dis2 = _mm512_reduce_add_ps(a2);
+    dis3 = _mm512_reduce_add_ps(a3);
+}
+
+} // namespace faiss
+
 // NOLINTNEXTLINE(facebook-hte-InlineHeader)
 #include <faiss/utils/simd_impl/IVFFlatScanner-inl.h>
 
