@@ -7,8 +7,6 @@
 
 #include <faiss/IndexIVFFastScan.h>
 
-#include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <set>
 
@@ -16,7 +14,6 @@
 
 #include <memory>
 
-#include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/impl/AuxIndexStructures.h>
 #include <faiss/impl/FaissAssert.h>
@@ -499,340 +496,6 @@ int compute_search_nslice(
     return nslice;
 }
 
-template <class C>
-void search_implem_12_list_major(
-        const IndexIVFFastScan* index,
-        idx_t n,
-        const float* x,
-        idx_t k,
-        float* distances,
-        idx_t* labels,
-        CoarseQuantizedWithBuffer& cq,
-        int impl,
-        const FastScanDistancePostProcessing& context,
-        const IVFSearchParameters* params,
-        size_t* ndis_out,
-        size_t* nlist_out) {
-    constexpr bool is_max = C::is_max;
-    const size_t cur_nprobe = cq.nprobe;
-    const IDSelector* sel = params ? params->sel : nullptr;
-    const SearchParameters* quantizer_params =
-            params ? params->quantizer_params : nullptr;
-    const size_t d = static_cast<size_t>(index->d);
-    const size_t nlist = index->nlist;
-    const size_t M2 = index->M2;
-    const size_t ksub = index->ksub;
-    const size_t dim12 = ksub * M2;
-    const bool single_LUT = !index->lookup_table_is_3d();
-    const size_t block_stride = index->get_block_stride();
-    const int actual_qbs2 = static_cast<int>(index->qbs2 ? index->qbs2 : 11);
-
-    // 1. Parallel coarse quantization: for small Flat L2 quantizers
-    // (ntotal <= 4096), call quantizer->search once so knn_L2sqr computes
-    // centroid norms once and runs its single-team OpenMP pure-FMA micro-GEMM.
-    if (!cq.done()) {
-        cq.dis_buffer.resize(static_cast<size_t>(n) * cur_nprobe);
-        cq.ids_buffer.resize(static_cast<size_t>(n) * cur_nprobe);
-        const bool flat_small_l2 =
-                index->quantizer->metric_type == METRIC_L2 &&
-                index->quantizer->ntotal >= 256 &&
-                index->quantizer->ntotal <= 4096 && d >= 32 &&
-                dynamic_cast<const IndexFlat*>(index->quantizer) != nullptr;
-        if (flat_small_l2) {
-            index->quantizer->search(
-                    n,
-                    x,
-                    cur_nprobe,
-                    cq.dis_buffer.data(),
-                    cq.ids_buffer.data(),
-                    quantizer_params);
-        } else {
-            constexpr idx_t cq_chunk = 16;
-            const idx_t n_chunks = (n + cq_chunk - 1) / cq_chunk;
-#pragma omp parallel for schedule(static)
-            for (idx_t c = 0; c < n_chunks; ++c) {
-                const idx_t i0 = c * cq_chunk;
-                const idx_t i1 = std::min(i0 + cq_chunk, n);
-                index->quantizer->search(
-                        i1 - i0,
-                        x + static_cast<size_t>(i0) * d,
-                        cur_nprobe,
-                        cq.dis_buffer.data() +
-                                static_cast<size_t>(i0) * cur_nprobe,
-                        cq.ids_buffer.data() +
-                                static_cast<size_t>(i0) * cur_nprobe,
-                        quantizer_params);
-            }
-        }
-        cq.dis = cq.dis_buffer.data();
-        cq.ids = cq.ids_buffer.data();
-    }
-
-    // Choose query block size to keep 3D uint8 LUTs bounded (<= 64 MB,
-    // matching base's thread_dis_tables budget) and per-thread top-k buffers
-    // L2-resident (<= 384 KB/thread) while maximizing queries/list (qbs=0x344)
-    // and minimizing OpenMP barriers.
-    idx_t block_n = n;
-    if (!single_LUT) {
-        const size_t lut_per_q = dim12 * cur_nprobe;
-        const size_t target_bytes = 64 * 1024 * 1024;
-        const idx_t bn = static_cast<idx_t>(
-                target_bytes / std::max<size_t>(lut_per_q, 1));
-        block_n = std::clamp<idx_t>(bn, 64, n);
-    }
-    const idx_t max_bn_for_heaps = std::max<idx_t>(64, 32768 / std::max<idx_t>(k, 1));
-    block_n = std::min(block_n, max_bn_for_heaps);
-
-    struct ProbeEntry {
-        int qno;
-        int rank;
-    };
-    struct WorkList {
-        size_t list_no;
-        size_t start;
-        size_t count;
-        size_t list_size;
-        uint64_t work;
-    };
-
-    AlignedTable<uint8_t> dis_tables;
-    dis_tables.keep_capacity = true;
-    AlignedTable<uint16_t> biases;
-    biases.keep_capacity = true;
-    std::vector<float> normalizers;
-    std::vector<size_t> list_counts(nlist, 0);
-    std::vector<size_t> list_offsets(nlist + 1, 0);
-    std::vector<size_t> list_cursor(nlist, 0);
-    std::vector<ProbeEntry> csr_probes;
-    std::vector<WorkList> work_lists;
-    work_lists.reserve(nlist);
-
-    const int max_nt = omp_get_max_threads();
-    std::vector<std::vector<float>> all_t_dis(max_nt);
-    std::vector<std::vector<idx_t>> all_t_ids(max_nt);
-
-    size_t total_ndis = 0;
-    size_t total_nlist = 0;
-
-    for (idx_t qb0 = 0; qb0 < n; qb0 += block_n) {
-        const idx_t qb1 = std::min(qb0 + block_n, n);
-        const idx_t bn = qb1 - qb0;
-        const size_t n_probes = static_cast<size_t>(bn) * cur_nprobe;
-
-        CoarseQuantized cq_blk{
-                cur_nprobe,
-                cq.dis ? cq.dis + static_cast<size_t>(qb0) * cur_nprobe
-                       : nullptr,
-                cq.ids + static_cast<size_t>(qb0) * cur_nprobe};
-
-        FastScanDistancePostProcessing blk_ctx = context;
-        if (blk_ctx.query_factors != nullptr) {
-            blk_ctx.query_factors += static_cast<size_t>(qb0) * cur_nprobe;
-        }
-
-        normalizers.resize(2 * static_cast<size_t>(bn));
-        index->compute_LUT_uint8(
-                bn,
-                x + static_cast<size_t>(qb0) * d,
-                cq_blk,
-                dis_tables,
-                biases,
-                normalizers.data(),
-                blk_ctx);
-
-        // O(bn * nprobe) CSR grouping by list_no (replaces O(N log N) sort)
-        std::fill(list_counts.begin(), list_counts.end(), 0);
-        for (size_t ij = 0; ij < n_probes; ++ij) {
-            const idx_t lno = cq_blk.ids[ij];
-            if (lno >= 0 && static_cast<size_t>(lno) < nlist) {
-                list_counts[static_cast<size_t>(lno)]++;
-            }
-        }
-        size_t total_valid = 0;
-        work_lists.clear();
-        for (size_t l = 0; l < nlist; ++l) {
-            list_offsets[l] = total_valid;
-            list_cursor[l] = total_valid;
-            const size_t cnt = list_counts[l];
-            if (cnt > 0) {
-                const size_t ls = index->invlists->list_size(l);
-                if (ls > 0) {
-                    work_lists.push_back(WorkList{
-                            l,
-                            total_valid,
-                            cnt,
-                            ls,
-                            static_cast<uint64_t>(cnt) *
-                                    static_cast<uint64_t>(ls)});
-                }
-                total_valid += cnt;
-            }
-        }
-        list_offsets[nlist] = total_valid;
-        csr_probes.resize(total_valid);
-        for (idx_t q = 0; q < bn; ++q) {
-            const idx_t* q_ids = cq_blk.ids + static_cast<size_t>(q) * cur_nprobe;
-            for (size_t r = 0; r < cur_nprobe; ++r) {
-                const idx_t lno = q_ids[r];
-                if (lno >= 0 && static_cast<size_t>(lno) < nlist) {
-                    const size_t pos = list_cursor[static_cast<size_t>(lno)]++;
-                    csr_probes[pos] =
-                            ProbeEntry{static_cast<int>(q), static_cast<int>(r)};
-                }
-            }
-        }
-
-        // Keep work_lists in ascending list_no order (matching search_implem_12
-        // tie-breaking) and use dynamic,4 chunking for balanced load.
-
-        float* blk_dis = distances + static_cast<size_t>(qb0) * k;
-        idx_t* blk_ids = labels + static_cast<size_t>(qb0) * k;
-
-        const bool has_biases = biases.get() != nullptr;
-        const bool use_norms = (index->skip & 16) == 0;
-        const float init_dis0 = is_max ? std::numeric_limits<float>::max()
-                                       : std::numeric_limits<float>::lowest();
-
-        size_t blk_ndis = 0;
-        size_t blk_nlist = 0;
-        int active_nt = 1;
-
-#pragma omp parallel reduction(+ : blk_ndis, blk_nlist)
-        {
-            const int tid = omp_get_thread_num();
-            const int nt = omp_get_num_threads();
-#pragma omp single
-            { active_nt = nt; }
-
-            // One thread-local scanner for the entire block (zero per-list
-            // allocations, zero inner-loop locks, L2-resident top-k buffer).
-            auto& t_dis = all_t_dis[tid];
-            auto& t_ids = all_t_ids[tid];
-            t_dis.resize(static_cast<size_t>(bn) * k);
-            t_ids.resize(static_cast<size_t>(bn) * k);
-            t_dis[0] = init_dis0;
-
-            auto scanner = index->make_knn_scanner(
-                    is_max,
-                    bn,
-                    k,
-                    t_dis.data(),
-                    t_ids.data(),
-                    sel,
-                    impl,
-                    blk_ctx);
-            auto* handler = scanner->handler();
-            handler->begin(use_norms ? normalizers.data() : nullptr);
-
-            std::vector<int> q_map(actual_qbs2);
-            std::vector<int> lut_entries(actual_qbs2);
-            std::vector<int> probe_map;
-            probe_map.reserve(actual_qbs2);
-            std::vector<uint16_t> tmp_bias;
-            if (has_biases) {
-                tmp_bias.resize(actual_qbs2);
-                handler->dbias = tmp_bias.data();
-            }
-            AlignedTable<uint8_t> LUT(static_cast<size_t>(actual_qbs2) * dim12);
-
-#pragma omp for schedule(dynamic, 4)
-            for (size_t wi = 0; wi < work_lists.size(); ++wi) {
-                const WorkList& wl = work_lists[wi];
-                const size_t list_no = wl.list_no;
-                const size_t list_size = wl.list_size;
-
-                // Acquire codes & ids ONCE per list; reused across all
-                // query batches hitting this list (L1D-hot!).
-                InvertedLists::ScopedCodes codes(index->invlists, list_no);
-                InvertedLists::ScopedIds ids(index->invlists, list_no);
-
-                handler->ntotal = list_size;
-                handler->id_map = ids.get();
-
-                size_t p0 = wl.start;
-                const size_t p_end = wl.start + wl.count;
-                while (p0 < p_end) {
-                    const size_t p1 = std::min(p0 + actual_qbs2, p_end);
-                    const int nc = static_cast<int>(p1 - p0);
-                    const int qbs_for_list = pq4_preferred_qbs(nc);
-
-                    probe_map.resize(nc);
-                    for (int lq = 0; lq < nc; ++lq) {
-                        const ProbeEntry& pe = csr_probes[p0 + lq];
-                        q_map[lq] = pe.qno;
-                        probe_map[lq] = pe.rank;
-                        const size_t ij =
-                                static_cast<size_t>(pe.qno) * cur_nprobe +
-                                static_cast<size_t>(pe.rank);
-                        lut_entries[lq] =
-                                single_LUT ? pe.qno : static_cast<int>(ij);
-                        if (has_biases) {
-                            tmp_bias[lq] = biases[ij];
-                        }
-                    }
-
-                    pq4_pack_LUT_qbs_q_map(
-                            qbs_for_list,
-                            static_cast<int>(M2),
-                            dis_tables.get(),
-                            lut_entries.data(),
-                            LUT.get());
-
-                    handler->q_map = q_map.data();
-                    handler->set_list_context(list_no, probe_map);
-
-                    scanner->accumulate_loop_qbs(
-                            qbs_for_list,
-                            list_size,
-                            static_cast<int>(M2),
-                            codes.get(),
-                            LUT.get(),
-                            blk_ctx.pq2x4_scale,
-                            block_stride);
-
-                    blk_ndis += static_cast<size_t>(nc) * list_size;
-                    blk_nlist += 1;
-                    p0 = p1;
-                }
-            }
-
-            handler->end();
-#pragma omp barrier
-
-            // Lock-free parallel merge of the active_nt thread-local top-k
-            // results into the final output arrays (0 locks, 0 critical).
-#pragma omp for schedule(static)
-            for (idx_t q = 0; q < bn; ++q) {
-                float* gd = blk_dis + static_cast<size_t>(q) * k;
-                idx_t* gi = blk_ids + static_cast<size_t>(q) * k;
-                heap_heapify<C>(k, gd, gi);
-                const size_t off = static_cast<size_t>(q) * k;
-                for (int t = 0; t < active_nt; ++t) {
-                    const float* ld = all_t_dis[t].data() + off;
-                    const idx_t* li = all_t_ids[t].data() + off;
-                    for (idx_t j = 0; j < k; ++j) {
-                        if (li[j] < 0) {
-                            continue;
-                        }
-                        if (C::cmp(gd[0], ld[j])) {
-                            heap_replace_top<C>(k, gd, gi, ld[j], li[j]);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                heap_reorder<C>(k, gd, gi);
-            }
-        }
-
-        total_ndis += blk_ndis;
-        total_nlist += blk_nlist;
-    }
-
-    *ndis_out = total_ndis;
-    *nlist_out = total_nlist;
-}
-
 } // namespace
 
 std::unique_ptr<FastScanCodeScanner> IndexIVFFastScan::make_knn_scanner(
@@ -976,148 +639,85 @@ void IndexIVFFastScan::search_dispatch_implem(
                 }
             }
         } else {
-            // List-major parallel FastScan for implem 12/13 when n >= 32 and
-            // no multi-bit rotated_q buffer is needed: eliminates OpenBLAS
-            // contention in coarse quantization, reads each inverted list ONCE
-            // per query block, and achieves peak qbs=4 SIMD batching.
-            if ((impl == 12 || impl == 13) && bbs == 32 && n >= 32 &&
-                context.rotated_q == nullptr) {
-                if (is_max) {
-                    search_implem_12_list_major<CMax<float, idx_t>>(
-                            this,
-                            n,
-                            x,
-                            k,
-                            distances,
-                            labels,
-                            cq,
-                            impl,
-                            context,
-                            params,
-                            &ndis,
-                            &nlist_visited);
-                } else {
-                    search_implem_12_list_major<CMin<float, idx_t>>(
-                            this,
-                            n,
-                            x,
-                            k,
-                            distances,
-                            labels,
-                            cq,
-                            impl,
-                            context,
-                            params,
-                            &ndis,
-                            &nlist_visited);
-                }
+            // explicitly slice over threads
+            int nslice = compute_search_nslice(this, n, cq.nprobe);
+            if (impl == 14 || impl == 15) {
+                // this might require slicing if there are too
+                // many queries (for now we keep this simple)
+                search_implem_14(
+                        n, x, k, distances, labels, cq, impl, context, params);
             } else {
-                // explicitly slice over threads
-                int nslice = compute_search_nslice(this, n, cq.nprobe);
-                if (impl == 14 || impl == 15) {
-                    // this might require slicing if there are too
-                    // many queries (for now we keep this simple)
-                    search_implem_14(
-                            n, x, k, distances, labels, cq, impl, context, params);
-                } else {
-                    // Pre-quantize in chunks <= 16 when needed to avoid
-                    // multi-threaded OpenBLAS contention inside OMP slices.
-                    if (!cq.done() && n >= 32) {
-                        cq.dis_buffer.resize(
-                                static_cast<size_t>(n) * cur_nprobe);
-                        cq.ids_buffer.resize(
-                                static_cast<size_t>(n) * cur_nprobe);
-                        constexpr idx_t cq_chunk = 16;
-                        const idx_t n_chunks = (n + cq_chunk - 1) / cq_chunk;
-#pragma omp parallel for schedule(static)
-                        for (idx_t c = 0; c < n_chunks; ++c) {
-                            const idx_t i0 = c * cq_chunk;
-                            const idx_t i1 = std::min(i0 + cq_chunk, n);
-                            quantizer->search(
-                                    i1 - i0,
-                                    x + static_cast<size_t>(i0) * d,
-                                    cur_nprobe,
-                                    cq.dis_buffer.data() +
-                                            static_cast<size_t>(i0) * cur_nprobe,
-                                    cq.ids_buffer.data() +
-                                            static_cast<size_t>(i0) * cur_nprobe,
-                                    quantizer_params);
-                        }
-                        cq.dis = cq.dis_buffer.data();
-                        cq.ids = cq.ids_buffer.data();
-                    }
-                    // Size each thread's LUT here, on the calling thread: a
-                    // heap-profiler sample taken on an OpenMP worker unwinds
-                    // through libomp, which is very slow on aarch64. The tables
-                    // keep their capacity, so smaller slices do not reallocate.
-                    std::vector<AlignedTable<uint8_t>> thread_dis_tables(
-                            omp_get_max_threads());
-                    const size_t max_slice_n = (n + nslice - 1) / nslice;
-                    const size_t lut_per_query =
-                            ksub * M2 * (lookup_table_is_3d() ? cur_nprobe : 1);
-                    for (auto& t : thread_dis_tables) {
-                        t.keep_capacity = true;
-                        t.resize(max_slice_n * lut_per_query);
-                    }
+                // Size each thread's LUT here, on the calling thread: a
+                // heap-profiler sample taken on an OpenMP worker unwinds
+                // through libomp, which is very slow on aarch64. The tables
+                // keep their capacity, so smaller slices do not reallocate.
+                std::vector<AlignedTable<uint8_t>> thread_dis_tables(
+                        omp_get_max_threads());
+                const size_t max_slice_n = (n + nslice - 1) / nslice;
+                const size_t lut_per_query =
+                        ksub * M2 * (lookup_table_is_3d() ? cur_nprobe : 1);
+                for (auto& t : thread_dis_tables) {
+                    t.keep_capacity = true;
+                    t.resize(max_slice_n * lut_per_query);
+                }
 #pragma omp parallel for reduction(+ : ndis, nlist_visited)
-                    for (int slice = 0; slice < nslice; slice++) {
-                        AlignedTable<uint8_t>* dis_tables_buf =
-                                &thread_dis_tables.at(omp_get_thread_num());
-                        idx_t i0 = n * slice / nslice;
-                        idx_t i1 = n * (slice + 1) / nslice;
-                        float* dis_i = distances + i0 * k;
-                        idx_t* lab_i = labels + i0 * k;
-                        CoarseQuantizedSlice cq_i(cq, i0, i1);
-                        if (!cq_i.done()) {
-                            cq_i.quantize_slice(quantizer, x, quantizer_params);
-                        }
+                for (int slice = 0; slice < nslice; slice++) {
+                    AlignedTable<uint8_t>* dis_tables_buf =
+                            &thread_dis_tables.at(omp_get_thread_num());
+                    idx_t i0 = n * slice / nslice;
+                    idx_t i1 = n * (slice + 1) / nslice;
+                    float* dis_i = distances + i0 * k;
+                    idx_t* lab_i = labels + i0 * k;
+                    CoarseQuantizedSlice cq_i(cq, i0, i1);
+                    if (!cq_i.done()) {
+                        cq_i.quantize_slice(quantizer, x, quantizer_params);
+                    }
 
-                        // Create per-thread context with adjusted query_factors
-                        // pointer
-                        FastScanDistancePostProcessing thread_context = context;
-                        if (thread_context.query_factors != nullptr) {
-                            thread_context.query_factors += i0 * cur_nprobe;
-                        }
-                        if (thread_context.rotated_q != nullptr) {
-                            thread_context.rotated_q += i0 * cur_nprobe * d;
-                        }
+                    // Create per-thread context with adjusted query_factors
+                    // pointer
+                    FastScanDistancePostProcessing thread_context = context;
+                    if (thread_context.query_factors != nullptr) {
+                        thread_context.query_factors += i0 * cur_nprobe;
+                    }
+                    if (thread_context.rotated_q != nullptr) {
+                        thread_context.rotated_q += i0 * cur_nprobe * d;
+                    }
 
-                        auto scanner = make_knn_scanner(
-                                is_max,
+                    auto scanner = make_knn_scanner(
+                            is_max,
+                            i1 - i0,
+                            k,
+                            dis_i,
+                            lab_i,
+                            sel,
+                            impl,
+                            thread_context);
+                    auto* handler = scanner->handler();
+                    if (impl == 12 || impl == 13) {
+                        search_implem_12(
                                 i1 - i0,
+                                x + i0 * d,
+                                *handler,
+                                cq_i,
+                                &ndis,
+                                &nlist_visited,
+                                thread_context,
+                                params,
+                                *scanner,
+                                dis_tables_buf);
+                    } else {
+                        search_implem_10(
+                                i1 - i0,
+                                x + i0 * d,
                                 k,
-                                dis_i,
-                                lab_i,
-                                sel,
-                                impl,
-                                thread_context);
-                        auto* handler = scanner->handler();
-                        if (impl == 12 || impl == 13) {
-                            search_implem_12(
-                                    i1 - i0,
-                                    x + i0 * d,
-                                    *handler,
-                                    cq_i,
-                                    &ndis,
-                                    &nlist_visited,
-                                    thread_context,
-                                    params,
-                                    *scanner,
-                                    dis_tables_buf);
-                        } else {
-                            search_implem_10(
-                                    i1 - i0,
-                                    x + i0 * d,
-                                    k,
-                                    *handler,
-                                    cq_i,
-                                    &ndis,
-                                    &nlist_visited,
-                                    thread_context,
-                                    params,
-                                    *scanner,
-                                    dis_tables_buf);
-                        }
+                                *handler,
+                                cq_i,
+                                &ndis,
+                                &nlist_visited,
+                                thread_context,
+                                params,
+                                *scanner,
+                                dis_tables_buf);
                     }
                 }
             }
@@ -1676,7 +1276,6 @@ void IndexIVFFastScan::search_implem_12(
         // re-organize LUTs and biases into the right order
         int nc = static_cast<int>(i1 - i0);
 
-        memset(LUT.get(), -1, nc * dim12);
         int qbs_for_list = pq4_preferred_qbs(nc);
 
         for (size_t i = i0; i < i1; i++) {
