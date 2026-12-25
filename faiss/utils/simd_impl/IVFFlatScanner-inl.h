@@ -52,76 +52,49 @@ constexpr faiss::SIMDLevel THE_SL = THE_SIMD_LEVEL;
                         : SIMDLevel::NONE;                                     \
                 const size_t d = vd.d;                                         \
                 const float* y = reinterpret_cast<const float*>(codes);        \
+                const float eps_margin = std::min(                             \
+                        1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);         \
+                std::vector<float> y_norms(list_size);                         \
+                for (size_t j = 0; j < list_size; ++j) {                       \
+                    y_norms[j] = fvec_norm_L2sqr<THE_SL>(y + j * d, d);        \
+                }                                                              \
+                constexpr size_t kBlockY = 256;                                \
+                alignas(64) float ip_buf[4 * kBlockY];                         \
                 size_t qi = 0;                                                 \
                 for (; qi + 4 <= nq; qi += 4) {                                \
                     const float* q0 = queries[qi];                             \
                     const float* q1 = queries[qi + 1];                         \
                     const float* q2 = queries[qi + 2];                         \
                     const float* q3 = queries[qi + 3];                         \
-                    MultiQueryHits& h0 = hits[qi];                             \
-                    MultiQueryHits& h1 = hits[qi + 1];                         \
-                    MultiQueryHits& h2 = hits[qi + 2];                         \
-                    MultiQueryHits& h3 = hits[qi + 3];                         \
-                    const float t0 = h0.threshold;                             \
-                    const float t1 = h1.threshold;                             \
-                    const float t2 = h2.threshold;                             \
-                    const float t3 = h3.threshold;                             \
-                    size_t j = 0;                                              \
-                    for (; j + 4 <= list_size; j += 4) {                       \
-                        float out[16];                                         \
-                        fvec_L2sqr_batch_4x4<L2_4X4_SL>(                       \
-                                q0,                                            \
-                                q1,                                            \
-                                q2,                                            \
-                                q3,                                            \
-                                y + (j + 0) * d,                               \
-                                y + (j + 1) * d,                               \
-                                y + (j + 2) * d,                               \
-                                y + (j + 3) * d,                               \
-                                d,                                             \
-                                out);                                          \
-                        for (size_t v = 0; v < 4; ++v) {                       \
-                            idx_t id = ids[j + v];                             \
-                            if (out[0 + v] < t0) {                             \
-                                h0.dis.push_back(out[0 + v]);                  \
-                                h0.ids.push_back(id);                          \
+                    const float* qs[4] = {q0, q1, q2, q3};                     \
+                    const float xn[4] = {                                      \
+                            fvec_norm_L2sqr<THE_SL>(q0, d),                    \
+                            fvec_norm_L2sqr<THE_SL>(q1, d),                    \
+                            fvec_norm_L2sqr<THE_SL>(q2, d),                    \
+                            fvec_norm_L2sqr<THE_SL>(q3, d)};                   \
+                    for (size_t j0 = 0; j0 < list_size; j0 += kBlockY) {       \
+                        const size_t bny = std::min(kBlockY, list_size - j0);  \
+                        fvec_ip_4q_block<L2_4X4_SL>(                           \
+                                q0, q1, q2, q3, y + j0 * d, d, bny, ip_buf);   \
+                        const float* yn_blk = y_norms.data() + j0;             \
+                        for (size_t q = 0; q < 4; ++q) {                       \
+                            MultiQueryHits& hq = hits[qi + q];                 \
+                            const float tq = hq.threshold;                     \
+                            const float xnq = xn[q];                           \
+                            const float* ip_q = ip_buf + q * bny;              \
+                            for (size_t jj = 0; jj < bny; ++jj) {              \
+                                float nsum = xnq + yn_blk[jj];                 \
+                                float lb = nsum - 2.0f * ip_q[jj] -            \
+                                        nsum * eps_margin;                     \
+                                if (lb < tq) {                                 \
+                                    size_t j = j0 + jj;                        \
+                                    float exact = vd(qs[q], y + j * d);        \
+                                    if (exact < tq) {                          \
+                                        hq.dis.push_back(exact);               \
+                                        hq.ids.push_back(ids[j]);              \
+                                    }                                          \
+                                }                                              \
                             }                                                  \
-                            if (out[4 + v] < t1) {                             \
-                                h1.dis.push_back(out[4 + v]);                  \
-                                h1.ids.push_back(id);                          \
-                            }                                                  \
-                            if (out[8 + v] < t2) {                             \
-                                h2.dis.push_back(out[8 + v]);                  \
-                                h2.ids.push_back(id);                          \
-                            }                                                  \
-                            if (out[12 + v] < t3) {                            \
-                                h3.dis.push_back(out[12 + v]);                 \
-                                h3.ids.push_back(id);                          \
-                            }                                                  \
-                        }                                                      \
-                    }                                                          \
-                    for (; j < list_size; ++j) {                               \
-                        const float* yj = y + j * d;                           \
-                        idx_t id = ids[j];                                     \
-                        float d0 = vd(q0, yj);                                 \
-                        if (d0 < t0) {                                         \
-                            h0.dis.push_back(d0);                              \
-                            h0.ids.push_back(id);                              \
-                        }                                                      \
-                        float d1 = vd(q1, yj);                                 \
-                        if (d1 < t1) {                                         \
-                            h1.dis.push_back(d1);                              \
-                            h1.ids.push_back(id);                              \
-                        }                                                      \
-                        float d2 = vd(q2, yj);                                 \
-                        if (d2 < t2) {                                         \
-                            h2.dis.push_back(d2);                              \
-                            h2.ids.push_back(id);                              \
-                        }                                                      \
-                        float d3 = vd(q3, yj);                                 \
-                        if (d3 < t3) {                                         \
-                            h3.dis.push_back(d3);                              \
-                            h3.ids.push_back(id);                              \
                         }                                                      \
                     }                                                          \
                 }                                                              \

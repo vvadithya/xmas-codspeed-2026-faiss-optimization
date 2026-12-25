@@ -358,7 +358,28 @@ void exhaustive_L2sqr_seq(
                 const float* x_i = x + i * d;
                 const float* y_j = y;
                 resi.begin(i);
-                for (size_t j = 0; j < ny; j++, y_j += d) {
+                size_t j = 0;
+                if (!res.sel) {
+                    for (; j + 4 <= ny; j += 4, y_j += 4 * d) {
+                        float d0, d1, d2, d3;
+                        fvec_L2sqr_batch_4<SL>(
+                                x_i,
+                                y_j,
+                                y_j + d,
+                                y_j + 2 * d,
+                                y_j + 3 * d,
+                                d,
+                                d0,
+                                d1,
+                                d2,
+                                d3);
+                        resi.add_result(d0, j);
+                        resi.add_result(d1, j + 1);
+                        resi.add_result(d2, j + 2);
+                        resi.add_result(d3, j + 3);
+                    }
+                }
+                for (; j < ny; j++, y_j += d) {
                     if (!res.is_in_selection(j)) {
                         continue;
                     }
@@ -1048,6 +1069,228 @@ void knn_inner_product(
     knn_inner_product(x, y, d, nx, ny, res->k, res->val, res->ids, sel);
 }
 
+void knn_L2sqr_small_nx_4x4(
+        const float* x,
+        const float* y,
+        size_t d,
+        size_t nx,
+        size_t ny,
+        size_t k,
+        float* vals,
+        int64_t* ids,
+        const float* y_norm2) {
+    using C = CMax<float, int64_t>;
+    const size_t n_qgroups = (nx + 3) / 4;
+    const size_t nt = static_cast<size_t>(std::max(1, omp_get_max_threads()));
+    // Only split along ny when each y-tile has enough work to amortize OpenMP
+    // wake/merge overhead (~4M multiply-adds per tile).
+    const size_t min_tile_ny =
+            std::max<size_t>(2048, (4ULL << 20) / std::max<size_t>(d, 1));
+    const size_t n_ytiles = std::max<size_t>(
+            1,
+            std::min<size_t>(
+                    ny / min_tile_ny, (nt + n_qgroups - 1) / n_qgroups));
+    const size_t n_tasks = n_qgroups * n_ytiles;
+
+    // Conservative FP32 cancellation error margin for norm-based L2 lower bound.
+    // Every candidate whose lower bound beats the current exact top-k threshold
+    // is rescored with exact fvec_L2sqr<SL> before entering the heap.
+    const float eps_margin =
+            std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
+
+    alignas(64) float x_norms_stack[64];
+    std::vector<float> x_norms_vec;
+    float* x_norms = x_norms_stack;
+    if (nx > 64) {
+        x_norms_vec.resize(nx);
+        x_norms = x_norms_vec.data();
+    }
+
+    // Pad per-task output blocks to 64B boundaries to avoid false sharing.
+    const size_t tile_stride = std::max<size_t>(k, 16);
+    const size_t tile_total = n_ytiles * nx * tile_stride;
+    alignas(64) float tile_dis_stack[4096];
+    alignas(64) int64_t tile_ids_stack[4096];
+    std::vector<float> tile_dis_vec;
+    std::vector<int64_t> tile_ids_vec;
+    float* tile_dis = nullptr;
+    int64_t* tile_ids = nullptr;
+    if (n_ytiles > 1) {
+        if (tile_total <= 4096) {
+            tile_dis = tile_dis_stack;
+            tile_ids = tile_ids_stack;
+        } else {
+            tile_dis_vec.resize(tile_total);
+            tile_ids_vec.resize(tile_total);
+            tile_dis = tile_dis_vec.data();
+            tile_ids = tile_ids_vec.data();
+        }
+    }
+
+    with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_L2_4X4>(
+            [&]<SIMDLevel SL>() {
+                for (size_t i = 0; i < nx; ++i) {
+                    x_norms[i] = fvec_norm_L2sqr<SL>(x + i * d, d);
+                }
+
+                // Single OpenMP parallel-for with ZERO internal barriers.
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(std::min(nt, std::max(n_tasks, size_t(1))))) if (n_tasks > 1)
+                for (int64_t task = 0; task < static_cast<int64_t>(n_tasks);
+                     ++task) {
+                    alignas(64) float loc_d_stack[4 * 64];
+                    alignas(64) int64_t loc_i_stack[4 * 64];
+                    std::vector<float> loc_d_vec;
+                    std::vector<int64_t> loc_i_vec;
+                    float* loc_d = loc_d_stack;
+                    int64_t* loc_i = loc_i_stack;
+                    if (k > 64) {
+                        loc_d_vec.resize(4 * k);
+                        loc_i_vec.resize(4 * k);
+                        loc_d = loc_d_vec.data();
+                        loc_i = loc_i_vec.data();
+                    }
+
+                    constexpr size_t kBlockY = 128;
+                    alignas(64) float yn_buf[kBlockY];
+                    alignas(64) float ip_buf[4 * kBlockY];
+
+                    const size_t qg = static_cast<size_t>(task) / n_ytiles;
+                    const size_t yt = static_cast<size_t>(task) % n_ytiles;
+                    const size_t q0_idx = qg * 4;
+                    const size_t q_cnt = std::min<size_t>(4, nx - q0_idx);
+                    const size_t j_begin = yt * ny / n_ytiles;
+                    const size_t j_end = (yt + 1) * ny / n_ytiles;
+
+                    for (size_t q = 0; q < q_cnt; ++q) {
+                        heap_heapify<C>(k, loc_d + q * k, loc_i + q * k);
+                    }
+
+                    if (q_cnt == 4) {
+                        const float* x0 = x + (q0_idx + 0) * d;
+                        const float* x1 = x + (q0_idx + 1) * d;
+                        const float* x2 = x + (q0_idx + 2) * d;
+                        const float* x3 = x + (q0_idx + 3) * d;
+                        const float* xs[4] = {x0, x1, x2, x3};
+                        const float xn[4] = {
+                                x_norms[q0_idx + 0],
+                                x_norms[q0_idx + 1],
+                                x_norms[q0_idx + 2],
+                                x_norms[q0_idx + 3]};
+                        float thr[4] = {
+                                loc_d[0 * k],
+                                loc_d[1 * k],
+                                loc_d[2 * k],
+                                loc_d[3 * k]};
+
+                        for (size_t j0 = j_begin; j0 < j_end; j0 += kBlockY) {
+                            const size_t bny = std::min(kBlockY, j_end - j0);
+                            const float* y_blk = y + j0 * d;
+                            const float* yn_blk =
+                                    y_norm2 ? (y_norm2 + j0) : yn_buf;
+                            if (!y_norm2) {
+                                for (size_t jj = 0; jj < bny; ++jj) {
+                                    yn_buf[jj] = fvec_norm_L2sqr<SL>(
+                                            y_blk + jj * d, d);
+                                }
+                            }
+                            fvec_ip_4q_block<SL>(
+                                    x0, x1, x2, x3, y_blk, d, bny, ip_buf);
+                            for (size_t q = 0; q < 4; ++q) {
+                                float* hd = loc_d + q * k;
+                                int64_t* hi = loc_i + q * k;
+                                const float* ip_q = ip_buf + q * bny;
+                                const float xnq = xn[q];
+                                float tq = thr[q];
+                                for (size_t jj = 0; jj < bny; ++jj) {
+                                    float nsum = xnq + yn_blk[jj];
+                                    float lb = nsum - 2.0f * ip_q[jj] -
+                                            nsum * eps_margin;
+                                    if (lb < tq) {
+                                        size_t j = j0 + jj;
+                                        float exact = fvec_L2sqr<SL>(
+                                                xs[q], y + j * d, d);
+                                        if (exact < tq) {
+                                            maxheap_replace_top(
+                                                    k,
+                                                    hd,
+                                                    hi,
+                                                    exact,
+                                                    static_cast<int64_t>(j));
+                                            tq = hd[0];
+                                        }
+                                    }
+                                }
+                                thr[q] = tq;
+                            }
+                        }
+                    } else {
+                        for (size_t q = 0; q < q_cnt; ++q) {
+                            const float* xq = x + (q0_idx + q) * d;
+                            float* hd = loc_d + q * k;
+                            int64_t* hi = loc_i + q * k;
+                            float tq = hd[0];
+                            for (size_t j = j_begin; j < j_end; ++j) {
+                                float dj = fvec_L2sqr<SL>(xq, y + j * d, d);
+                                if (dj < tq) {
+                                    maxheap_replace_top(
+                                            k, hd, hi, dj, int64_t(j));
+                                    tq = hd[0];
+                                }
+                            }
+                        }
+                    }
+
+                    if (n_ytiles == 1) {
+                        for (size_t q = 0; q < q_cnt; ++q) {
+                            heap_reorder<C>(k, loc_d + q * k, loc_i + q * k);
+                            std::memcpy(
+                                    vals + (q0_idx + q) * k,
+                                    loc_d + q * k,
+                                    sizeof(float) * k);
+                            std::memcpy(
+                                    ids + (q0_idx + q) * k,
+                                    loc_i + q * k,
+                                    sizeof(int64_t) * k);
+                        }
+                    } else {
+                        for (size_t q = 0; q < q_cnt; ++q) {
+                            std::memcpy(
+                                    tile_dis +
+                                            (yt * nx + q0_idx + q) *
+                                                    tile_stride,
+                                    loc_d + q * k,
+                                    sizeof(float) * k);
+                            std::memcpy(
+                                    tile_ids +
+                                            (yt * nx + q0_idx + q) *
+                                                    tile_stride,
+                                    loc_i + q * k,
+                                    sizeof(int64_t) * k);
+                        }
+                    }
+                }
+            });
+
+    if (n_ytiles > 1) {
+        for (size_t i = 0; i < nx; ++i) {
+            float* out_d = vals + i * k;
+            int64_t* out_i = ids + i * k;
+            std::memcpy(out_d, tile_dis + i * tile_stride, sizeof(float) * k);
+            std::memcpy(out_i, tile_ids + i * tile_stride, sizeof(int64_t) * k);
+            for (size_t yt = 1; yt < n_ytiles; ++yt) {
+                const float* td = tile_dis + (yt * nx + i) * tile_stride;
+                const int64_t* ti = tile_ids + (yt * nx + i) * tile_stride;
+                for (size_t r = 0; r < k; ++r) {
+                    if (ti[r] >= 0 && td[r] < out_d[0]) {
+                        maxheap_replace_top(k, out_d, out_i, td[r], ti[r]);
+                    }
+                }
+            }
+            heap_reorder<C>(k, out_d, out_i);
+        }
+    }
+}
+
 void knn_L2sqr(
         const float* x,
         const float* y,
@@ -1072,7 +1315,9 @@ void knn_L2sqr(
         return;
     }
 
-    if (should_use_db_parallel(nx, ny, k, sel)) {
+    if (!sel && nx >= 4 && !should_use_blas(nx, ny, d) && ny >= 256 && k > 0) {
+        knn_L2sqr_small_nx_4x4(x, y, d, nx, ny, k, vals, ids, y_norm2);
+    } else if (should_use_db_parallel(nx, ny, k, sel)) {
         knn_db_parallel_impl<CMax<float, int64_t>>(
                 x, y, d, nx, ny, k, vals, ids, y_norm2);
     } else {
@@ -1664,6 +1909,25 @@ void fvec_L2sqr_batch_4x4<SIMDLevel::NONE>(
                 out[q * 4 + 1],
                 out[q * 4 + 2],
                 out[q * 4 + 3]);
+    }
+}
+
+template <>
+void fvec_ip_4q_block<SIMDLevel::NONE>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y,
+        size_t d,
+        size_t block_ny,
+        float* ip) {
+    const float* xs[4] = {x0, x1, x2, x3};
+    for (size_t q = 0; q < 4; ++q) {
+        float* ip_q = ip + q * block_ny;
+        for (size_t j = 0; j < block_ny; ++j) {
+            ip_q[j] = fvec_inner_product<SIMDLevel::NONE>(xs[q], y + j * d, d);
+        }
     }
 }
 

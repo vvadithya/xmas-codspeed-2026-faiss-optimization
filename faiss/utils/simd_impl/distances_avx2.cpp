@@ -1634,6 +1634,97 @@ void fvec_L2sqr_batch_4x4<SIMDLevel::AVX2>(
 }
 
 template <>
+void fvec_ip_4q_block<SIMDLevel::AVX2>(
+        const float* __restrict x0,
+        const float* __restrict x1,
+        const float* __restrict x2,
+        const float* __restrict x3,
+        const float* __restrict y,
+        size_t d,
+        size_t block_ny,
+        float* __restrict ip) {
+    auto hsum8 = [](__m256 v) -> float {
+        __m128 lo = _mm256_castps256_ps128(v);
+        __m128 hi = _mm256_extractf128_ps(v, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+
+    float* ip0 = ip + 0 * block_ny;
+    float* ip1 = ip + 1 * block_ny;
+    float* ip2 = ip + 2 * block_ny;
+    float* ip3 = ip + 3 * block_ny;
+
+    size_t j = 0;
+    // 4 queries x 3 DB vectors = 12 YMM accumulators + 3 DB + 1 query = 16 YMM (zero spills!)
+    for (; j + 3 <= block_ny; j += 3) {
+        const float* y0 = y + (j + 0) * d;
+        const float* y1 = y + (j + 1) * d;
+        const float* y2 = y + (j + 2) * d;
+
+        __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps();
+        __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps();
+        __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a22 = _mm256_setzero_ps();
+        __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps(), a32 = _mm256_setzero_ps();
+
+        size_t i = 0;
+        for (; i + 8 <= d; i += 8) {
+            __m256 vy0 = _mm256_loadu_ps(y0 + i);
+            __m256 vy1 = _mm256_loadu_ps(y1 + i);
+            __m256 vy2 = _mm256_loadu_ps(y2 + i);
+
+            __m256 vx = _mm256_loadu_ps(x0 + i);
+            a00 = _mm256_fmadd_ps(vx, vy0, a00);
+            a01 = _mm256_fmadd_ps(vx, vy1, a01);
+            a02 = _mm256_fmadd_ps(vx, vy2, a02);
+
+            vx = _mm256_loadu_ps(x1 + i);
+            a10 = _mm256_fmadd_ps(vx, vy0, a10);
+            a11 = _mm256_fmadd_ps(vx, vy1, a11);
+            a12 = _mm256_fmadd_ps(vx, vy2, a12);
+
+            vx = _mm256_loadu_ps(x2 + i);
+            a20 = _mm256_fmadd_ps(vx, vy0, a20);
+            a21 = _mm256_fmadd_ps(vx, vy1, a21);
+            a22 = _mm256_fmadd_ps(vx, vy2, a22);
+
+            vx = _mm256_loadu_ps(x3 + i);
+            a30 = _mm256_fmadd_ps(vx, vy0, a30);
+            a31 = _mm256_fmadd_ps(vx, vy1, a31);
+            a32 = _mm256_fmadd_ps(vx, vy2, a32);
+        }
+
+        float s00 = hsum8(a00), s01 = hsum8(a01), s02 = hsum8(a02);
+        float s10 = hsum8(a10), s11 = hsum8(a11), s12 = hsum8(a12);
+        float s20 = hsum8(a20), s21 = hsum8(a21), s22 = hsum8(a22);
+        float s30 = hsum8(a30), s31 = hsum8(a31), s32 = hsum8(a32);
+
+        for (; i < d; ++i) {
+            float fy0 = y0[i], fy1 = y1[i], fy2 = y2[i];
+            float fx = x0[i]; s00 += fx * fy0; s01 += fx * fy1; s02 += fx * fy2;
+            fx = x1[i];       s10 += fx * fy0; s11 += fx * fy1; s12 += fx * fy2;
+            fx = x2[i];       s20 += fx * fy0; s21 += fx * fy1; s22 += fx * fy2;
+            fx = x3[i];       s30 += fx * fy0; s31 += fx * fy1; s32 += fx * fy2;
+        }
+
+        ip0[j + 0] = s00; ip0[j + 1] = s01; ip0[j + 2] = s02;
+        ip1[j + 0] = s10; ip1[j + 1] = s11; ip1[j + 2] = s12;
+        ip2[j + 0] = s20; ip2[j + 1] = s21; ip2[j + 2] = s22;
+        ip3[j + 0] = s30; ip3[j + 1] = s31; ip3[j + 2] = s32;
+    }
+
+    for (; j < block_ny; ++j) {
+        const float* yj = y + j * d;
+        ip0[j] = fvec_inner_product<SIMDLevel::AVX2>(x0, yj, d);
+        ip1[j] = fvec_inner_product<SIMDLevel::AVX2>(x1, yj, d);
+        ip2[j] = fvec_inner_product<SIMDLevel::AVX2>(x2, yj, d);
+        ip3[j] = fvec_inner_product<SIMDLevel::AVX2>(x3, yj, d);
+    }
+}
+
+template <>
 void exhaustive_L2sqr_blas_cmax_fp16<SIMDLevel::AVX2>(
         const uint16_t* x,
         const float* y,

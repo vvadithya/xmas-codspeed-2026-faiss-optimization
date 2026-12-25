@@ -1592,4 +1592,135 @@ void fvec_L2sqr_batch_4x4<SIMDLevel::AVX512>(
     out[15] = _mm512_reduce_add_ps(a33);
 }
 
+template <>
+void fvec_ip_4q_block<SIMDLevel::AVX512>(
+        const float* __restrict x0,
+        const float* __restrict x1,
+        const float* __restrict x2,
+        const float* __restrict x3,
+        const float* __restrict y,
+        size_t d,
+        size_t block_ny,
+        float* __restrict ip) {
+    float* ip0 = ip + 0 * block_ny;
+    float* ip1 = ip + 1 * block_ny;
+    float* ip2 = ip + 2 * block_ny;
+    float* ip3 = ip + 3 * block_ny;
+
+    size_t j = 0;
+    // 4 queries x 6 DB vectors = 24 ZMM accumulators + 4 query + 1 DB = 29 ZMM (zero spills!)
+    for (; j + 6 <= block_ny; j += 6) {
+        const float* y0 = y + (j + 0) * d;
+        const float* y1 = y + (j + 1) * d;
+        const float* y2 = y + (j + 2) * d;
+        const float* y3 = y + (j + 3) * d;
+        const float* y4 = y + (j + 4) * d;
+        const float* y5 = y + (j + 5) * d;
+
+        __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps();
+        __m512 a03 = _mm512_setzero_ps(), a04 = _mm512_setzero_ps(), a05 = _mm512_setzero_ps();
+        __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps();
+        __m512 a13 = _mm512_setzero_ps(), a14 = _mm512_setzero_ps(), a15 = _mm512_setzero_ps();
+        __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps();
+        __m512 a23 = _mm512_setzero_ps(), a24 = _mm512_setzero_ps(), a25 = _mm512_setzero_ps();
+        __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps();
+        __m512 a33 = _mm512_setzero_ps(), a34 = _mm512_setzero_ps(), a35 = _mm512_setzero_ps();
+
+        size_t i = 0;
+        for (; i + 16 <= d; i += 16) {
+            __m512 vx0 = _mm512_loadu_ps(x0 + i);
+            __m512 vx1 = _mm512_loadu_ps(x1 + i);
+            __m512 vx2 = _mm512_loadu_ps(x2 + i);
+            __m512 vx3 = _mm512_loadu_ps(x3 + i);
+
+            __m512 vy = _mm512_loadu_ps(y0 + i);
+            a00 = _mm512_fmadd_ps(vx0, vy, a00);
+            a10 = _mm512_fmadd_ps(vx1, vy, a10);
+            a20 = _mm512_fmadd_ps(vx2, vy, a20);
+            a30 = _mm512_fmadd_ps(vx3, vy, a30);
+
+            vy = _mm512_loadu_ps(y1 + i);
+            a01 = _mm512_fmadd_ps(vx0, vy, a01);
+            a11 = _mm512_fmadd_ps(vx1, vy, a11);
+            a21 = _mm512_fmadd_ps(vx2, vy, a21);
+            a31 = _mm512_fmadd_ps(vx3, vy, a31);
+
+            vy = _mm512_loadu_ps(y2 + i);
+            a02 = _mm512_fmadd_ps(vx0, vy, a02);
+            a12 = _mm512_fmadd_ps(vx1, vy, a12);
+            a22 = _mm512_fmadd_ps(vx2, vy, a22);
+            a32 = _mm512_fmadd_ps(vx3, vy, a32);
+
+            vy = _mm512_loadu_ps(y3 + i);
+            a03 = _mm512_fmadd_ps(vx0, vy, a03);
+            a13 = _mm512_fmadd_ps(vx1, vy, a13);
+            a23 = _mm512_fmadd_ps(vx2, vy, a23);
+            a33 = _mm512_fmadd_ps(vx3, vy, a33);
+
+            vy = _mm512_loadu_ps(y4 + i);
+            a04 = _mm512_fmadd_ps(vx0, vy, a04);
+            a14 = _mm512_fmadd_ps(vx1, vy, a14);
+            a24 = _mm512_fmadd_ps(vx2, vy, a24);
+            a34 = _mm512_fmadd_ps(vx3, vy, a34);
+
+            vy = _mm512_loadu_ps(y5 + i);
+            a05 = _mm512_fmadd_ps(vx0, vy, a05);
+            a15 = _mm512_fmadd_ps(vx1, vy, a15);
+            a25 = _mm512_fmadd_ps(vx2, vy, a25);
+            a35 = _mm512_fmadd_ps(vx3, vy, a35);
+        }
+
+        if (i < d) {
+            __mmask16 mask = static_cast<__mmask16>((1u << (d - i)) - 1u);
+            __m512 vx0 = _mm512_maskz_loadu_ps(mask, x0 + i);
+            __m512 vx1 = _mm512_maskz_loadu_ps(mask, x1 + i);
+            __m512 vx2 = _mm512_maskz_loadu_ps(mask, x2 + i);
+            __m512 vx3 = _mm512_maskz_loadu_ps(mask, x3 + i);
+
+            __m512 vy = _mm512_maskz_loadu_ps(mask, y0 + i);
+            a00 = _mm512_fmadd_ps(vx0, vy, a00); a10 = _mm512_fmadd_ps(vx1, vy, a10);
+            a20 = _mm512_fmadd_ps(vx2, vy, a20); a30 = _mm512_fmadd_ps(vx3, vy, a30);
+            vy = _mm512_maskz_loadu_ps(mask, y1 + i);
+            a01 = _mm512_fmadd_ps(vx0, vy, a01); a11 = _mm512_fmadd_ps(vx1, vy, a11);
+            a21 = _mm512_fmadd_ps(vx2, vy, a21); a31 = _mm512_fmadd_ps(vx3, vy, a31);
+            vy = _mm512_maskz_loadu_ps(mask, y2 + i);
+            a02 = _mm512_fmadd_ps(vx0, vy, a02); a12 = _mm512_fmadd_ps(vx1, vy, a12);
+            a22 = _mm512_fmadd_ps(vx2, vy, a22); a32 = _mm512_fmadd_ps(vx3, vy, a32);
+            vy = _mm512_maskz_loadu_ps(mask, y3 + i);
+            a03 = _mm512_fmadd_ps(vx0, vy, a03); a13 = _mm512_fmadd_ps(vx1, vy, a13);
+            a23 = _mm512_fmadd_ps(vx2, vy, a23); a33 = _mm512_fmadd_ps(vx3, vy, a33);
+            vy = _mm512_maskz_loadu_ps(mask, y4 + i);
+            a04 = _mm512_fmadd_ps(vx0, vy, a04); a14 = _mm512_fmadd_ps(vx1, vy, a14);
+            a24 = _mm512_fmadd_ps(vx2, vy, a24); a34 = _mm512_fmadd_ps(vx3, vy, a34);
+            vy = _mm512_maskz_loadu_ps(mask, y5 + i);
+            a05 = _mm512_fmadd_ps(vx0, vy, a05); a15 = _mm512_fmadd_ps(vx1, vy, a15);
+            a25 = _mm512_fmadd_ps(vx2, vy, a25); a35 = _mm512_fmadd_ps(vx3, vy, a35);
+        }
+
+        ip0[j + 0] = _mm512_reduce_add_ps(a00); ip0[j + 1] = _mm512_reduce_add_ps(a01);
+        ip0[j + 2] = _mm512_reduce_add_ps(a02); ip0[j + 3] = _mm512_reduce_add_ps(a03);
+        ip0[j + 4] = _mm512_reduce_add_ps(a04); ip0[j + 5] = _mm512_reduce_add_ps(a05);
+
+        ip1[j + 0] = _mm512_reduce_add_ps(a10); ip1[j + 1] = _mm512_reduce_add_ps(a11);
+        ip1[j + 2] = _mm512_reduce_add_ps(a12); ip1[j + 3] = _mm512_reduce_add_ps(a13);
+        ip1[j + 4] = _mm512_reduce_add_ps(a14); ip1[j + 5] = _mm512_reduce_add_ps(a15);
+
+        ip2[j + 0] = _mm512_reduce_add_ps(a20); ip2[j + 1] = _mm512_reduce_add_ps(a21);
+        ip2[j + 2] = _mm512_reduce_add_ps(a22); ip2[j + 3] = _mm512_reduce_add_ps(a23);
+        ip2[j + 4] = _mm512_reduce_add_ps(a24); ip2[j + 5] = _mm512_reduce_add_ps(a25);
+
+        ip3[j + 0] = _mm512_reduce_add_ps(a30); ip3[j + 1] = _mm512_reduce_add_ps(a31);
+        ip3[j + 2] = _mm512_reduce_add_ps(a32); ip3[j + 3] = _mm512_reduce_add_ps(a33);
+        ip3[j + 4] = _mm512_reduce_add_ps(a34); ip3[j + 5] = _mm512_reduce_add_ps(a35);
+    }
+
+    for (; j < block_ny; ++j) {
+        const float* yj = y + j * d;
+        ip0[j] = fvec_inner_product<SIMDLevel::AVX512>(x0, yj, d);
+        ip1[j] = fvec_inner_product<SIMDLevel::AVX512>(x1, yj, d);
+        ip2[j] = fvec_inner_product<SIMDLevel::AVX512>(x2, yj, d);
+        ip3[j] = fvec_inner_product<SIMDLevel::AVX512>(x3, yj, d);
+    }
+}
+
 } // namespace faiss

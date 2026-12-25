@@ -169,6 +169,55 @@ void fvec_L2sqr_batch_4x4<SIMDLevel::AVX512>(
         float out[16]);
 #endif
 
+/// Compute 4 queries x block_ny inner products into ip[q * block_ny + j].
+template <SIMDLevel>
+void fvec_ip_4q_block(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y,
+        size_t d,
+        size_t block_ny,
+        float* ip);
+
+template <>
+void fvec_ip_4q_block<SIMDLevel::NONE>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y,
+        size_t d,
+        size_t block_ny,
+        float* ip);
+
+#ifdef COMPILE_SIMD_AVX2
+template <>
+void fvec_ip_4q_block<SIMDLevel::AVX2>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y,
+        size_t d,
+        size_t block_ny,
+        float* ip);
+#endif
+
+#ifdef COMPILE_SIMD_AVX512
+template <>
+void fvec_ip_4q_block<SIMDLevel::AVX512>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y,
+        size_t d,
+        size_t block_ny,
+        float* ip);
+#endif
+
 /** Compute pairwise distances between sets of vectors
  *
  * @param d     dimension of the vectors
