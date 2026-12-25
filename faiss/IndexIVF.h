@@ -36,11 +36,11 @@ struct Level1Quantizer {
 
     /**
      * = 0: use the quantizer as index in a kmeans training
-     * = 1: just pass on the training set to the train() of the quantizer
-     * = 2: kmeans training on a flat index + add the centroids to the quantizer
+     * = 1: just pass on the training set to the train() of the quantize
+     * = 2: kmeans training on a flat index + add the centroids to the quantize
      */
     char quantizer_trains_alone = 0;
-    bool own_fields = false; ///< whether object owns the quantizer
+    bool own_fields = false; ///< whether object owns the quantize
 
     ClusteringParameters cp; ///< to override default clustering params
     /// to override index used during clustering
@@ -98,7 +98,7 @@ struct SearchParametersIVF : SearchParameters {
     size_t max_codes = 0; ///< max nb of codes to visit to do a query
 
     /// FastScan k-NN only: maximum number of inverted lists to visit.
-    /// 0 means unlimited, i.e. bounded only by nprobe. When set together
+    /// 0 means unlimited, i.e. bounded only by nprobe. When set togethe
     /// with max_codes, either budget may stop the scan. With
     /// ensure_topk_full, this limit is treated as at least k lists.
     size_t max_lists_num = 0;
@@ -115,7 +115,7 @@ struct SearchParametersIVF : SearchParameters {
     /// uses implementation 10 for this option.
     size_t max_empty_result_buckets = 0;
 
-    /// k-NN only: test the IDSelector only on codes whose distance would enter
+    /// k-NN only: test the IDSelector only on codes whose distance would ente
     /// the result heap. Faster when the selector costs more than a distance
     /// and accepts most codes; slower when it rejects most codes.
     ///
@@ -125,7 +125,7 @@ struct SearchParametersIVF : SearchParameters {
     /// IndexIVFStats::ndis counts every scanned code.
     ///
     /// Only the batched IVF-SQ scan implements it, and only with unlimited
-    /// max_codes. The uniform, TurboQuant and 0-bit SQ types and the other
+    /// max_codes. The uniform, TurboQuant and 0-bit SQ types and the othe
     /// IVF indexes test the selector first.
     bool sel_after_distance = false;
 
@@ -500,7 +500,7 @@ struct IndexIVF : Index, IndexIVFInterface {
 
     virtual void merge_from(Index& otherIndex, idx_t add_id) override;
 
-    // returns a new instance of a CodePacker
+    // returns a new instance of a CodePacke
     virtual CodePacker* get_CodePacker() const;
 
     /** copy a subset of the entries index to the other index
@@ -610,7 +610,7 @@ struct InvertedListScanner {
             idx_t* labels,
             size_t k) const;
 
-    // same as scan_codes, using an iterator
+    // same as scan_codes, using an iterato
     virtual size_t iterate_codes(
             InvertedListsIterator* iterator,
             float* distances,
@@ -629,19 +629,50 @@ struct InvertedListScanner {
             float radius,
             RangeQueryResult& result) const;
 
-    // same as scan_codes_range, using an iterator
+    // same as scan_codes_range, using an iterato
     virtual void iterate_codes_range(
             InvertedListsIterator* iterator,
             float radius,
             RangeQueryResult& result,
             size_t& list_size) const;
 
-    // accumulate results with a ResultHandler
+    // accumulate results with a ResultHandle
     virtual size_t scan_codes(
             size_t n,
             const uint8_t* codes,
             const idx_t* ids,
             ResultHandler& handler) const;
+
+    /// Whether this scanner benefits from inverted-list-major multi-query
+    /// scanning (streaming each inverted list once across all probing queries).
+    virtual bool supports_list_major() const {
+        return false;
+    }
+
+    /// Lightweight hit buffer for threshold-pruned multi-query list scanning.
+    struct MultiQueryHits {
+        std::vector<float> dis;
+        std::vector<idx_t> ids;
+        float threshold = 0.0f;
+
+        void reset(float thr) {
+            dis.clear();
+            ids.clear();
+            threshold = thr;
+        }
+    };
+
+    /// Scan one inverted list against `nq` queries that all probe `list_no`.
+    /// Appends candidates beating `hits[qi].threshold` into `hits[qi]`.
+    virtual size_t scan_codes_multi_query(
+            size_t nq,
+            const float* const* queries,
+            const float* coarse_dis,
+            idx_t list_no,
+            size_t list_size,
+            const uint8_t* codes,
+            const idx_t* ids,
+            MultiQueryHits* hits);
 
     virtual ~InvertedListScanner() {}
 };

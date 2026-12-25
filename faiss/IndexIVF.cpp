@@ -534,6 +534,283 @@ void IndexIVF::search(
     };
 
     if ((parallel_mode & ~PARALLEL_MODE_NO_HEAP_INIT) == 0) {
+        const idx_t cur_max_codes =
+                params ? params->max_codes : this->max_codes;
+        const bool ensure_topk_full =
+                params ? params->ensure_topk_full : false;
+        const IDSelector* sel = params ? params->sel : nullptr;
+
+        std::unique_ptr<InvertedListScanner> probe_scanner;
+        if (n >= 8 && cur_max_codes == 0 && !ensure_topk_full &&
+            !invlists->use_iterator && !sel && nlist > 0 &&
+            nlist <= (1ULL << 20) &&
+            static_cast<size_t>(n) * cur_nprobe >= nlist) {
+            probe_scanner.reset(
+                    get_InvertedListScanner(false, nullptr, params));
+        }
+
+        if (probe_scanner && probe_scanner->supports_list_major()) {
+            std::unique_ptr<idx_t[]> idx(new idx_t[n * cur_nprobe]);
+            std::unique_ptr<float[]> coarse_dis(new float[n * cur_nprobe]);
+
+            double t0 = getmillisecs();
+            // Run coarse quantizer in parallel slices inside OpenMP to avoid
+            // OpenBLAS pthread pool contention with libgomp.
+            {
+                int nt = std::min(omp_get_max_threads(), int(n));
+                std::exception_ptr ex;
+#pragma omp parallel for if (nt > 1)
+                for (idx_t slice = 0; slice < nt; slice++) {
+                    try {
+                        idx_t i0 = n * slice / nt;
+                        idx_t i1 = n * (slice + 1) / nt;
+                        if (i1 > i0) {
+                            quantizer->search(
+                                    i1 - i0,
+                                    x + i0 * d,
+                                    cur_nprobe,
+                                    coarse_dis.get() + i0 * cur_nprobe,
+                                    idx.get() + i0 * cur_nprobe,
+                                    params ? params->quantizer_params
+                                           : nullptr);
+                        }
+                    } catch (...) {
+                        omp_capture_exception(ex);
+                    }
+                }
+                omp_rethrow_if_exception(ex);
+            }
+            double t1 = getmillisecs();
+
+            const bool do_heap_init =
+                    !(this->parallel_mode & PARALLEL_MODE_NO_HEAP_INIT);
+            const bool is_sim = is_similarity_metric(metric_type);
+            void* inverted_list_context =
+                    params ? params->inverted_list_context : nullptr;
+
+            using HeapForIP = CMin<float, idx_t>;
+            using HeapForL2 = CMax<float, idx_t>;
+
+            // Build CSR grouping queries by inverted list_no.
+            struct ListQuery {
+                uint32_t q;
+                float cdis;
+            };
+            std::vector<uint32_t> list_counts(nlist + 1, 0);
+            for (idx_t i = 0; i < n; ++i) {
+                const idx_t* row = idx.get() + i * cur_nprobe;
+                for (size_t ik = 0; ik < cur_nprobe; ++ik) {
+                    idx_t key = row[ik];
+                    if (key >= 0) {
+                        FAISS_THROW_IF_NOT_FMT(
+                                key < static_cast<idx_t>(nlist),
+                                "Invalid key=%" PRId64 " nlist=%zd\n",
+                                key,
+                                nlist);
+                        list_counts[key + 1]++;
+                    }
+                }
+            }
+            for (size_t l = 0; l < nlist; ++l) {
+                list_counts[l + 1] += list_counts[l];
+            }
+            const size_t total_probes = list_counts[nlist];
+            std::vector<ListQuery> list_queries(total_probes);
+            std::vector<uint32_t> write_pos(
+                    list_counts.begin(), list_counts.begin() + nlist);
+            for (idx_t i = 0; i < n; ++i) {
+                const idx_t* row = idx.get() + i * cur_nprobe;
+                const float* crow = coarse_dis.get() + i * cur_nprobe;
+                for (size_t ik = 0; ik < cur_nprobe; ++ik) {
+                    idx_t key = row[ik];
+                    if (key >= 0) {
+                        list_queries[write_pos[key]++] = {
+                                static_cast<uint32_t>(i), crow[ik]};
+                    }
+                }
+            }
+
+            // Collect active non-empty lists and sort by work (LPT).
+            struct ActiveList {
+                idx_t list_no;
+                size_t work;
+            };
+            std::vector<ActiveList> active_lists;
+            active_lists.reserve(nlist);
+            for (size_t l = 0; l < nlist; ++l) {
+                uint32_t m = list_counts[l + 1] - list_counts[l];
+                if (m > 0 && !invlists->is_empty(l, inverted_list_context)) {
+                    active_lists.push_back(
+                            {static_cast<idx_t>(l),
+                             invlists->list_size(l) * size_t(m)});
+                }
+            }
+            std::sort(
+                    active_lists.begin(),
+                    active_lists.end(),
+                    [](const ActiveList& a, const ActiveList& b) {
+                        return a.work > b.work;
+                    });
+
+            if (do_heap_init) {
+#pragma omp parallel for if (n >= 64)
+                for (idx_t i = 0; i < n; ++i) {
+                    if (is_sim) {
+                        heap_heapify<HeapForIP>(
+                                k, distances + i * k, labels + i * k);
+                    } else {
+                        heap_heapify<HeapForL2>(
+                                k, distances + i * k, labels + i * k);
+                    }
+                }
+            }
+
+            std::unique_ptr<std::atomic_flag[]> q_locks(
+                    new std::atomic_flag[n]);
+            for (idx_t i = 0; i < n; ++i) {
+                q_locks[i].clear(std::memory_order_relaxed);
+            }
+
+            size_t nlistv = 0, ndis = 0, nheap = 0;
+            std::exception_ptr ex;
+            std::atomic<bool> interrupt{false};
+
+#pragma omp parallel if (active_lists.size() > 1) reduction(+ : nlistv, ndis, nheap)
+            {
+                try {
+                    std::unique_ptr<InvertedListScanner> scanner(
+                            get_InvertedListScanner(false, nullptr, params));
+                    constexpr size_t kQueryChunk = 64;
+                    std::vector<const float*> q_ptrs(kQueryChunk);
+                    std::vector<float> q_cdis(kQueryChunk);
+                    std::vector<uint32_t> q_indices(kQueryChunk);
+                    std::vector<InvertedListScanner::MultiQueryHits> hits(
+                            kQueryChunk);
+
+#pragma omp for schedule(guided)
+                    for (int64_t ai = 0;
+                         ai < static_cast<int64_t>(active_lists.size());
+                         ++ai) {
+                        if (interrupt.load(std::memory_order_relaxed)) {
+                            continue;
+                        }
+                        try {
+                            const idx_t list_no = active_lists[ai].list_no;
+                            const size_t list_size =
+                                    invlists->list_size(list_no);
+                            const uint32_t beg = list_counts[list_no];
+                            const uint32_t end = list_counts[list_no + 1];
+                            const size_t m = end - beg;
+
+                            InvertedLists::ScopedIds sids(invlists, list_no);
+                            InvertedLists::ScopedCodes scodes(
+                                    invlists, list_no);
+                            const idx_t* ids = sids.get();
+                            const uint8_t* codes = scodes.get();
+
+                            nlistv += m;
+                            for (size_t off = 0; off < m; off += kQueryChunk) {
+                                const size_t chunk =
+                                        std::min(kQueryChunk, m - off);
+                                for (size_t qi = 0; qi < chunk; ++qi) {
+                                    const ListQuery& lq =
+                                            list_queries[beg + off + qi];
+                                    q_indices[qi] = lq.q;
+                                    q_ptrs[qi] = x + size_t(lq.q) * d;
+                                    q_cdis[qi] = lq.cdis;
+                                    // Monotone global threshold snapshot.
+                                    float thr = distances[size_t(lq.q) * k];
+                                    hits[qi].reset(thr);
+                                }
+
+                                ndis += scanner->scan_codes_multi_query(
+                                        chunk,
+                                        q_ptrs.data(),
+                                        q_cdis.data(),
+                                        list_no,
+                                        list_size,
+                                        codes,
+                                        ids,
+                                        hits.data());
+
+                                for (size_t qi = 0; qi < chunk; ++qi) {
+                                    const size_t nh = hits[qi].ids.size();
+                                    if (nh == 0) {
+                                        continue;
+                                    }
+                                    const uint32_t q = q_indices[qi];
+                                    const float* hd = hits[qi].dis.data();
+                                    const idx_t* hi = hits[qi].ids.data();
+                                    float* simi = distances + size_t(q) * k;
+                                    idx_t* idxi = labels + size_t(q) * k;
+                                    while (q_locks[q].test_and_set(
+                                            std::memory_order_acquire)) {
+                                    }
+                                    if (is_sim) {
+                                        for (size_t r = 0; r < nh; ++r) {
+                                            if (hd[r] > simi[0]) {
+                                                minheap_replace_top(
+                                                        k,
+                                                        simi,
+                                                        idxi,
+                                                        hd[r],
+                                                        hi[r]);
+                                                nheap++;
+                                            }
+                                        }
+                                    } else {
+                                        for (size_t r = 0; r < nh; ++r) {
+                                            if (hd[r] < simi[0]) {
+                                                maxheap_replace_top(
+                                                        k,
+                                                        simi,
+                                                        idxi,
+                                                        hd[r],
+                                                        hi[r]);
+                                                nheap++;
+                                            }
+                                        }
+                                    }
+                                    q_locks[q].clear(
+                                            std::memory_order_release);
+                                }
+                            }
+                        } catch (...) {
+                            omp_capture_exception(
+                                    ex, [&] { interrupt = true; });
+                        }
+                    }
+                } catch (...) {
+                    omp_capture_exception(ex, [&] { interrupt = true; });
+                }
+            }
+            omp_rethrow_if_exception(ex);
+
+            if (do_heap_init) {
+#pragma omp parallel for if (n >= 64)
+                for (idx_t i = 0; i < n; ++i) {
+                    if (is_sim) {
+                        heap_reorder<HeapForIP>(
+                                k, distances + i * k, labels + i * k);
+                    } else {
+                        heap_reorder<HeapForL2>(
+                                k, distances + i * k, labels + i * k);
+                    }
+                }
+            }
+
+            double t2 = getmillisecs();
+            IndexIVFStats search_stats;
+            search_stats.nq = n;
+            search_stats.nlist = nlistv;
+            search_stats.ndis = ndis;
+            search_stats.nheap_updates = nheap;
+            search_stats.quantization_time = t1 - t0;
+            search_stats.search_time = t2 - t0;
+            indexIVF_stats.add(search_stats);
+            return;
+        }
+
         int nt = std::min(omp_get_max_threads(), int(n));
         std::vector<IndexIVFStats> stats(nt);
         std::exception_ptr ex;
@@ -659,7 +936,7 @@ void IndexIVF::search_preassigned(
         // caught inside it call std::terminate — they cannot propagate across
         // thread boundaries.  The outer try/catch covers per-thread setup
         // (scanner creation, set_query); the inner try/catch in scan_one_list
-        // covers per-list operations.  Both set interrupt=true to stop further
+        // covers per-list operations.  Both set interrupt=true to stop furthe
         // work and re-throw after the parallel region exits.
         try {
             std::unique_ptr<InvertedListScanner> scanner(
@@ -802,7 +1079,7 @@ void IndexIVF::search_preassigned(
              ****************************************************/
 
             if (pmode == 0 || pmode == 3) {
-#pragma omp for
+#pragma omp fo
                 for (idx_t i = 0; i < n; i++) {
                     if (interrupt.load(std::memory_order_relaxed)) {
                         continue;
@@ -847,7 +1124,7 @@ void IndexIVF::search_preassigned(
                     } catch (...) {
                         omp_capture_exception(ex, [&] { interrupt = true; });
                     }
-                } // parallel for
+                } // parallel fo
             } else if (pmode == 1) {
                 std::vector<idx_t> local_idx(k);
                 std::vector<float> local_dis(k);
@@ -879,13 +1156,13 @@ void IndexIVF::search_preassigned(
 #pragma omp single
                     init_result(simi, idxi);
 
-#pragma omp barrier
+#pragma omp barrie
 #pragma omp critical
                     {
                         add_local_results(
                                 local_dis.data(), local_idx.data(), simi, idxi);
                     }
-#pragma omp barrier
+#pragma omp barrie
 #pragma omp single
                     reorder_result(simi, idxi);
                 }
@@ -1074,7 +1351,7 @@ void IndexIVF::range_search_preassigned(
             };
 
             if (parallel_mode == 0) {
-#pragma omp for
+#pragma omp fo
                 for (idx_t i = 0; i < nx; i++) {
                     try {
                         scanner->set_query(x + i * d);
@@ -1087,7 +1364,7 @@ void IndexIVF::range_search_preassigned(
                         for (idx_t ik = 0; ik < cur_nprobe; ik++) {
                             scan_list_func(i, ik, qres);
                             if (max_empty_result_buckets > 0) {
-                                // Early-stop check: stop range search after
+                                // Early-stop check: stop range search afte
                                 // enough consecutive empty probes.
                                 ndup = (qres.nres == prev_nres) ? ndup + 1 : 0;
                                 if (ndup >= max_empty_result_buckets) {
@@ -1140,10 +1417,10 @@ void IndexIVF::range_search_preassigned(
             if (parallel_mode == 0) {
                 pres.finalize();
             } else {
-#pragma omp barrier
+#pragma omp barrie
 #pragma omp single
                 RangeSearchPartialResult::merge(all_pres, false);
-#pragma omp barrier
+#pragma omp barrie
             }
         } catch (...) {
             omp_capture_exception(ex);
@@ -1756,7 +2033,7 @@ void add_search_times(
 }
 
 /*************************************************************************
- * InvertedListScanner
+ * InvertedListScanne
  *************************************************************************/
 
 // this gets expanded in expanded_scanners
@@ -1872,6 +2149,32 @@ void InvertedListScanner::scan_codes_range(
         res.stats.scan_cnt += handler.stats.scan_cnt;
         res.stats.nheap_updates += handler.stats.nheap_updates;
     }
+}
+
+size_t InvertedListScanner::scan_codes_multi_query(
+        size_t nq,
+        const float* const* queries,
+        const float* coarse_dis,
+        idx_t list_no_in,
+        size_t list_size,
+        const uint8_t* codes,
+        const idx_t* ids,
+        MultiQueryHits* hits) {
+    size_t nscan = 0;
+    for (size_t qi = 0; qi < nq; ++qi) {
+        set_query(queries[qi]);
+        set_list(list_no_in, coarse_dis[qi]);
+        const float thr = hits[qi].threshold;
+        for (size_t j = 0; j < list_size; ++j) {
+            float dis = distance_to_code(codes + j * code_size);
+            if ((!keep_max && dis < thr) || (keep_max && dis > thr)) {
+                hits[qi].dis.push_back(dis);
+                hits[qi].ids.push_back(ids[j]);
+            }
+        }
+        nscan += list_size;
+    }
+    return nscan;
 }
 
 void InvertedListScanner::iterate_codes_range(
