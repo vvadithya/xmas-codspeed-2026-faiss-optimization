@@ -565,6 +565,20 @@ void compute_4bit_dots_1x4_avx2(
         const float* scalar_centroids,
         size_t d,
         float out[4]);
+
+bool scan_4bit_multi_query_u8i8_avx2(
+        size_t nq,
+        const float* dot_queries,
+        const float* query_bases,
+        const float* scalar_centroids,
+        size_t d,
+        size_t code_size,
+        size_t packed_size,
+        bool is_l2,
+        size_t list_size,
+        const uint8_t* codes,
+        const idx_t* ids,
+        InvertedListScanner::MultiQueryHits* hits);
 #endif
 
 #ifdef COMPILE_SIMD_AVX512
@@ -622,6 +636,20 @@ void compute_4bit_dots_1x4_avx512(
         const float* scalar_centroids,
         size_t d,
         float out[4]);
+
+bool scan_4bit_multi_query_vnni_avx512(
+        size_t nq,
+        const float* dot_queries,
+        const float* query_bases,
+        const float* scalar_centroids,
+        size_t d,
+        size_t code_size,
+        size_t packed_size,
+        bool is_l2,
+        size_t list_size,
+        const uint8_t* codes,
+        const idx_t* ids,
+        InvertedListScanner::MultiQueryHits* hits);
 #endif
 
 template <SIMDLevel SL>
@@ -993,6 +1021,21 @@ void scan_4bit_multi_query(
         size_t qi = 0;
         if constexpr (SL == SIMDLevel::AVX512) {
 #ifdef COMPILE_SIMD_AVX512
+            if (eden_distance::scan_4bit_multi_query_vnni_avx512(
+                        nq,
+                        dot_queries,
+                        query_bases,
+                        scalar_centroids,
+                        d,
+                        code_size,
+                        packed_size,
+                        is_l2,
+                        list_size,
+                        codes,
+                        ids,
+                        hits)) {
+                return;
+            }
             for (; qi + 8 <= nq; qi += 8) {
                 const float* q0 = dot_queries + (qi + 0) * d;
                 const float* q1 = dot_queries + (qi + 1) * d;
@@ -1087,6 +1130,21 @@ void scan_4bit_multi_query(
 #endif
         } else if constexpr (SL == SIMDLevel::AVX2) {
 #ifdef COMPILE_SIMD_AVX2
+            if (eden_distance::scan_4bit_multi_query_u8i8_avx2(
+                        nq,
+                        dot_queries,
+                        query_bases,
+                        scalar_centroids,
+                        d,
+                        code_size,
+                        packed_size,
+                        is_l2,
+                        list_size,
+                        codes,
+                        ids,
+                        hits)) {
+                return;
+            }
             for (; qi + 8 <= nq; qi += 8) {
                 const float* q0 = dot_queries + (qi + 0) * d;
                 const float* q1 = dot_queries + (qi + 1) * d;

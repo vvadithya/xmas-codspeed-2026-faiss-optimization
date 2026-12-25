@@ -14,6 +14,7 @@
 #include <faiss/impl/scalar_quantizer/similarities.h>
 #include <faiss/impl/scalar_quantizer/sq8_coefficients.h>
 #include <faiss/impl/simdlib/simdlib_avx512.h>
+#include <faiss/utils/simd_impl/gemm_vnni_inl.h>
 #include <cstring>
 
 namespace faiss {
@@ -930,285 +931,10 @@ struct DCTemplate<
     }
 };
 
-// Multi-query AVX-512 kernel for QT_8bit + L2 using INT8 / AVX-512 VNNI
-// Cauchy-Schwarz screened micro-GEMM directly on raw uint8 codes (zero
-// u8->f32 tile decode) with exact FP32 SQ8 L2 rescoring of passing candidates.
-//
-// For code c in [0..255]^d:
-//   reconstruct(c)[i] = eff_rmin[i] + a[i] * float(c[i])
-//   e_q[i] = q[i] - eff_rmin[i],  w_q[i] = e_q[i] * a[i],  y_c[i] = a[i] * c[i]
-//   ||e_q - y_c||^2 = ||e_q||^2 + ||y_c||^2 - 2 * <w_q, c>
-// Quantizing w_q[i] ~= scale_q * wq_i8[i] gives the exact Cauchy-Schwarz bound:
-//   |<w_q, c> - scale_q * <wq_i8, c>| <= ||w_q - scale_q * wq_i8||_2 * ||c||_2.
-// Any candidate whose lower bound < threshold is rescored with exact FP32 L2.
-
-namespace {
-
-inline bool sq8_cpu_has_avx512_vnni() {
-#if defined(__AVX512VNNI__)
-    return true;
-#elif (defined(__GNUC__) || defined(__clang__)) && \
-        (defined(__x86_64__) || defined(_M_X64))
-    static const bool has_vnni = []() {
-        unsigned int eax = 7, ebx = 0, ecx = 0, edx = 0;
-        asm volatile("cpuid"
-                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                     : "a"(7), "c"(0));
-        return (ecx & (1u << 11)) != 0;
-    }();
-    return has_vnni;
-#else
-    return false;
-#endif
-}
-
-#if (defined(__GNUC__) || defined(__clang__)) && \
-        (defined(__x86_64__) || defined(_M_X64))
-__attribute__((target("avx512vnni,avx512vl,avx512bw,avx512f"))) static void
-sq8_vnni_4q_block_avx512(
-        const int8_t* __restrict wq0,
-        const int8_t* __restrict wq1,
-        const int8_t* __restrict wq2,
-        const int8_t* __restrict wq3,
-        const uint8_t* __restrict codes,
-        size_t d,
-        size_t bny,
-        int32_t* __restrict dots) {
-    int32_t* d0 = dots + 0 * bny;
-    int32_t* d1 = dots + 1 * bny;
-    int32_t* d2 = dots + 2 * bny;
-    int32_t* d3 = dots + 3 * bny;
-
-    size_t j = 0;
-    for (; j + 6 <= bny; j += 6) {
-        const uint8_t* c0 = codes + (j + 0) * d;
-        const uint8_t* c1 = codes + (j + 1) * d;
-        const uint8_t* c2 = codes + (j + 2) * d;
-        const uint8_t* c3 = codes + (j + 3) * d;
-        const uint8_t* c4 = codes + (j + 4) * d;
-        const uint8_t* c5 = codes + (j + 5) * d;
-
-        __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(),
-                a02 = _mm512_setzero_si512(), a03 = _mm512_setzero_si512(),
-                a04 = _mm512_setzero_si512(), a05 = _mm512_setzero_si512();
-        __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(),
-                a12 = _mm512_setzero_si512(), a13 = _mm512_setzero_si512(),
-                a14 = _mm512_setzero_si512(), a15 = _mm512_setzero_si512();
-        __m512i a20 = _mm512_setzero_si512(), a21 = _mm512_setzero_si512(),
-                a22 = _mm512_setzero_si512(), a23 = _mm512_setzero_si512(),
-                a24 = _mm512_setzero_si512(), a25 = _mm512_setzero_si512();
-        __m512i a30 = _mm512_setzero_si512(), a31 = _mm512_setzero_si512(),
-                a32 = _mm512_setzero_si512(), a33 = _mm512_setzero_si512(),
-                a34 = _mm512_setzero_si512(), a35 = _mm512_setzero_si512();
-
-        size_t i = 0;
-        for (; i + 64 <= d; i += 64) {
-            const __m512i q0 = _mm512_loadu_si512(wq0 + i);
-            const __m512i q1 = _mm512_loadu_si512(wq1 + i);
-            const __m512i q2 = _mm512_loadu_si512(wq2 + i);
-            const __m512i q3 = _mm512_loadu_si512(wq3 + i);
-
-            __m512i y = _mm512_loadu_si512(c0 + i);
-            a00 = _mm512_dpbusd_epi32(a00, y, q0);
-            a10 = _mm512_dpbusd_epi32(a10, y, q1);
-            a20 = _mm512_dpbusd_epi32(a20, y, q2);
-            a30 = _mm512_dpbusd_epi32(a30, y, q3);
-
-            y = _mm512_loadu_si512(c1 + i);
-            a01 = _mm512_dpbusd_epi32(a01, y, q0);
-            a11 = _mm512_dpbusd_epi32(a11, y, q1);
-            a21 = _mm512_dpbusd_epi32(a21, y, q2);
-            a31 = _mm512_dpbusd_epi32(a31, y, q3);
-
-            y = _mm512_loadu_si512(c2 + i);
-            a02 = _mm512_dpbusd_epi32(a02, y, q0);
-            a12 = _mm512_dpbusd_epi32(a12, y, q1);
-            a22 = _mm512_dpbusd_epi32(a22, y, q2);
-            a32 = _mm512_dpbusd_epi32(a32, y, q3);
-
-            y = _mm512_loadu_si512(c3 + i);
-            a03 = _mm512_dpbusd_epi32(a03, y, q0);
-            a13 = _mm512_dpbusd_epi32(a13, y, q1);
-            a23 = _mm512_dpbusd_epi32(a23, y, q2);
-            a33 = _mm512_dpbusd_epi32(a33, y, q3);
-
-            y = _mm512_loadu_si512(c4 + i);
-            a04 = _mm512_dpbusd_epi32(a04, y, q0);
-            a14 = _mm512_dpbusd_epi32(a14, y, q1);
-            a24 = _mm512_dpbusd_epi32(a24, y, q2);
-            a34 = _mm512_dpbusd_epi32(a34, y, q3);
-
-            y = _mm512_loadu_si512(c5 + i);
-            a05 = _mm512_dpbusd_epi32(a05, y, q0);
-            a15 = _mm512_dpbusd_epi32(a15, y, q1);
-            a25 = _mm512_dpbusd_epi32(a25, y, q2);
-            a35 = _mm512_dpbusd_epi32(a35, y, q3);
-        }
-        if (i < d) {
-            const __mmask64 mask = (~__mmask64(0)) >> (64 - (d - i));
-            const __m512i q0 = _mm512_maskz_loadu_epi8(mask, wq0 + i);
-            const __m512i q1 = _mm512_maskz_loadu_epi8(mask, wq1 + i);
-            const __m512i q2 = _mm512_maskz_loadu_epi8(mask, wq2 + i);
-            const __m512i q3 = _mm512_maskz_loadu_epi8(mask, wq3 + i);
-
-            __m512i y = _mm512_maskz_loadu_epi8(mask, c0 + i);
-            a00 = _mm512_dpbusd_epi32(a00, y, q0);
-            a10 = _mm512_dpbusd_epi32(a10, y, q1);
-            a20 = _mm512_dpbusd_epi32(a20, y, q2);
-            a30 = _mm512_dpbusd_epi32(a30, y, q3);
-
-            y = _mm512_maskz_loadu_epi8(mask, c1 + i);
-            a01 = _mm512_dpbusd_epi32(a01, y, q0);
-            a11 = _mm512_dpbusd_epi32(a11, y, q1);
-            a21 = _mm512_dpbusd_epi32(a21, y, q2);
-            a31 = _mm512_dpbusd_epi32(a31, y, q3);
-
-            y = _mm512_maskz_loadu_epi8(mask, c2 + i);
-            a02 = _mm512_dpbusd_epi32(a02, y, q0);
-            a12 = _mm512_dpbusd_epi32(a12, y, q1);
-            a22 = _mm512_dpbusd_epi32(a22, y, q2);
-            a32 = _mm512_dpbusd_epi32(a32, y, q3);
-
-            y = _mm512_maskz_loadu_epi8(mask, c3 + i);
-            a03 = _mm512_dpbusd_epi32(a03, y, q0);
-            a13 = _mm512_dpbusd_epi32(a13, y, q1);
-            a23 = _mm512_dpbusd_epi32(a23, y, q2);
-            a33 = _mm512_dpbusd_epi32(a33, y, q3);
-
-            y = _mm512_maskz_loadu_epi8(mask, c4 + i);
-            a04 = _mm512_dpbusd_epi32(a04, y, q0);
-            a14 = _mm512_dpbusd_epi32(a14, y, q1);
-            a24 = _mm512_dpbusd_epi32(a24, y, q2);
-            a34 = _mm512_dpbusd_epi32(a34, y, q3);
-
-            y = _mm512_maskz_loadu_epi8(mask, c5 + i);
-            a05 = _mm512_dpbusd_epi32(a05, y, q0);
-            a15 = _mm512_dpbusd_epi32(a15, y, q1);
-            a25 = _mm512_dpbusd_epi32(a25, y, q2);
-            a35 = _mm512_dpbusd_epi32(a35, y, q3);
-        }
-
-        d0[j + 0] = _mm512_reduce_add_epi32(a00);
-        d0[j + 1] = _mm512_reduce_add_epi32(a01);
-        d0[j + 2] = _mm512_reduce_add_epi32(a02);
-        d0[j + 3] = _mm512_reduce_add_epi32(a03);
-        d0[j + 4] = _mm512_reduce_add_epi32(a04);
-        d0[j + 5] = _mm512_reduce_add_epi32(a05);
-
-        d1[j + 0] = _mm512_reduce_add_epi32(a10);
-        d1[j + 1] = _mm512_reduce_add_epi32(a11);
-        d1[j + 2] = _mm512_reduce_add_epi32(a12);
-        d1[j + 3] = _mm512_reduce_add_epi32(a13);
-        d1[j + 4] = _mm512_reduce_add_epi32(a14);
-        d1[j + 5] = _mm512_reduce_add_epi32(a15);
-
-        d2[j + 0] = _mm512_reduce_add_epi32(a20);
-        d2[j + 1] = _mm512_reduce_add_epi32(a21);
-        d2[j + 2] = _mm512_reduce_add_epi32(a22);
-        d2[j + 3] = _mm512_reduce_add_epi32(a23);
-        d2[j + 4] = _mm512_reduce_add_epi32(a24);
-        d2[j + 5] = _mm512_reduce_add_epi32(a25);
-
-        d3[j + 0] = _mm512_reduce_add_epi32(a30);
-        d3[j + 1] = _mm512_reduce_add_epi32(a31);
-        d3[j + 2] = _mm512_reduce_add_epi32(a32);
-        d3[j + 3] = _mm512_reduce_add_epi32(a33);
-        d3[j + 4] = _mm512_reduce_add_epi32(a34);
-        d3[j + 5] = _mm512_reduce_add_epi32(a35);
-    }
-
-    for (; j < bny; ++j) {
-        const uint8_t* cj = codes + j * d;
-        __m512i s0 = _mm512_setzero_si512(), s1 = _mm512_setzero_si512();
-        __m512i s2 = _mm512_setzero_si512(), s3 = _mm512_setzero_si512();
-        size_t i = 0;
-        for (; i + 64 <= d; i += 64) {
-            const __m512i y = _mm512_loadu_si512(cj + i);
-            s0 = _mm512_dpbusd_epi32(s0, y, _mm512_loadu_si512(wq0 + i));
-            s1 = _mm512_dpbusd_epi32(s1, y, _mm512_loadu_si512(wq1 + i));
-            s2 = _mm512_dpbusd_epi32(s2, y, _mm512_loadu_si512(wq2 + i));
-            s3 = _mm512_dpbusd_epi32(s3, y, _mm512_loadu_si512(wq3 + i));
-        }
-        if (i < d) {
-            const __mmask64 mask = (~__mmask64(0)) >> (64 - (d - i));
-            const __m512i y = _mm512_maskz_loadu_epi8(mask, cj + i);
-            s0 = _mm512_dpbusd_epi32(
-                    s0, y, _mm512_maskz_loadu_epi8(mask, wq0 + i));
-            s1 = _mm512_dpbusd_epi32(
-                    s1, y, _mm512_maskz_loadu_epi8(mask, wq1 + i));
-            s2 = _mm512_dpbusd_epi32(
-                    s2, y, _mm512_maskz_loadu_epi8(mask, wq2 + i));
-            s3 = _mm512_dpbusd_epi32(
-                    s3, y, _mm512_maskz_loadu_epi8(mask, wq3 + i));
-        }
-        d0[j] = _mm512_reduce_add_epi32(s0);
-        d1[j] = _mm512_reduce_add_epi32(s1);
-        d2[j] = _mm512_reduce_add_epi32(s2);
-        d3[j] = _mm512_reduce_add_epi32(s3);
-    }
-}
-
-__attribute__((target("avx512vnni,avx512vl,avx512bw,avx512f"))) static void
-sq8_vnni_1q_block_avx512(
-        const int8_t* __restrict wq,
-        const uint8_t* __restrict codes,
-        size_t d,
-        size_t bny,
-        int32_t* __restrict dots) {
-    size_t j = 0;
-    for (; j + 4 <= bny; j += 4) {
-        const uint8_t* c0 = codes + (j + 0) * d;
-        const uint8_t* c1 = codes + (j + 1) * d;
-        const uint8_t* c2 = codes + (j + 2) * d;
-        const uint8_t* c3 = codes + (j + 3) * d;
-        __m512i s0 = _mm512_setzero_si512(), s1 = _mm512_setzero_si512();
-        __m512i s2 = _mm512_setzero_si512(), s3 = _mm512_setzero_si512();
-        size_t i = 0;
-        for (; i + 64 <= d; i += 64) {
-            const __m512i q = _mm512_loadu_si512(wq + i);
-            s0 = _mm512_dpbusd_epi32(s0, _mm512_loadu_si512(c0 + i), q);
-            s1 = _mm512_dpbusd_epi32(s1, _mm512_loadu_si512(c1 + i), q);
-            s2 = _mm512_dpbusd_epi32(s2, _mm512_loadu_si512(c2 + i), q);
-            s3 = _mm512_dpbusd_epi32(s3, _mm512_loadu_si512(c3 + i), q);
-        }
-        if (i < d) {
-            const __mmask64 mask = (~__mmask64(0)) >> (64 - (d - i));
-            const __m512i q = _mm512_maskz_loadu_epi8(mask, wq + i);
-            s0 = _mm512_dpbusd_epi32(
-                    s0, _mm512_maskz_loadu_epi8(mask, c0 + i), q);
-            s1 = _mm512_dpbusd_epi32(
-                    s1, _mm512_maskz_loadu_epi8(mask, c1 + i), q);
-            s2 = _mm512_dpbusd_epi32(
-                    s2, _mm512_maskz_loadu_epi8(mask, c2 + i), q);
-            s3 = _mm512_dpbusd_epi32(
-                    s3, _mm512_maskz_loadu_epi8(mask, c3 + i), q);
-        }
-        dots[j + 0] = _mm512_reduce_add_epi32(s0);
-        dots[j + 1] = _mm512_reduce_add_epi32(s1);
-        dots[j + 2] = _mm512_reduce_add_epi32(s2);
-        dots[j + 3] = _mm512_reduce_add_epi32(s3);
-    }
-    for (; j < bny; ++j) {
-        const uint8_t* cj = codes + j * d;
-        __m512i s0 = _mm512_setzero_si512();
-        size_t i = 0;
-        for (; i + 64 <= d; i += 64) {
-            s0 = _mm512_dpbusd_epi32(
-                    s0, _mm512_loadu_si512(cj + i), _mm512_loadu_si512(wq + i));
-        }
-        if (i < d) {
-            const __mmask64 mask = (~__mmask64(0)) >> (64 - (d - i));
-            s0 = _mm512_dpbusd_epi32(
-                    s0,
-                    _mm512_maskz_loadu_epi8(mask, cj + i),
-                    _mm512_maskz_loadu_epi8(mask, wq + i));
-        }
-        dots[j] = _mm512_reduce_add_epi32(s0);
-    }
-}
-#endif
-
-} // namespace
+// Multi-query AVX-512 kernel for QT_8bit + L2 using K4-packed 12x32
+// AVX-512 VNNI outer-product micro-GEMM (zero horizontal reductions!) with
+// exact Cauchy-Schwarz lower-bound pruning, local top-k heap tightening, and
+// exact FP32 SQ8 L2 rescoring of passing candidates.
 
 template <bool four_acc>
 struct IVFSQ8L2MultiQuery<DCTemplate<
@@ -1235,6 +961,9 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
     std::vector<int8_t> wq_buf;
     std::vector<float> q_scale;
     std::vector<float> q_err;
+    std::vector<float> l_thr;
+    std::vector<uint8_t> h_built;
+    std::vector<uint32_t> b_pack_buf;
     std::vector<float> tile_y;
 
     void init(size_t d_in, const std::vector<float>& trained) {
@@ -1430,7 +1159,8 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
         }
 #if (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
-        const bool use_vnni = sq8_cpu_has_avx512_vnni() && d <= 65536;
+        const bool use_vnni =
+                x86_isa_caps::has_avx512_vnni() && d <= 65536 && (d & 3) == 0;
 #else
         const bool use_vnni = false;
 #endif
@@ -1472,6 +1202,20 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
         if (q_scale.size() < nq) {
             q_scale.resize(nq);
             q_err.resize(nq);
+            l_thr.resize(nq);
+            h_built.resize(nq);
+        }
+        const size_t k4 = d >> 2;
+        if (b_pack_buf.size() < k4 * 32 + 16) {
+            b_pack_buf.resize(k4 * 32 + 16);
+        }
+        uint32_t* b_panel = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(b_pack_buf.data()) + 63) &
+                ~uintptr_t(63));
+
+        for (size_t q = 0; q < nq; ++q) {
+            l_thr[q] = hits[q].threshold;
+            h_built[q] = 0;
         }
 
         constexpr float qmax_f = 127.0f;
@@ -1550,51 +1294,81 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
             }
         }
 
-        // Process DB codes in L1-hot tiles of kTileY (multiple of 6 for 4x6 VNNI).
-        constexpr size_t kTileY = 96;
-        alignas(64) float y_norms[kTileY];
-        alignas(64) float s_norms[kTileY];
-        alignas(64) int32_t dot_buf[4 * kTileY];
+        // Process DB codes in L1D-hot panels of 32 vectors (12 KB at d=384)
+        // using K4-packed 12x32 vpdpbusd outer-product micro-GEMM (zero
+        // horizontal reductions!) + integer vpmaddwd s_norms + local top-k
+        // tightening when tq == +INF.
+        constexpr size_t kNR = 32;
+        alignas(64) float y_norms[kNR];
+        alignas(64) float s_norms[kNR];
+        alignas(64) int32_t dot_out[12][kNR];
         const float eps_margin =
                 std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
-        const __m512 c128 = _mm512_set1_ps(128.0f);
+        const __m512 c128_f = _mm512_set1_ps(128.0f);
+        const __m512i c128_16 = _mm512_set1_epi16(128);
 
-        for (size_t j0 = 0; j0 < list_size; j0 += kTileY) {
-            const size_t bny = std::min(kTileY, list_size - j0);
+        for (size_t j0 = 0; j0 < list_size; j0 += kNR) {
+            const size_t nr = std::min(kNR, list_size - j0);
             const uint8_t* tile_codes = codes + j0 * d;
 
-            for (size_t jj = 0; jj < bny; ++jj) {
+            // Pack 32 DB u8 codes into K4-interleaved 12 KB L1D panel.
+            gemm_vnni_detail::pack_u8_direct_k4<kNR>(
+                    tile_codes, d, nr, b_panel);
+
+            // Compute exact y_norms (FP32) and integer vpmaddwd s_norms.
+            for (size_t jj = 0; jj < nr; ++jj) {
                 const uint8_t* cj = tile_codes + jj * d;
                 __m512 ys0 = _mm512_setzero_ps(), ys1 = _mm512_setzero_ps();
-                __m512 cs0 = _mm512_setzero_ps(), cs1 = _mm512_setzero_ps();
+                __m512i cs_i = _mm512_setzero_si512();
                 size_t i = 0;
                 for (; i + 32 <= d; i += 32) {
-                    __m512 c0 = _mm512_sub_ps(load_code_16(cj + i), c128);
-                    __m512 c1 = _mm512_sub_ps(load_code_16(cj + i + 16), c128);
-                    __m512 c0_2 = _mm512_mul_ps(c0, c0);
-                    __m512 c1_2 = _mm512_mul_ps(c1, c1);
-                    cs0 = _mm512_add_ps(cs0, c0_2);
-                    cs1 = _mm512_add_ps(cs1, c1_2);
-                    ys0 = _mm512_fmadd_ps(c0_2, _mm512_loadu_ps(a2_ptr + i), ys0);
+                    const __m256i raw32 = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(cj + i));
+                    const __m512i sc16 =
+                            _mm512_sub_epi16(_mm512_cvtepu8_epi16(raw32), c128_16);
+                    cs_i = _mm512_add_epi32(cs_i, _mm512_madd_epi16(sc16, sc16));
+
+                    __m512 c0 = _mm512_sub_ps(
+                            _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(
+                                    _mm256_castsi256_si128(raw32))),
+                            c128_f);
+                    __m512 c1 = _mm512_sub_ps(
+                            _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(
+                                    _mm256_extracti128_si256(raw32, 1))),
+                            c128_f);
+                    ys0 = _mm512_fmadd_ps(
+                            _mm512_mul_ps(c0, c0), _mm512_loadu_ps(a2_ptr + i), ys0);
                     ys1 = _mm512_fmadd_ps(
-                            c1_2, _mm512_loadu_ps(a2_ptr + i + 16), ys1);
+                            _mm512_mul_ps(c1, c1),
+                            _mm512_loadu_ps(a2_ptr + i + 16),
+                            ys1);
                 }
                 for (; i < d; i += 16) {
-                    __m512 c0 = _mm512_sub_ps(load_code_16(cj + i), c128);
-                    __m512 c0_2 = _mm512_mul_ps(c0, c0);
-                    cs0 = _mm512_add_ps(cs0, c0_2);
-                    ys0 = _mm512_fmadd_ps(c0_2, _mm512_loadu_ps(a2_ptr + i), ys0);
+                    const __m128i raw16 = _mm_loadu_si128(
+                            reinterpret_cast<const __m128i*>(cj + i));
+                    const __m256i sc16 = _mm256_sub_epi16(
+                            _mm256_cvtepu8_epi16(raw16), _mm256_set1_epi16(128));
+                    cs_i = _mm512_add_epi32(
+                            cs_i,
+                            _mm512_castsi256_si512(
+                                    _mm256_madd_epi16(sc16, sc16)));
+                    __m512 c0 = _mm512_sub_ps(
+                            _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(raw16)),
+                            c128_f);
+                    ys0 = _mm512_fmadd_ps(
+                            _mm512_mul_ps(c0, c0), _mm512_loadu_ps(a2_ptr + i), ys0);
                 }
                 y_norms[jj] = _mm512_reduce_add_ps(_mm512_add_ps(ys0, ys1));
-                s_norms[jj] =
-                        std::sqrt(_mm512_reduce_add_ps(_mm512_add_ps(cs0, cs1)));
+                s_norms[jj] = std::sqrt(
+                        static_cast<float>(_mm512_reduce_add_epi32(cs_i)));
             }
 
 #if (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
             auto screen_query_avx512 = [&](size_t q, const int32_t* dq) {
                 auto& hq = hits[q];
-                const float tq = hq.threshold;
+                float local_thr = l_thr[q];
+                bool hb = (h_built[q] != 0);
                 const float enq = e_norm2[q];
                 const float qb = q_base[q];
                 const float m2_sc = -2.0f * q_scale[q];
@@ -1605,20 +1379,21 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
                 const __m512 v_m2sc = _mm512_set1_ps(m2_sc);
                 const __m512 v_m2err = _mm512_set1_ps(m2_err);
                 const __m512 v_eps = _mm512_set1_ps(eps_margin);
-                const __m512 v_tq = _mm512_set1_ps(tq);
+                __m512 v_tq = _mm512_set1_ps(local_thr);
                 size_t jj = 0;
-                for (; jj + 16 <= bny; jj += 16) {
+                for (; jj + 16 <= nr; jj += 16) {
                     const __m512 yn = _mm512_load_ps(y_norms + jj);
                     const __m512 sn = _mm512_load_ps(s_norms + jj);
                     const __m512 df = _mm512_cvtepi32_ps(
-                            _mm512_loadu_si512(dq + jj));
+                            _mm512_load_si512(
+                                    reinterpret_cast<const __m512i*>(dq + jj)));
                     const __m512 nsum = _mm512_add_ps(v_enq, yn);
                     __m512 lb = _mm512_fmadd_ps(
                             v_m2sc, df, _mm512_add_ps(v_qb, yn));
                     lb = _mm512_fnmadd_ps(v_m2err, sn, lb);
                     lb = _mm512_fnmadd_ps(nsum, v_eps, lb);
                     uint32_t mask = static_cast<uint32_t>(
-                            _mm512_cmp_ps_mask(lb, v_tq, _CMP_LT_OQ));
+                            _mm512_cmp_ps_mask(lb, v_tq, _CMP_NGE_UQ));
                     while (mask) {
                         const size_t idx_j = jj + __builtin_ctz(mask);
                         mask &= mask - 1;
@@ -1628,45 +1403,47 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
                                 a_ptr,
                                 tile_codes + idx_j * d,
                                 d);
-                        if (exact < tq) {
-                            hq.dis.push_back(exact);
-                            hq.ids.push_back(ids[j0 + idx_j]);
+                        if (exact < local_thr) {
+                            gemm_vnni_detail::push_ivf_hit_bounded_dir<false>(
+                                    hq, exact, ids[j0 + idx_j], hb, local_thr);
+                            v_tq = _mm512_set1_ps(local_thr);
                         }
                     }
                 }
-                for (; jj < bny; ++jj) {
+                for (; jj < nr; ++jj) {
                     const float nsum = enq + y_norms[jj];
                     const float lb = qb + y_norms[jj] +
                             m2_sc * static_cast<float>(dq[jj]) -
                             m2_err * s_norms[jj] - nsum * eps_margin;
-                    if (lb < tq) {
+                    if (!(lb >= local_thr)) {
                         const float exact = exact_sq8_l2_avx512(
                                 qx, eff_ptr, a_ptr, tile_codes + jj * d, d);
-                        if (exact < tq) {
-                            hq.dis.push_back(exact);
-                            hq.ids.push_back(ids[j0 + jj]);
+                        if (exact < local_thr) {
+                            gemm_vnni_detail::push_ivf_hit_bounded_dir<false>(
+                                    hq, exact, ids[j0 + jj], hb, local_thr);
                         }
                     }
                 }
+                l_thr[q] = local_thr;
+                h_built[q] = hb ? 1 : 0;
             };
 
-            size_t qi = 0;
-            for (; qi + 4 <= nq; qi += 4) {
-                const int8_t* w0 = wq_buf.data() + (qi + 0) * d;
-                const int8_t* w1 = wq_buf.data() + (qi + 1) * d;
-                const int8_t* w2 = wq_buf.data() + (qi + 2) * d;
-                const int8_t* w3 = wq_buf.data() + (qi + 3) * d;
-                sq8_vnni_4q_block_avx512(
-                        w0, w1, w2, w3, tile_codes, d, bny, dot_buf);
-                for (size_t u = 0; u < 4; ++u) {
-                    screen_query_avx512(qi + u, dot_buf + u * bny);
+            const uint32_t* wq_u32 =
+                    reinterpret_cast<const uint32_t*>(wq_buf.data());
+            for (size_t qi = 0; qi < nq; qi += 12) {
+                const size_t m_cnt = std::min<size_t>(12, nq - qi);
+                const uint32_t* qs[12];
+                for (size_t u = 0; u < m_cnt; ++u) {
+                    qs[u] = wq_u32 + (qi + u) * k4;
                 }
-            }
-
-            for (; qi < nq; ++qi) {
-                const int8_t* w0 = wq_buf.data() + qi * d;
-                sq8_vnni_1q_block_avx512(w0, tile_codes, d, bny, dot_buf);
-                screen_query_avx512(qi, dot_buf);
+                for (size_t u = m_cnt; u < 12; ++u) {
+                    qs[u] = qs[0];
+                }
+                gemm_vnni_detail::micro_12x32_vnni_avx512(
+                        qs, b_panel, k4, dot_out);
+                for (size_t u = 0; u < m_cnt; ++u) {
+                    screen_query_avx512(qi + u, dot_out[u]);
+                }
             }
 #endif
         }
