@@ -1192,6 +1192,25 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
             eff_ptr = eff_mid.data();
         }
 
+        if (nq <= 2) {
+            const float* a_ptr = a.data();
+            for (size_t q = 0; q < nq; ++q) {
+                auto& hq = hits[q];
+                float local_thr = hq.threshold;
+                bool hb = false;
+                const float* qx = queries[q];
+                for (size_t j = 0; j < list_size; ++j) {
+                    const float exact = exact_sq8_l2_avx512(
+                            qx, eff_ptr, a_ptr, codes + j * d, d);
+                    if (exact < local_thr) {
+                        gemm_vnni_detail::push_ivf_hit_bounded_dir<false>(
+                                hq, exact, ids[j], hb, local_thr);
+                    }
+                }
+            }
+            return nq * list_size;
+        }
+
         if (e_norm2.size() < nq) {
             e_norm2.resize(nq);
             q_base.resize(nq);

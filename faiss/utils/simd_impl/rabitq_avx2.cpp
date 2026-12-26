@@ -1668,3 +1668,151 @@ float compute_inner_product_with_sign_ip<SIMDLevel::AVX2>(
 }
 
 } // namespace faiss::rabitq::multibit
+
+namespace faiss::rabitq {
+
+template <>
+size_t scan_stage1_strided_q4<SIMDLevel::AVX2>(
+        const uint8_t* query_planes,
+        const uint8_t* codes,
+        size_t code_size,
+        size_t sign_bytes,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* ref_out) {
+    size_t nref = 0;
+
+    // Fast path for sign_bytes == 48 (d = 384): 6 uint64_t words per code.
+    // Hardware POPCNT runs 1/cycle on integer ports (30 POPCNTs = ~15-20 cyc),
+    // zero memcpy, zero extract_list, single 64B cache line covers 48B signs +
+    // 12B SignBitFactorsWithError!
+    if (sign_bytes == 48) {
+        uint64_t q0[6], q1[6], q2[6], q3[6];
+        std::memcpy(q0, query_planes + 0 * 48, 48);
+        std::memcpy(q1, query_planes + 1 * 48, 48);
+        std::memcpy(q2, query_planes + 2 * 48, 48);
+        std::memcpy(q3, query_planes + 3 * 48, 48);
+
+        for (size_t j = 0; j < list_size; ++j) {
+            if (j + 4 < list_size) {
+                _mm_prefetch(
+                        reinterpret_cast<const char*>(
+                                codes + (j + 4) * code_size),
+                        _MM_HINT_T0);
+            }
+            const uint8_t* c = codes + j * code_size;
+            uint64_t x0, x1, x2, x3, x4, x5;
+            std::memcpy(&x0, c + 0, 8);
+            std::memcpy(&x1, c + 8, 8);
+            std::memcpy(&x2, c + 16, 8);
+            std::memcpy(&x3, c + 24, 8);
+            std::memcpy(&x4, c + 32, 8);
+            std::memcpy(&x5, c + 40, 8);
+
+            const uint64_t pop = popcount64(x0) + popcount64(x1) +
+                    popcount64(x2) + popcount64(x3) + popcount64(x4) +
+                    popcount64(x5);
+            const uint64_t d0 = popcount64(x0 & q0[0]) +
+                    popcount64(x1 & q0[1]) + popcount64(x2 & q0[2]) +
+                    popcount64(x3 & q0[3]) + popcount64(x4 & q0[4]) +
+                    popcount64(x5 & q0[5]);
+            const uint64_t d1 = popcount64(x0 & q1[0]) +
+                    popcount64(x1 & q1[1]) + popcount64(x2 & q1[2]) +
+                    popcount64(x3 & q1[3]) + popcount64(x4 & q1[4]) +
+                    popcount64(x5 & q1[5]);
+            const uint64_t d2 = popcount64(x0 & q2[0]) +
+                    popcount64(x1 & q2[1]) + popcount64(x2 & q2[2]) +
+                    popcount64(x3 & q2[3]) + popcount64(x4 & q2[4]) +
+                    popcount64(x5 & q2[5]);
+            const uint64_t d3 = popcount64(x0 & q3[0]) +
+                    popcount64(x1 & q3[1]) + popcount64(x2 & q3[2]) +
+                    popcount64(x3 & q3[3]) + popcount64(x4 & q3[4]) +
+                    popcount64(x5 & q3[5]);
+            const uint64_t dot = d0 + (d1 << 1) + (d2 << 2) + (d3 << 3);
+
+            const float* fac = reinterpret_cast<const float*>(c + 48);
+            const float final_dot = c1 * static_cast<float>(dot) +
+                    c2 * static_cast<float>(pop) - c34;
+            const float pre = fac[0] + qr_l2 - 2.0f * fac[1] * final_dot;
+            if (is_l2) {
+                const float est = std::max(0.0f, pre);
+                const float lb = std::max(0.0f, est - fac[2] * g_error);
+                if (lb < thresh) {
+                    ref_out[nref++] = static_cast<uint32_t>(j);
+                }
+            } else {
+                const float est = -0.5f * (pre - qr_norm_ip);
+                const float ub = est + fac[2] * g_error;
+                if (ub > thresh) {
+                    ref_out[nref++] = static_cast<uint32_t>(j);
+                }
+            }
+        }
+        return nref;
+    }
+
+    // General sign_bytes: 4-code AVX2 batch_4.
+    size_t j = 0;
+    for (; j + 4 <= list_size; j += 4) {
+        const uint8_t* ptrs[4] = {
+                codes + (j + 0) * code_size,
+                codes + (j + 1) * code_size,
+                codes + (j + 2) * code_size,
+                codes + (j + 3) * code_size};
+        BitwiseAndDotProductResult res[4];
+        bitwise_q4_batch_4<SIMDLevel::AVX2>(query_planes, ptrs, sign_bytes, res);
+        for (int u = 0; u < 4; ++u) {
+            const float* fac =
+                    reinterpret_cast<const float*>(ptrs[u] + sign_bytes);
+            const float final_dot =
+                    c1 * static_cast<float>(res[u].dot_product) +
+                    c2 * static_cast<float>(res[u].popcount) - c34;
+            const float pre = fac[0] + qr_l2 - 2.0f * fac[1] * final_dot;
+            if (is_l2) {
+                const float est = std::max(0.0f, pre);
+                const float lb = std::max(0.0f, est - fac[2] * g_error);
+                if (lb < thresh) {
+                    ref_out[nref++] = static_cast<uint32_t>(j + u);
+                }
+            } else {
+                const float est = -0.5f * (pre - qr_norm_ip);
+                const float ub = est + fac[2] * g_error;
+                if (ub > thresh) {
+                    ref_out[nref++] = static_cast<uint32_t>(j + u);
+                }
+            }
+        }
+    }
+    for (; j < list_size; ++j) {
+        const uint8_t* c = codes + j * code_size;
+        const auto res = bitwise_and_dot_product_with_popcount<SIMDLevel::AVX2>(
+                query_planes, c, sign_bytes, 4);
+        const float* fac = reinterpret_cast<const float*>(c + sign_bytes);
+        const float final_dot = c1 * static_cast<float>(res.dot_product) +
+                c2 * static_cast<float>(res.popcount) - c34;
+        const float pre = fac[0] + qr_l2 - 2.0f * fac[1] * final_dot;
+        if (is_l2) {
+            const float est = std::max(0.0f, pre);
+            const float lb = std::max(0.0f, est - fac[2] * g_error);
+            if (lb < thresh) {
+                ref_out[nref++] = static_cast<uint32_t>(j);
+            }
+        } else {
+            const float est = -0.5f * (pre - qr_norm_ip);
+            const float ub = est + fac[2] * g_error;
+            if (ub > thresh) {
+                ref_out[nref++] = static_cast<uint32_t>(j);
+            }
+        }
+    }
+    return nref;
+}
+
+} // namespace faiss::rabitq

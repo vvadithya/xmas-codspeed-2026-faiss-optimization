@@ -133,6 +133,107 @@ void bitwise_q4_dots_compact<SIMDLevel::AVX512_VPOPCNT>(
         size_t list_size,
         uint32_t* dots_out);
 
+/// Zero-copy strided Stage-1 lower/upper-bound scanner for 4-bit RaBitQ
+/// (`qb == 4, !centered`). Reads sign bits and `SignBitFactorsWithError`
+/// directly from strided inverted-list codes (zero memcpy, zero extract_list),
+/// evaluates Stage-1 bounds in-register, and appends indices `j` requiring
+/// Stage-2 refinement into `ref_out`.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline size_t scan_stage1_strided_q4(
+        const uint8_t* query_planes,
+        const uint8_t* codes,
+        size_t code_size,
+        size_t sign_bytes,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* ref_out) {
+    size_t nref = 0;
+    for (size_t j = 0; j < list_size; ++j) {
+        const uint8_t* c = codes + j * code_size;
+        const auto res = bitwise_and_dot_product_with_popcount<SL>(
+                query_planes, c, sign_bytes, 4);
+        const float* fac = reinterpret_cast<const float*>(c + sign_bytes);
+        const float f_l2 = fac[0];
+        const float f_dp = fac[1];
+        const float f_err = fac[2];
+        const float final_dot = c1 * static_cast<float>(res.dot_product) +
+                c2 * static_cast<float>(res.popcount) - c34;
+        const float pre = f_l2 + qr_l2 - 2.0f * f_dp * final_dot;
+        if (is_l2) {
+            const float est = std::max(0.0f, pre);
+            const float lb = std::max(0.0f, est - f_err * g_error);
+            if (lb < thresh) {
+                ref_out[nref++] = static_cast<uint32_t>(j);
+            }
+        } else {
+            const float est = -0.5f * (pre - qr_norm_ip);
+            const float ub = est + f_err * g_error;
+            if (ub > thresh) {
+                ref_out[nref++] = static_cast<uint32_t>(j);
+            }
+        }
+    }
+    return nref;
+}
+
+template <>
+size_t scan_stage1_strided_q4<SIMDLevel::AVX2>(
+        const uint8_t* query_planes,
+        const uint8_t* codes,
+        size_t code_size,
+        size_t sign_bytes,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* ref_out);
+
+template <>
+size_t scan_stage1_strided_q4<SIMDLevel::AVX512>(
+        const uint8_t* query_planes,
+        const uint8_t* codes,
+        size_t code_size,
+        size_t sign_bytes,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* ref_out);
+
+template <>
+size_t scan_stage1_strided_q4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* query_planes,
+        const uint8_t* codes,
+        size_t code_size,
+        size_t sign_bytes,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* ref_out);
+
 /// Fused residual + L2sqr + min/max for query-centroid preparation.
 /// Computes out[i] = query[i] - centroid[i] (if centroid != nullptr),
 /// l2sqr = sum(out[i]^2), and optionally min/max of out[0..d-1].
