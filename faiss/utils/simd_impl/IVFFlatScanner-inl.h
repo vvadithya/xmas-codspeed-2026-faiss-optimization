@@ -35,6 +35,12 @@ constexpr faiss::SIMDLevel THE_SL = THE_SIMD_LEVEL;
         return run_scan_codes_fix_C<C>(*this, list_size, codes, ids, handler); \
     }                                                                          \
     template <>                                                                \
+    bool IVFFlatScanner<VectorDistance<mt, THE_SL>>::supports_list_major()     \
+            const {                                                            \
+        return !sel && !store_pairs &&                                         \
+                (mt == METRIC_L2 || mt == METRIC_INNER_PRODUCT);               \
+    }                                                                          \
+    template <>                                                                \
     size_t IVFFlatScanner<VectorDistance<mt, THE_SL>>::scan_codes_multi_query( \
             size_t nq,                                                         \
             const float* const* queries,                                       \
@@ -44,6 +50,70 @@ constexpr faiss::SIMDLevel THE_SL = THE_SIMD_LEVEL;
             const uint8_t* codes,                                              \
             const idx_t* ids,                                                  \
             MultiQueryHits* hits) {                                            \
+        if constexpr (mt == METRIC_INNER_PRODUCT) {                            \
+            if (!sel && !store_pairs && list_size > 0) {                       \
+                if constexpr (                                                 \
+                        THE_SL == SIMDLevel::AVX512 ||                         \
+                        THE_SL == SIMDLevel::AVX2) {                           \
+                    if (nq >= 4 && list_size >= 16 && vd.d >= 32) {            \
+                        return ivf_flat_scan_packed_ip<THE_SL>(                \
+                                nq,                                            \
+                                queries,                                       \
+                                list_size,                                     \
+                                reinterpret_cast<const float*>(codes),         \
+                                ids,                                           \
+                                vd.d,                                          \
+                                hits);                                         \
+                    }                                                          \
+                }                                                              \
+                const size_t d = vd.d;                                         \
+                const float* y = reinterpret_cast<const float*>(codes);        \
+                for (size_t qi = 0; qi < nq; ++qi) {                           \
+                    const float* q0 = queries[qi];                             \
+                    MultiQueryHits& h0 = hits[qi];                             \
+                    const float t0 = h0.threshold;                             \
+                    size_t j = 0;                                              \
+                    for (; j + 4 <= list_size; j += 4) {                       \
+                        float d0, d1, d2, d3;                                  \
+                        fvec_inner_product_batch_4<THE_SL>(                    \
+                                q0,                                            \
+                                y + (j + 0) * d,                               \
+                                y + (j + 1) * d,                               \
+                                y + (j + 2) * d,                               \
+                                y + (j + 3) * d,                               \
+                                d,                                             \
+                                d0,                                            \
+                                d1,                                            \
+                                d2,                                            \
+                                d3);                                           \
+                        if (d0 > t0) {                                         \
+                            h0.dis.push_back(d0);                              \
+                            h0.ids.push_back(ids[j + 0]);                      \
+                        }                                                      \
+                        if (d1 > t0) {                                         \
+                            h0.dis.push_back(d1);                              \
+                            h0.ids.push_back(ids[j + 1]);                      \
+                        }                                                      \
+                        if (d2 > t0) {                                         \
+                            h0.dis.push_back(d2);                              \
+                            h0.ids.push_back(ids[j + 2]);                      \
+                        }                                                      \
+                        if (d3 > t0) {                                         \
+                            h0.dis.push_back(d3);                              \
+                            h0.ids.push_back(ids[j + 3]);                      \
+                        }                                                      \
+                    }                                                          \
+                    for (; j < list_size; ++j) {                               \
+                        float dj = vd(q0, y + j * d);                          \
+                        if (dj > t0) {                                         \
+                            h0.dis.push_back(dj);                              \
+                            h0.ids.push_back(ids[j]);                          \
+                        }                                                      \
+                    }                                                          \
+                }                                                              \
+                return nq * list_size;                                         \
+            }                                                                  \
+        }                                                                      \
         if constexpr (mt == METRIC_L2) {                                       \
             if (!sel && !store_pairs && list_size > 0) {                       \
                 if constexpr (                                                 \

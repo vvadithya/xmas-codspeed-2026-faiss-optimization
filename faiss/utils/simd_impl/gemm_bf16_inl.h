@@ -521,6 +521,71 @@ FAISS_ALWAYS_INLINE void filter_panel_knn_bf16_avx512(
     }
 }
 
+// Exact Cauchy-Schwarz BF16 upper-bound screening for knn_inner_product
+// (16-wide SIMD, CMin min-heap maximizing <q, y>).
+// Guarantee: for all finite floats, |<q,y> - <bf16(q),bf16(y)>|
+// <= (2^-7 + 2^-16) * ||q|| * ||y|| < 0.00783 * ||q|| * ||y||.
+// Uses _CMP_NLE_UQ so NaN/Inf/subnormal edge cases always rescore exactly.
+FAISS_ALWAYS_INLINE void filter_panel_knn_ip_bf16_avx512(
+        const float* xq,
+        const float* y,
+        const float* ynorm_panel,
+        const float* ip_row,
+        size_t d,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float xnorm_q,
+        float bf16_ip_margin,
+        float* hd,
+        int64_t* hi) {
+    float tq = hd[0];
+    const __m512 vxn = _mm512_set1_ps(xnorm_q);
+    const __m512 vmarg = _mm512_set1_ps(bf16_ip_margin);
+    const __m512 vmin_prod = _mm512_set1_ps(1e-25f);
+    __m512 vtq = _mm512_set1_ps(tq);
+
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        __m512 vprod = _mm512_max_ps(
+                _mm512_mul_ps(vxn, _mm512_loadu_ps(ynorm_panel + c)),
+                vmin_prod);
+        __m512 vub = _mm512_fmadd_ps(vmarg, vprod, _mm512_load_ps(ip_row + c));
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vub, vtq, _CMP_NLE_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float prod = std::max(xnorm_q * ynorm_panel[cc], 1e-25f);
+            const float ub = ip_row[cc] + prod * bf16_ip_margin;
+            if (!(ub <= tq)) {
+                const float exact =
+                        fvec_inner_product<SIMDLevel::AVX512>(xq, y + j * d, d);
+                if (exact > tq) {
+                    minheap_replace_top(k, hd, hi, exact, int64_t(j));
+                    tq = hd[0];
+                    vtq = _mm512_set1_ps(tq);
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float prod = std::max(xnorm_q * ynorm_panel[c], 1e-25f);
+        const float ub = ip_row[c] + prod * bf16_ip_margin;
+        if (!(ub <= tq)) {
+            const float exact =
+                    fvec_inner_product<SIMDLevel::AVX512>(xq, y + j * d, d);
+            if (exact > tq) {
+                minheap_replace_top(k, hd, hi, exact, int64_t(j));
+                tq = hd[0];
+            }
+        }
+    }
+}
+
 #endif // __AVX512F__
 
 } // namespace gemm_bf16_detail

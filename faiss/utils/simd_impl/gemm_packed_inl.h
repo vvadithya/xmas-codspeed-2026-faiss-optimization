@@ -263,6 +263,58 @@ FAISS_ALWAYS_INLINE void push_ivf_hit_bounded(
     }
 }
 
+// Local min-heap helper for IVFFlatScanner IP when initial threshold == -INF:
+// keeps at most k exact winners in hq.dis / hq.ids and tightens local_thr.
+FAISS_ALWAYS_INLINE void push_ivf_hit_bounded_ip(
+        InvertedListScanner::MultiQueryHits& hq,
+        float exact,
+        idx_t id,
+        bool& heap_built,
+        float& local_thr) {
+    const size_t k = hq.k;
+    if (k == 0 || !std::isinf(hq.threshold)) {
+        hq.dis.push_back(exact);
+        hq.ids.push_back(id);
+        return;
+    }
+    if (!heap_built) {
+        hq.dis.push_back(exact);
+        hq.ids.push_back(id);
+        if (hq.dis.size() == k) {
+            // Build 1-based Faiss CMin min-heap in-place on hq.dis / hq.ids.
+            float* d_arr = hq.dis.data() - 1;
+            idx_t* i_arr = hq.ids.data() - 1;
+            for (size_t start = k >> 1; start >= 1; --start) {
+                size_t pos = start;
+                float val = d_arr[pos];
+                idx_t vid = i_arr[pos];
+                for (;;) {
+                    size_t child = pos << 1;
+                    if (child > k) {
+                        break;
+                    }
+                    if (child + 1 <= k && d_arr[child + 1] < d_arr[child]) {
+                        child++;
+                    }
+                    if (val <= d_arr[child]) {
+                        break;
+                    }
+                    d_arr[pos] = d_arr[child];
+                    i_arr[pos] = i_arr[child];
+                    pos = child;
+                }
+                d_arr[pos] = val;
+                i_arr[pos] = vid;
+            }
+            heap_built = true;
+            local_thr = hq.dis[0];
+        }
+    } else if (exact > local_thr) {
+        minheap_replace_top(k, hq.dis.data(), hq.ids.data(), exact, id);
+        local_thr = hq.dis[0];
+    }
+}
+
 #if defined(__AVX512F__)
 
 static constexpr size_t kMR = 12;
@@ -548,7 +600,136 @@ FAISS_ALWAYS_INLINE void filter_panel_ivf_bf16_avx512(
         }
     }
 }
+
+FAISS_ALWAYS_INLINE void filter_panel_ivf_ip_bf16_avx512(
+        const float* xq,
+        const float* y,
+        const idx_t* ids,
+        const float* ynorm_panel,
+        const float* ip_row,
+        size_t d,
+        size_t j0,
+        size_t nr,
+        float xnorm_q,
+        float bf16_ip_margin,
+        InvertedListScanner::MultiQueryHits& hq,
+        bool& heap_built,
+        float& local_thr) {
+    const __m512 vxn = _mm512_set1_ps(xnorm_q);
+    const __m512 vmarg = _mm512_set1_ps(bf16_ip_margin);
+    const __m512 vmin_prod = _mm512_set1_ps(1e-25f);
+    __m512 vtq = _mm512_set1_ps(local_thr);
+
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        __m512 vprod = _mm512_max_ps(
+                _mm512_mul_ps(vxn, _mm512_loadu_ps(ynorm_panel + c)),
+                vmin_prod);
+        __m512 vub = _mm512_fmadd_ps(vmarg, vprod, _mm512_load_ps(ip_row + c));
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vub, vtq, _CMP_NLE_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float prod = std::max(xnorm_q * ynorm_panel[cc], 1e-25f);
+            const float ub = ip_row[cc] + prod * bf16_ip_margin;
+            if (!(ub <= local_thr)) {
+                const float exact =
+                        fvec_inner_product<SIMDLevel::AVX512>(xq, y + j * d, d);
+                if (exact > local_thr) {
+                    push_ivf_hit_bounded_ip(
+                            hq, exact, ids[j], heap_built, local_thr);
+                    vtq = _mm512_set1_ps(local_thr);
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float prod = std::max(xnorm_q * ynorm_panel[c], 1e-25f);
+        const float ub = ip_row[c] + prod * bf16_ip_margin;
+        if (!(ub <= local_thr)) {
+            const float exact =
+                    fvec_inner_product<SIMDLevel::AVX512>(xq, y + j * d, d);
+            if (exact > local_thr) {
+                push_ivf_hit_bounded_ip(
+                        hq, exact, ids[j], heap_built, local_thr);
+            }
+        }
+    }
+}
 #endif
+
+FAISS_ALWAYS_INLINE void filter_panel_knn_ip_avx512(
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float* hd,
+        int64_t* hi) {
+    float tq = hd[0];
+    __m512 vtq = _mm512_set1_ps(tq);
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        __m512 vip = _mm512_load_ps(ip_row + c);
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vip, vtq, _CMP_GT_OQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const float v = ip_row[cc];
+            if (v > tq) {
+                minheap_replace_top(k, hd, hi, v, int64_t(j0 + cc));
+                tq = hd[0];
+                vtq = _mm512_set1_ps(tq);
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const float v = ip_row[c];
+        if (v > tq) {
+            minheap_replace_top(k, hd, hi, v, int64_t(j0 + c));
+            tq = hd[0];
+        }
+    }
+}
+
+FAISS_ALWAYS_INLINE void filter_panel_ivf_ip_avx512(
+        const idx_t* ids,
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        InvertedListScanner::MultiQueryHits& hq,
+        bool& heap_built,
+        float& local_thr) {
+    __m512 vtq = _mm512_set1_ps(local_thr);
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        __m512 vip = _mm512_load_ps(ip_row + c);
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vip, vtq, _CMP_GT_OQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const float v = ip_row[cc];
+            if (v > local_thr) {
+                push_ivf_hit_bounded_ip(
+                        hq, v, ids[j0 + cc], heap_built, local_thr);
+                vtq = _mm512_set1_ps(local_thr);
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const float v = ip_row[c];
+        if (v > local_thr) {
+            push_ivf_hit_bounded_ip(hq, v, ids[j0 + c], heap_built, local_thr);
+        }
+    }
+}
 
 #elif defined(__AVX2__)
 
@@ -853,6 +1034,73 @@ FAISS_ALWAYS_INLINE void filter_panel_ivf_avx2(
     }
 }
 
+FAISS_ALWAYS_INLINE void filter_panel_knn_ip_avx2(
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float* hd,
+        int64_t* hi) {
+    float tq = hd[0];
+    __m256 vtq = _mm256_set1_ps(tq);
+    size_t c = 0;
+    for (; c + 8 <= nr; c += 8) {
+        __m256 vip = _mm256_load_ps(ip_row + c);
+        int m = _mm256_movemask_ps(_mm256_cmp_ps(vip, vtq, _CMP_GT_OQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const float v = ip_row[cc];
+            if (v > tq) {
+                minheap_replace_top(k, hd, hi, v, int64_t(j0 + cc));
+                tq = hd[0];
+                vtq = _mm256_set1_ps(tq);
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const float v = ip_row[c];
+        if (v > tq) {
+            minheap_replace_top(k, hd, hi, v, int64_t(j0 + c));
+            tq = hd[0];
+        }
+    }
+}
+
+FAISS_ALWAYS_INLINE void filter_panel_ivf_ip_avx2(
+        const idx_t* ids,
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        InvertedListScanner::MultiQueryHits& hq,
+        bool& heap_built,
+        float& local_thr) {
+    __m256 vtq = _mm256_set1_ps(local_thr);
+    size_t c = 0;
+    for (; c + 8 <= nr; c += 8) {
+        __m256 vip = _mm256_load_ps(ip_row + c);
+        int m = _mm256_movemask_ps(_mm256_cmp_ps(vip, vtq, _CMP_GT_OQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const float v = ip_row[cc];
+            if (v > local_thr) {
+                push_ivf_hit_bounded_ip(
+                        hq, v, ids[j0 + cc], heap_built, local_thr);
+                vtq = _mm256_set1_ps(local_thr);
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const float v = ip_row[c];
+        if (v > local_thr) {
+            push_ivf_hit_bounded_ip(hq, v, ids[j0 + c], heap_built, local_thr);
+        }
+    }
+}
+
 #endif
 
 template <SIMDLevel SL>
@@ -942,6 +1190,37 @@ FAISS_ALWAYS_INLINE void run_filter_ivf(
 }
 
 template <SIMDLevel SL>
+FAISS_ALWAYS_INLINE void run_filter_knn_ip(
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float* hd,
+        int64_t* hi) {
+#if defined(__AVX512F__)
+    filter_panel_knn_ip_avx512(ip_row, j0, nr, k, hd, hi);
+#elif defined(__AVX2__)
+    filter_panel_knn_ip_avx2(ip_row, j0, nr, k, hd, hi);
+#endif
+}
+
+template <SIMDLevel SL>
+FAISS_ALWAYS_INLINE void run_filter_ivf_ip(
+        const idx_t* ids,
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        InvertedListScanner::MultiQueryHits& hq,
+        bool& heap_built,
+        float& local_thr) {
+#if defined(__AVX512F__)
+    filter_panel_ivf_ip_avx512(ids, ip_row, j0, nr, hq, heap_built, local_thr);
+#elif defined(__AVX2__)
+    filter_panel_ivf_ip_avx2(ids, ip_row, j0, nr, hq, heap_built, local_thr);
+#endif
+}
+
+template <SIMDLevel SL>
 void knn_L2sqr_packed_core(
         const float* x,
         const float* y,
@@ -961,9 +1240,98 @@ void knn_L2sqr_packed_core(
             ? size_t(1)
             : static_cast<size_t>(std::max(1, omp_get_max_threads()));
 
-    // Single-threaded large-nx fast path: BLAS sgemm (zero OMP spinlock clash
-    // when nt==1!) + single-pass SIMD top-k extraction + exact top-k rescore.
-    if (nt == 1 && nx >= 64 && ny >= 64) {
+    // Single-query fast path (nx == 1): DB-parallel exact FP32 batch-4 scan.
+    // Memory-bandwidth bound (~0.5 FLOP/byte), so direct exact FP32 saturates
+    // DRAM/L3 bandwidth across all cores with zero packing/rescoring overhead.
+    if (nx == 1) {
+        const size_t n_tiles = std::min<size_t>(
+                std::min<size_t>(nt, size_t(32)),
+                std::max<size_t>(1, ny / size_t(1024)));
+        const size_t tile_stride = std::max<size_t>(k, size_t(16));
+        std::vector<float> t_dis;
+        std::vector<int64_t> t_ids;
+        if (n_tiles > 1) {
+            t_dis.resize(n_tiles * tile_stride);
+            t_ids.resize(n_tiles * tile_stride);
+        }
+#pragma omp parallel num_threads(static_cast<int>(n_tiles)) if (n_tiles > 1)
+        {
+            const size_t tid = static_cast<size_t>(omp_get_thread_num());
+            const size_t j_begin = tid * ny / n_tiles;
+            const size_t j_end = (tid + 1) * ny / n_tiles;
+            float* hd = (n_tiles == 1) ? vals : (t_dis.data() + tid * tile_stride);
+            int64_t* hi = (n_tiles == 1) ? ids : (t_ids.data() + tid * tile_stride);
+            heap_heapify<C>(k, hd, hi);
+            float tq = hd[0];
+            size_t j = j_begin;
+            for (; j + 4 <= j_end; j += 4) {
+                float d0, d1, d2, d3;
+                fvec_L2sqr_batch_4<SL>(
+                        x,
+                        y + (j + 0) * d,
+                        y + (j + 1) * d,
+                        y + (j + 2) * d,
+                        y + (j + 3) * d,
+                        d,
+                        d0,
+                        d1,
+                        d2,
+                        d3);
+                if (d0 < tq) {
+                    maxheap_replace_top(k, hd, hi, d0, int64_t(j + 0));
+                    tq = hd[0];
+                }
+                if (d1 < tq) {
+                    maxheap_replace_top(k, hd, hi, d1, int64_t(j + 1));
+                    tq = hd[0];
+                }
+                if (d2 < tq) {
+                    maxheap_replace_top(k, hd, hi, d2, int64_t(j + 2));
+                    tq = hd[0];
+                }
+                if (d3 < tq) {
+                    maxheap_replace_top(k, hd, hi, d3, int64_t(j + 3));
+                    tq = hd[0];
+                }
+            }
+            for (; j < j_end; ++j) {
+                float dj = fvec_L2sqr<SL>(x, y + j * d, d);
+                if (dj < tq) {
+                    maxheap_replace_top(k, hd, hi, dj, int64_t(j));
+                    tq = hd[0];
+                }
+            }
+            if (n_tiles == 1) {
+                heap_reorder<C>(k, hd, hi);
+            }
+        }
+        if (n_tiles > 1) {
+            heap_heapify<C>(k, vals, ids);
+            for (size_t t = 0; t < n_tiles; ++t) {
+                const float* td = t_dis.data() + t * tile_stride;
+                const int64_t* ti = t_ids.data() + t * tile_stride;
+                for (size_t r = 0; r < k; ++r) {
+                    if (ti[r] >= 0 && td[r] < vals[0]) {
+                        maxheap_replace_top(k, vals, ids, td[r], ti[r]);
+                    }
+                }
+            }
+            heap_reorder<C>(k, vals, ids);
+        }
+        return;
+    }
+
+    // Single-threaded large-nx fast path (non-BF16): tiled BLAS sgemm +
+    // single-pass SIMD top-k extraction + exact top-k rescore.
+    // On Zen 5 / SPR AVX512_BF16, skip FP32 sgemm so the 2x faster BF16 12x32
+    // micro-GEMM runs even when nt == 1.
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+    const bool use_bf16_st = x86_isa_caps::has_avx512_bf16() && d >= 32;
+#else
+    const bool use_bf16_st = false;
+#endif
+    if (nt == 1 && !use_bf16_st && nx >= 64 && ny >= 64) {
         static thread_local std::vector<float> s_xn;
         static thread_local std::vector<float> s_yn;
         static thread_local std::vector<float> s_ip;
@@ -985,8 +1353,9 @@ void knn_L2sqr_packed_core(
         }
 
         const size_t bx = std::min<size_t>(nx, 256);
-        if (s_ip.size() < bx * ny + 16) {
-            s_ip.resize(bx * ny + 16);
+        const size_t by = std::min<size_t>(ny, 4096);
+        if (s_ip.size() < bx * by + 16) {
+            s_ip.resize(bx * by + 16);
         }
         float* ip_buf = reinterpret_cast<float*>(
                 (reinterpret_cast<uintptr_t>(s_ip.data()) + 63) &
@@ -994,131 +1363,149 @@ void knn_L2sqr_packed_core(
 
         for (size_t i0 = 0; i0 < nx; i0 += bx) {
             const size_t cur_nx = std::min(bx, nx - i0);
-            FINTEGER m = static_cast<FINTEGER>(ny);
-            FINTEGER n = static_cast<FINTEGER>(cur_nx);
-            FINTEGER kk = static_cast<FINTEGER>(d);
-            float alpha = 1.0f;
-            float beta = 0.0f;
-            sgemm_("T",
-                   "N",
-                   &m,
-                   &n,
-                   &kk,
-                   &alpha,
-                   y,
-                   &kk,
-                   x + i0 * d,
-                   &kk,
-                   &beta,
-                   ip_buf,
-                   &m);
+            for (size_t ii = 0; ii < cur_nx; ++ii) {
+                heap_heapify<C>(k, vals + (i0 + ii) * k, ids + (i0 + ii) * k);
+            }
+            for (size_t j0 = 0; j0 < ny; j0 += by) {
+                const size_t cur_ny = std::min(by, ny - j0);
+                FINTEGER m = static_cast<FINTEGER>(cur_ny);
+                FINTEGER n = static_cast<FINTEGER>(cur_nx);
+                FINTEGER kk = static_cast<FINTEGER>(d);
+                float alpha = 1.0f;
+                float beta = 0.0f;
+                sgemm_("T",
+                       "N",
+                       &m,
+                       &n,
+                       &kk,
+                       &alpha,
+                       y + j0 * d,
+                       &kk,
+                       x + i0 * d,
+                       &kk,
+                       &beta,
+                       ip_buf,
+                       &m);
+                const float* yn_blk = yn_all + j0;
+                for (size_t ii = 0; ii < cur_nx; ++ii) {
+                    const size_t qi = i0 + ii;
+                    float* hd = vals + qi * k;
+                    int64_t* hi = ids + qi * k;
+                    const float* ip_row = ip_buf + ii * cur_ny;
+                    const float xnq = s_xn[qi];
+                    const float* xq = x + qi * d;
+                    float tq = hd[0];
+                    const float two_eps = 2.0f * eps_margin;
+                    size_t j = 0;
+#if defined(__AVX512F__)
+                    const __m512 vxnq = _mm512_set1_ps(xnq);
+                    const __m512 vneg2 = _mm512_set1_ps(-2.0f);
+                    const __m512 v2eps = _mm512_set1_ps(two_eps);
+                    __m512 vtq = _mm512_set1_ps(tq);
+                    for (; j + 16 <= cur_ny; j += 16) {
+                        __m512 vnsum = _mm512_add_ps(
+                                vxnq, _mm512_loadu_ps(yn_blk + j));
+                        __m512 vraw = _mm512_fmadd_ps(
+                                vneg2, _mm512_loadu_ps(ip_row + j), vnsum);
+                        __m512 vlb = _mm512_fnmadd_ps(v2eps, vnsum, vraw);
+                        uint32_t mask = static_cast<uint32_t>(
+                                _mm512_cmp_ps_mask(vlb, vtq, _CMP_LT_OQ));
+                        while (mask) {
+                            int b = __builtin_ctz(mask);
+                            mask &= mask - 1;
+                            const size_t jj = j + static_cast<size_t>(b);
+                            const float nsum = xnq + yn_blk[jj];
+                            const float raw = nsum - 2.0f * ip_row[jj];
+                            const float err = nsum * eps_margin;
+                            if (raw - 2.0f * err < tq) {
+                                const size_t gj = j0 + jj;
+                                float cand_d = (raw <= nsum * 1e-2f ||
+                                                raw + 2.0f * err >= tq)
+                                        ? fvec_L2sqr<SL>(xq, y + gj * d, d)
+                                        : raw;
+                                if (cand_d < tq) {
+                                    maxheap_replace_top(
+                                            k, hd, hi, cand_d, int64_t(gj));
+                                    tq = hd[0];
+                                    vtq = _mm512_set1_ps(tq);
+                                }
+                            }
+                        }
+                    }
+#elif defined(__AVX2__)
+                    const __m256 vxnq = _mm256_set1_ps(xnq);
+                    const __m256 vneg2 = _mm256_set1_ps(-2.0f);
+                    const __m256 v2eps = _mm256_set1_ps(two_eps);
+                    __m256 vtq = _mm256_set1_ps(tq);
+                    for (; j + 8 <= cur_ny; j += 8) {
+                        __m256 vnsum = _mm256_add_ps(
+                                vxnq, _mm256_loadu_ps(yn_blk + j));
+                        __m256 vraw = _mm256_fmadd_ps(
+                                vneg2, _mm256_loadu_ps(ip_row + j), vnsum);
+                        __m256 vlb = _mm256_fnmadd_ps(v2eps, vnsum, vraw);
+                        int mask = _mm256_movemask_ps(
+                                _mm256_cmp_ps(vlb, vtq, _CMP_LT_OQ));
+                        while (mask) {
+                            int b = __builtin_ctz(mask);
+                            mask &= mask - 1;
+                            const size_t jj = j + static_cast<size_t>(b);
+                            const float nsum = xnq + yn_blk[jj];
+                            const float raw = nsum - 2.0f * ip_row[jj];
+                            const float err = nsum * eps_margin;
+                            if (raw - 2.0f * err < tq) {
+                                const size_t gj = j0 + jj;
+                                float cand_d = (raw <= nsum * 1e-2f ||
+                                                raw + 2.0f * err >= tq)
+                                        ? fvec_L2sqr<SL>(xq, y + gj * d, d)
+                                        : raw;
+                                if (cand_d < tq) {
+                                    maxheap_replace_top(
+                                            k, hd, hi, cand_d, int64_t(gj));
+                                    tq = hd[0];
+                                    vtq = _mm256_set1_ps(tq);
+                                }
+                            }
+                        }
+                    }
+#endif
+                    for (; j < cur_ny; ++j) {
+                        const float nsum = xnq + yn_blk[j];
+                        const float raw = nsum - 2.0f * ip_row[j];
+                        const float err = nsum * eps_margin;
+                        if (raw - 2.0f * err < tq) {
+                            const size_t gj = j0 + j;
+                            float cand_d = (raw <= nsum * 1e-2f ||
+                                            raw + 2.0f * err >= tq)
+                                    ? fvec_L2sqr<SL>(xq, y + gj * d, d)
+                                    : raw;
+                            if (cand_d < tq) {
+                                maxheap_replace_top(
+                                        k, hd, hi, cand_d, int64_t(gj));
+                                tq = hd[0];
+                            }
+                        }
+                    }
+                }
+            }
             for (size_t ii = 0; ii < cur_nx; ++ii) {
                 const size_t qi = i0 + ii;
-                float* hd = vals + qi * k;
-                int64_t* hi = ids + qi * k;
-                heap_heapify<C>(k, hd, hi);
-                const float* ip_row = ip_buf + ii * ny;
-                const float xnq = s_xn[qi];
-                const float* xq = x + qi * d;
-                // SIMD filter in chunks of 32/24 (unaligned loads OK for row).
-                float tq = hd[0];
-                const float two_eps = 2.0f * eps_margin;
-                size_t j = 0;
-#if defined(__AVX512F__)
-                const __m512 vxnq = _mm512_set1_ps(xnq);
-                const __m512 vneg2 = _mm512_set1_ps(-2.0f);
-                const __m512 v2eps = _mm512_set1_ps(two_eps);
-                __m512 vtq = _mm512_set1_ps(tq);
-                for (; j + 16 <= ny; j += 16) {
-                    __m512 vnsum = _mm512_add_ps(vxnq, _mm512_loadu_ps(yn_all + j));
-                    __m512 vraw = _mm512_fmadd_ps(
-                            vneg2, _mm512_loadu_ps(ip_row + j), vnsum);
-                    __m512 vlb = _mm512_fnmadd_ps(v2eps, vnsum, vraw);
-                    uint32_t mask = static_cast<uint32_t>(
-                            _mm512_cmp_ps_mask(vlb, vtq, _CMP_LT_OQ));
-                    while (mask) {
-                        int b = __builtin_ctz(mask);
-                        mask &= mask - 1;
-                        const size_t jj = j + static_cast<size_t>(b);
-                        const float nsum = xnq + yn_all[jj];
-                        const float raw = nsum - 2.0f * ip_row[jj];
-                        const float err = nsum * eps_margin;
-                        if (raw - 2.0f * err < tq) {
-                            float cand_d = (raw <= nsum * 1e-2f ||
-                                            raw + 2.0f * err >= tq)
-                                    ? fvec_L2sqr<SL>(xq, y + jj * d, d)
-                                    : raw;
-                            if (cand_d < tq) {
-                                maxheap_replace_top(k, hd, hi, cand_d, int64_t(jj));
-                                tq = hd[0];
-                                vtq = _mm512_set1_ps(tq);
-                            }
-                        }
-                    }
-                }
-#elif defined(__AVX2__)
-                const __m256 vxnq = _mm256_set1_ps(xnq);
-                const __m256 vneg2 = _mm256_set1_ps(-2.0f);
-                const __m256 v2eps = _mm256_set1_ps(two_eps);
-                __m256 vtq = _mm256_set1_ps(tq);
-                for (; j + 8 <= ny; j += 8) {
-                    __m256 vnsum = _mm256_add_ps(vxnq, _mm256_loadu_ps(yn_all + j));
-                    __m256 vraw = _mm256_fmadd_ps(
-                            vneg2, _mm256_loadu_ps(ip_row + j), vnsum);
-                    __m256 vlb = _mm256_fnmadd_ps(v2eps, vnsum, vraw);
-                    int mask = _mm256_movemask_ps(
-                            _mm256_cmp_ps(vlb, vtq, _CMP_LT_OQ));
-                    while (mask) {
-                        int b = __builtin_ctz(mask);
-                        mask &= mask - 1;
-                        const size_t jj = j + static_cast<size_t>(b);
-                        const float nsum = xnq + yn_all[jj];
-                        const float raw = nsum - 2.0f * ip_row[jj];
-                        const float err = nsum * eps_margin;
-                        if (raw - 2.0f * err < tq) {
-                            float cand_d = (raw <= nsum * 1e-2f ||
-                                            raw + 2.0f * err >= tq)
-                                    ? fvec_L2sqr<SL>(xq, y + jj * d, d)
-                                    : raw;
-                            if (cand_d < tq) {
-                                maxheap_replace_top(k, hd, hi, cand_d, int64_t(jj));
-                                tq = hd[0];
-                                vtq = _mm256_set1_ps(tq);
-                            }
-                        }
-                    }
-                }
-#endif
-                for (; j < ny; ++j) {
-                    const float nsum = xnq + yn_all[j];
-                    const float raw = nsum - 2.0f * ip_row[j];
-                    const float err = nsum * eps_margin;
-                    if (raw - 2.0f * err < tq) {
-                        float cand_d = (raw <= nsum * 1e-2f ||
-                                        raw + 2.0f * err >= tq)
-                                ? fvec_L2sqr<SL>(xq, y + j * d, d)
-                                : raw;
-                        if (cand_d < tq) {
-                            maxheap_replace_top(k, hd, hi, cand_d, int64_t(j));
-                            tq = hd[0];
-                        }
-                    }
-                }
-                rescore_topk_exact<SL>(xq, y, d, k, hd, hi, true);
+                rescore_topk_exact<SL>(
+                        x + qi * d, y, d, k, vals + qi * k, ids + qi * k, true);
             }
         }
         return;
     }
 
-    // Small-nx regime (e.g., flat_l2_k10: nx=16, ny=4096, d=384):
-    // Zero-pack direct-stream kernel (no 6MB B-pack transpose, no heap allocs
-    // for k <= 64, fused y_norm2 in the first query group, <=4-6 threads).
+    // Small-nx regime (e.g., flat_l2_k10: nx=2..24, arbitrary ny):
+    // Zero-pack direct-stream kernel (no B-pack transpose, fused y_norm2,
+    // up to 32 DB-parallel threads for large ny).
     if (nx <= 24) {
         constexpr size_t kMaxStackTiles = 8;
         constexpr size_t kMaxStackK = 64;
         const size_t min_per_thr = 1024;
+        const size_t max_tiles = (ny <= 4096) ? kMaxStackTiles : size_t(32);
         const size_t n_tiles = std::min<size_t>(
-                std::min<size_t>(nt, kMaxStackTiles),
+                std::min<size_t>(nt, max_tiles),
                 std::max<size_t>(1, ny / min_per_thr));
         const size_t tile_stride = std::max<size_t>(k, 16);
 
@@ -1128,7 +1515,8 @@ void knn_L2sqr_packed_core(
         std::vector<int64_t> heap_ids;
         float* tile_dis_ptr = stack_dis;
         int64_t* tile_ids_ptr = stack_ids;
-        if (n_tiles > 1 && tile_stride > kMaxStackK) {
+        if (n_tiles > 1 &&
+            (n_tiles > kMaxStackTiles || tile_stride > kMaxStackK)) {
             heap_dis.resize(n_tiles * nx * tile_stride);
             heap_ids.resize(n_tiles * nx * tile_stride);
             tile_dis_ptr = heap_dis.data();
@@ -1471,18 +1859,25 @@ void knn_L2sqr_packed_core(
 
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
-    // Zen 5 / SPR AVX512_BF16 large-nx regime (e.g., coarse_q 1000 x 1024):
-    // 1024 centroids in BF16 = 768 KB (fits 100% in Zen 5's 1 MB L2!),
+    // Zen 5 / SPR AVX512_BF16 large-nx regime (e.g., coarse_q 1000 x 1024 OR
+    // arbitrary IndexFlatL2 ny = 10k..1M):
+    // L3-tiled kYBlk (<= 1.5 MB BF16 B-pack; single tile when ny <= 4096),
     // 12x32 vdpbf16ps runs at 128 FLOP/cycle (2x FP32) with exact Cauchy-Schwarz
     // lower-bound guard and exact FP32 L2 rescoring of passing candidates.
     if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
         const size_t k2 = (d + 1) >> 1;
-        const size_t npanels = (ny + 31) >> 5;
+        const size_t kYBlk = (ny <= 4096)
+                ? ny
+                : std::max<size_t>(
+                          256,
+                          ((1536ULL * 1024) / std::max<size_t>(k2 * 4, 1)) &
+                                  ~size_t(31));
+        const size_t max_panels = (kYBlk + 31) >> 5;
         const float bf16_margin = 0.0082f + eps_margin;
 
         static thread_local std::vector<uint32_t> s_bpack_bf16;
         static thread_local std::vector<uint32_t> s_qpack_bf16;
-        const size_t b_u32 = npanels * k2 * 32 + 16;
+        const size_t b_u32 = max_panels * k2 * 32 + 16;
         const size_t q_u32 = nx * k2 + 16;
         if (s_bpack_bf16.size() < b_u32) {
             s_bpack_bf16.resize(b_u32);
@@ -1498,13 +1893,11 @@ void knn_L2sqr_packed_core(
                 ~uintptr_t(63));
 
         std::vector<float> x_norms(nx);
-        std::vector<float> y_norms_vec;
-        float* y_norms_owned = nullptr;
-        const float* yn_all = y_norm2;
-        if (!yn_all) {
-            y_norms_vec.resize(ny);
-            y_norms_owned = y_norms_vec.data();
-            yn_all = y_norms_owned;
+        std::vector<float> y_norms_blk;
+        float* yn_blk_owned = nullptr;
+        if (!y_norm2) {
+            y_norms_blk.resize(kYBlk);
+            yn_blk_owned = y_norms_blk.data();
         }
 
         const size_t n_mrgroups = (nx + 11) / 12;
@@ -1513,6 +1906,7 @@ void knn_L2sqr_packed_core(
         const size_t kQBlk = groups_per_blk * 12;
         const size_t n_qblks = (nx + kQBlk - 1) / kQBlk;
         const size_t use_nt = std::min(nt, std::max(n_qblks, size_t(1)));
+        const bool multi_ytile = (kYBlk < ny);
 
 #pragma omp parallel num_threads(static_cast<int>(use_nt)) if (use_nt > 1)
         {
@@ -1523,78 +1917,117 @@ void knn_L2sqr_packed_core(
                         d,
                         q_base + static_cast<size_t>(i) * k2);
             }
-
-            std::vector<uint32_t> tmp_rows(32 * k2);
+            if (multi_ytile) {
 #pragma omp for schedule(static)
-            for (int64_t p = 0; p < static_cast<int64_t>(npanels); ++p) {
-                const size_t j0 = static_cast<size_t>(p) * 32;
-                const size_t nr = std::min<size_t>(32, ny - j0);
-                gemm_bf16_detail::pack_b_panel_bf16_32(
-                        y + j0 * d,
-                        d,
-                        nr,
-                        b_base + static_cast<size_t>(p) * k2 * 32,
-                        y_norms_owned ? (y_norms_owned + j0) : nullptr,
-                        tmp_rows.data());
+                for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
+                    heap_heapify<C>(
+                            k,
+                            vals + static_cast<size_t>(i) * k,
+                            ids + static_cast<size_t>(i) * k);
+                }
             }
 
+            std::vector<uint32_t> tmp_rows(32 * k2);
             alignas(64) float out[12][32];
             std::vector<float> loc_d(kQBlk * k);
             std::vector<int64_t> loc_i(kQBlk * k);
 
+            for (size_t yb0 = 0; yb0 < ny; yb0 += kYBlk) {
+                const size_t yb1 = std::min(ny, yb0 + kYBlk);
+                const size_t blk_ny = yb1 - yb0;
+                const size_t blk_panels = (blk_ny + 31) >> 5;
+                const float* yn_tile =
+                        y_norm2 ? (y_norm2 + yb0) : yn_blk_owned;
+
 #pragma omp for schedule(static)
-            for (int64_t qb = 0; qb < static_cast<int64_t>(n_qblks); ++qb) {
-                const size_t q_start = static_cast<size_t>(qb) * kQBlk;
-                const size_t q_cnt = std::min(kQBlk, nx - q_start);
-                for (size_t q = 0; q < q_cnt; ++q) {
-                    heap_heapify<C>(
-                            k, loc_d.data() + q * k, loc_i.data() + q * k);
+                for (int64_t p = 0; p < static_cast<int64_t>(blk_panels); ++p) {
+                    const size_t local_j0 = static_cast<size_t>(p) * 32;
+                    const size_t nr = std::min<size_t>(32, blk_ny - local_j0);
+                    gemm_bf16_detail::pack_b_panel_bf16_32(
+                            y + (yb0 + local_j0) * d,
+                            d,
+                            nr,
+                            b_base + static_cast<size_t>(p) * k2 * 32,
+                            yn_blk_owned ? (yn_blk_owned + local_j0) : nullptr,
+                            tmp_rows.data());
                 }
 
-                for (size_t p = 0; p < npanels; ++p) {
-                    const size_t j0 = p * 32;
-                    const size_t nr = std::min<size_t>(32, ny - j0);
-                    const uint32_t* b_panel = b_base + p * k2 * 32;
-                    const float* yn_panel = yn_all + j0;
-
-                    for (size_t q_off = 0; q_off < q_cnt; q_off += 12) {
-                        const size_t m_cnt = std::min<size_t>(12, q_cnt - q_off);
-                        const uint32_t* qs[12];
-                        for (size_t u = 0; u < m_cnt; ++u) {
-                            qs[u] = q_base + (q_start + q_off + u) * k2;
-                        }
-                        for (size_t u = m_cnt; u < 12; ++u) {
-                            qs[u] = qs[0];
-                        }
-                        gemm_bf16_detail::micro_12x32_bf16_avx512(
-                                qs, b_panel, k2, out);
-                        for (size_t u = 0; u < m_cnt; ++u) {
-                            const size_t lq = q_off + u;
-                            gemm_bf16_detail::filter_panel_knn_bf16_avx512(
-                                    x + (q_start + lq) * d,
-                                    y,
-                                    yn_panel,
-                                    out[u],
-                                    d,
-                                    j0,
-                                    nr,
+#pragma omp for schedule(static)
+                for (int64_t qb = 0; qb < static_cast<int64_t>(n_qblks); ++qb) {
+                    const size_t q_start = static_cast<size_t>(qb) * kQBlk;
+                    const size_t q_cnt = std::min(kQBlk, nx - q_start);
+                    if (multi_ytile) {
+                        std::memcpy(
+                                loc_d.data(),
+                                vals + q_start * k,
+                                sizeof(float) * q_cnt * k);
+                        std::memcpy(
+                                loc_i.data(),
+                                ids + q_start * k,
+                                sizeof(int64_t) * q_cnt * k);
+                    } else {
+                        for (size_t q = 0; q < q_cnt; ++q) {
+                            heap_heapify<C>(
                                     k,
-                                    x_norms[q_start + lq],
-                                    bf16_margin,
-                                    loc_d.data() + lq * k,
-                                    loc_i.data() + lq * k);
+                                    loc_d.data() + q * k,
+                                    loc_i.data() + q * k);
                         }
                     }
-                }
 
-                for (size_t q = 0; q < q_cnt; ++q) {
-                    float* hd = loc_d.data() + q * k;
-                    int64_t* hi = loc_i.data() + q * k;
-                    heap_reorder<C>(k, hd, hi);
+                    for (size_t p = 0; p < blk_panels; ++p) {
+                        const size_t local_j0 = p * 32;
+                        const size_t j0 = yb0 + local_j0;
+                        const size_t nr = std::min<size_t>(32, blk_ny - local_j0);
+                        const uint32_t* b_panel = b_base + p * k2 * 32;
+                        const float* yn_panel = yn_tile + local_j0;
+
+                        for (size_t q_off = 0; q_off < q_cnt; q_off += 12) {
+                            const size_t m_cnt =
+                                    std::min<size_t>(12, q_cnt - q_off);
+                            const uint32_t* qs[12];
+                            for (size_t u = 0; u < m_cnt; ++u) {
+                                qs[u] = q_base + (q_start + q_off + u) * k2;
+                            }
+                            for (size_t u = m_cnt; u < 12; ++u) {
+                                qs[u] = qs[0];
+                            }
+                            gemm_bf16_detail::micro_12x32_bf16_avx512(
+                                    qs, b_panel, k2, out);
+                            for (size_t u = 0; u < m_cnt; ++u) {
+                                const size_t lq = q_off + u;
+                                gemm_bf16_detail::filter_panel_knn_bf16_avx512(
+                                        x + (q_start + lq) * d,
+                                        y,
+                                        yn_panel,
+                                        out[u],
+                                        d,
+                                        j0,
+                                        nr,
+                                        k,
+                                        x_norms[q_start + lq],
+                                        bf16_margin,
+                                        loc_d.data() + lq * k,
+                                        loc_i.data() + lq * k);
+                            }
+                        }
+                    }
+
+                    if (yb1 == ny) {
+                        for (size_t q = 0; q < q_cnt; ++q) {
+                            heap_reorder<C>(
+                                    k,
+                                    loc_d.data() + q * k,
+                                    loc_i.data() + q * k);
+                        }
+                    }
                     std::memcpy(
-                            vals + (q_start + q) * k, hd, sizeof(float) * k);
+                            vals + q_start * k,
+                            loc_d.data(),
+                            sizeof(float) * q_cnt * k);
                     std::memcpy(
-                            ids + (q_start + q) * k, hi, sizeof(int64_t) * k);
+                            ids + q_start * k,
+                            loc_i.data(),
+                            sizeof(int64_t) * q_cnt * k);
                 }
             }
         }
@@ -1602,12 +2035,16 @@ void knn_L2sqr_packed_core(
     }
 #endif
 
-    // Large-nx multi-threaded regime (e.g., coarse_q: nx=1000, ny=1024, d=384):
-    // Pack B once in parallel across a single OpenMP team, then run L2-blocked
-    // panel-outer MR x NR micro-GEMM with in-register SIMD filtering.
-    const size_t npanels = (ny + kNR - 1) / kNR;
+    // Large-nx multi-threaded FP32 regime (L3-tiled kYBlk):
+    const size_t kYBlk = (ny <= 4096)
+            ? ny
+            : std::max<size_t>(
+                      kNR * 8,
+                      ((1536ULL * 1024) / std::max<size_t>(d * 4, 1)) / kNR *
+                              kNR);
+    const size_t max_panels = (kYBlk + kNR - 1) / kNR;
     static thread_local std::vector<float> s_bpack;
-    const size_t b_floats = npanels * d * kNR + 16;
+    const size_t b_floats = max_panels * d * kNR + 16;
     if (s_bpack.size() < b_floats) {
         s_bpack.resize(b_floats);
     }
@@ -1615,13 +2052,11 @@ void knn_L2sqr_packed_core(
             (reinterpret_cast<uintptr_t>(s_bpack.data()) + 63) & ~uintptr_t(63));
 
     std::vector<float> x_norms(nx);
-    std::vector<float> y_norms_vec;
-    float* y_norms_owned = nullptr;
-    const float* yn_all = y_norm2;
-    if (!yn_all) {
-        y_norms_vec.resize(ny);
-        y_norms_owned = y_norms_vec.data();
-        yn_all = y_norms_owned;
+    std::vector<float> y_norms_blk;
+    float* yn_blk_owned = nullptr;
+    if (!y_norm2) {
+        y_norms_blk.resize(kYBlk);
+        yn_blk_owned = y_norms_blk.data();
     }
 
     const size_t n_mrgroups = (nx + kMR - 1) / kMR;
@@ -1630,6 +2065,7 @@ void knn_L2sqr_packed_core(
     const size_t kQBlk = groups_per_blk * kMR;
     const size_t n_qblks = (nx + kQBlk - 1) / kQBlk;
     const size_t use_nt = std::min(nt, std::max(n_qblks, size_t(1)));
+    const bool multi_ytile = (kYBlk < ny);
 
 #pragma omp parallel num_threads(static_cast<int>(use_nt)) if (use_nt > 1)
     {
@@ -1637,84 +2073,124 @@ void knn_L2sqr_packed_core(
         for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
             x_norms[i] = fvec_norm_L2sqr<SL>(x + static_cast<size_t>(i) * d, d);
         }
-        if (y_norms_owned) {
-#pragma omp for schedule(static) nowait
-            for (int64_t j = 0; j < static_cast<int64_t>(ny); ++j) {
-                y_norms_owned[j] =
-                        fvec_norm_L2sqr<SL>(y + static_cast<size_t>(j) * d, d);
-            }
-        }
+        if (multi_ytile) {
 #pragma omp for schedule(static)
-        for (int64_t p = 0; p < static_cast<int64_t>(npanels); ++p) {
-            const size_t j0 = static_cast<size_t>(p) * kNR;
-            const size_t nr = std::min<size_t>(kNR, ny - j0);
-            pack_b_panel<kNR>(
-                    y + j0 * d,
-                    d,
-                    nr,
-                    0,
-                    d,
-                    b_base + static_cast<size_t>(p) * d * kNR);
+            for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
+                heap_heapify<C>(
+                        k,
+                        vals + static_cast<size_t>(i) * k,
+                        ids + static_cast<size_t>(i) * k);
+            }
         }
 
         alignas(64) float out[kMR][kNR];
         std::vector<float> loc_d(kQBlk * k);
         std::vector<int64_t> loc_i(kQBlk * k);
 
-#pragma omp for schedule(static)
-        for (int64_t qb = 0; qb < static_cast<int64_t>(n_qblks); ++qb) {
-            const size_t q_start = static_cast<size_t>(qb) * kQBlk;
-            const size_t q_cnt = std::min(kQBlk, nx - q_start);
-            for (size_t q = 0; q < q_cnt; ++q) {
-                heap_heapify<C>(k, loc_d.data() + q * k, loc_i.data() + q * k);
-            }
+        for (size_t yb0 = 0; yb0 < ny; yb0 += kYBlk) {
+            const size_t yb1 = std::min(ny, yb0 + kYBlk);
+            const size_t blk_ny = yb1 - yb0;
+            const size_t blk_panels = (blk_ny + kNR - 1) / kNR;
+            const float* yn_tile = y_norm2 ? (y_norm2 + yb0) : yn_blk_owned;
 
-            // Panel-outer loop: keeps b_panel hot in L1/L2 across all
-            // kQGroupsPerBlock query groups!
-            for (size_t p = 0; p < npanels; ++p) {
-                const size_t j0 = p * kNR;
-                const size_t nr = std::min<size_t>(kNR, ny - j0);
-                const float* b_panel = b_base + p * d * kNR;
-                const float* yn_panel = yn_all + j0;
-
-                for (size_t q_off = 0; q_off < q_cnt; q_off += kMR) {
-                    const size_t m_cnt = std::min(kMR, q_cnt - q_off);
-                    const float* qs[kMR];
-                    for (size_t u = 0; u < m_cnt; ++u) {
-                        qs[u] = x + (q_start + q_off + u) * d;
-                    }
-                    for (size_t u = m_cnt; u < kMR; ++u) {
-                        qs[u] = qs[0];
-                    }
-                    run_micro_kernel<SL>(qs, b_panel, 0, d, out, false);
-                    for (size_t u = 0; u < m_cnt; ++u) {
-                        const size_t lq = q_off + u;
-                        run_filter_knn<SL>(
-                                qs[u],
-                                y,
-                                yn_panel,
-                                out[u],
-                                d,
-                                j0,
-                                nr,
-                                k,
-                                x_norms[q_start + lq],
-                                eps_margin,
-                                loc_d.data() + lq * k,
-                                loc_i.data() + lq * k);
-                    }
+            if (yn_blk_owned) {
+#pragma omp for schedule(static) nowait
+                for (int64_t j = 0; j < static_cast<int64_t>(blk_ny); ++j) {
+                    yn_blk_owned[j] = fvec_norm_L2sqr<SL>(
+                            y + (yb0 + static_cast<size_t>(j)) * d, d);
                 }
             }
+#pragma omp for schedule(static)
+            for (int64_t p = 0; p < static_cast<int64_t>(blk_panels); ++p) {
+                const size_t local_j0 = static_cast<size_t>(p) * kNR;
+                const size_t nr = std::min<size_t>(kNR, blk_ny - local_j0);
+                pack_b_panel<kNR>(
+                        y + (yb0 + local_j0) * d,
+                        d,
+                        nr,
+                        0,
+                        d,
+                        b_base + static_cast<size_t>(p) * d * kNR);
+            }
 
-            for (size_t q = 0; q < q_cnt; ++q) {
-                float* hd = loc_d.data() + q * k;
-                int64_t* hi = loc_i.data() + q * k;
-                rescore_topk_exact<SL>(
-                        x + (q_start + q) * d, y, d, k, hd, hi, true);
+#pragma omp for schedule(static)
+            for (int64_t qb = 0; qb < static_cast<int64_t>(n_qblks); ++qb) {
+                const size_t q_start = static_cast<size_t>(qb) * kQBlk;
+                const size_t q_cnt = std::min(kQBlk, nx - q_start);
+                if (multi_ytile) {
+                    std::memcpy(
+                            loc_d.data(),
+                            vals + q_start * k,
+                            sizeof(float) * q_cnt * k);
+                    std::memcpy(
+                            loc_i.data(),
+                            ids + q_start * k,
+                            sizeof(int64_t) * q_cnt * k);
+                } else {
+                    for (size_t q = 0; q < q_cnt; ++q) {
+                        heap_heapify<C>(
+                                k,
+                                loc_d.data() + q * k,
+                                loc_i.data() + q * k);
+                    }
+                }
+
+                for (size_t p = 0; p < blk_panels; ++p) {
+                    const size_t local_j0 = p * kNR;
+                    const size_t j0 = yb0 + local_j0;
+                    const size_t nr = std::min<size_t>(kNR, blk_ny - local_j0);
+                    const float* b_panel = b_base + p * d * kNR;
+                    const float* yn_panel = yn_tile + local_j0;
+
+                    for (size_t q_off = 0; q_off < q_cnt; q_off += kMR) {
+                        const size_t m_cnt = std::min(kMR, q_cnt - q_off);
+                        const float* qs[kMR];
+                        for (size_t u = 0; u < m_cnt; ++u) {
+                            qs[u] = x + (q_start + q_off + u) * d;
+                        }
+                        for (size_t u = m_cnt; u < kMR; ++u) {
+                            qs[u] = qs[0];
+                        }
+                        run_micro_kernel<SL>(qs, b_panel, 0, d, out, false);
+                        for (size_t u = 0; u < m_cnt; ++u) {
+                            const size_t lq = q_off + u;
+                            run_filter_knn<SL>(
+                                    qs[u],
+                                    y,
+                                    yn_panel,
+                                    out[u],
+                                    d,
+                                    j0,
+                                    nr,
+                                    k,
+                                    x_norms[q_start + lq],
+                                    eps_margin,
+                                    loc_d.data() + lq * k,
+                                    loc_i.data() + lq * k);
+                        }
+                    }
+                }
+
+                if (yb1 == ny) {
+                    for (size_t q = 0; q < q_cnt; ++q) {
+                        rescore_topk_exact<SL>(
+                                x + (q_start + q) * d,
+                                y,
+                                d,
+                                k,
+                                loc_d.data() + q * k,
+                                loc_i.data() + q * k,
+                                true);
+                    }
+                }
                 std::memcpy(
-                        vals + (q_start + q) * k, hd, sizeof(float) * k);
+                        vals + q_start * k,
+                        loc_d.data(),
+                        sizeof(float) * q_cnt * k);
                 std::memcpy(
-                        ids + (q_start + q) * k, hi, sizeof(int64_t) * k);
+                        ids + q_start * k,
+                        loc_i.data(),
+                        sizeof(int64_t) * q_cnt * k);
             }
         }
     }
@@ -1901,6 +2377,1013 @@ size_t ivf_flat_scan_packed_l2_core(
         }
     }
 
+    return nq * list_size;
+}
+
+template <SIMDLevel SL>
+void knn_inner_product_packed_core(
+        const float* x,
+        const float* y,
+        size_t d,
+        size_t nx,
+        size_t ny,
+        size_t k,
+        float* vals,
+        int64_t* ids) {
+    using C = CMin<float, int64_t>;
+    const float eps_margin =
+            std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
+
+    const bool in_omp = (omp_in_parallel() != 0);
+    const size_t nt = in_omp
+            ? size_t(1)
+            : static_cast<size_t>(std::max(1, omp_get_max_threads()));
+
+    // Single-query fast path (nx == 1): DB-parallel exact FP32 batch-4 IP.
+    if (nx == 1) {
+        const size_t n_tiles = std::min<size_t>(
+                std::min<size_t>(nt, size_t(32)),
+                std::max<size_t>(1, ny / size_t(1024)));
+        const size_t tile_stride = std::max<size_t>(k, size_t(16));
+        std::vector<float> t_dis;
+        std::vector<int64_t> t_ids;
+        if (n_tiles > 1) {
+            t_dis.resize(n_tiles * tile_stride);
+            t_ids.resize(n_tiles * tile_stride);
+        }
+#pragma omp parallel num_threads(static_cast<int>(n_tiles)) if (n_tiles > 1)
+        {
+            const size_t tid = static_cast<size_t>(omp_get_thread_num());
+            const size_t j_begin = tid * ny / n_tiles;
+            const size_t j_end = (tid + 1) * ny / n_tiles;
+            float* hd = (n_tiles == 1) ? vals : (t_dis.data() + tid * tile_stride);
+            int64_t* hi = (n_tiles == 1) ? ids : (t_ids.data() + tid * tile_stride);
+            heap_heapify<C>(k, hd, hi);
+            float tq = hd[0];
+            size_t j = j_begin;
+            for (; j + 4 <= j_end; j += 4) {
+                float d0, d1, d2, d3;
+                fvec_inner_product_batch_4<SL>(
+                        x,
+                        y + (j + 0) * d,
+                        y + (j + 1) * d,
+                        y + (j + 2) * d,
+                        y + (j + 3) * d,
+                        d,
+                        d0,
+                        d1,
+                        d2,
+                        d3);
+                if (d0 > tq) {
+                    minheap_replace_top(k, hd, hi, d0, int64_t(j + 0));
+                    tq = hd[0];
+                }
+                if (d1 > tq) {
+                    minheap_replace_top(k, hd, hi, d1, int64_t(j + 1));
+                    tq = hd[0];
+                }
+                if (d2 > tq) {
+                    minheap_replace_top(k, hd, hi, d2, int64_t(j + 2));
+                    tq = hd[0];
+                }
+                if (d3 > tq) {
+                    minheap_replace_top(k, hd, hi, d3, int64_t(j + 3));
+                    tq = hd[0];
+                }
+            }
+            for (; j < j_end; ++j) {
+                float dj = fvec_inner_product<SL>(x, y + j * d, d);
+                if (dj > tq) {
+                    minheap_replace_top(k, hd, hi, dj, int64_t(j));
+                    tq = hd[0];
+                }
+            }
+            if (n_tiles == 1) {
+                heap_reorder<C>(k, hd, hi);
+            }
+        }
+        if (n_tiles > 1) {
+            heap_heapify<C>(k, vals, ids);
+            for (size_t t = 0; t < n_tiles; ++t) {
+                const float* td = t_dis.data() + t * tile_stride;
+                const int64_t* ti = t_ids.data() + t * tile_stride;
+                for (size_t r = 0; r < k; ++r) {
+                    if (ti[r] >= 0 && td[r] > vals[0]) {
+                        minheap_replace_top(k, vals, ids, td[r], ti[r]);
+                    }
+                }
+            }
+            heap_reorder<C>(k, vals, ids);
+        }
+        return;
+    }
+
+    // Single-threaded large-nx fast path (non-BF16): tiled BLAS sgemm + SIMD minheap.
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+    const bool use_bf16_st = x86_isa_caps::has_avx512_bf16() && d >= 32;
+#else
+    const bool use_bf16_st = false;
+#endif
+    if (nt == 1 && !use_bf16_st && nx >= 64 && ny >= 64) {
+        static thread_local std::vector<float> s_ip;
+        const size_t bx = std::min<size_t>(nx, 256);
+        const size_t by = std::min<size_t>(ny, 4096);
+        if (s_ip.size() < bx * by + 16) {
+            s_ip.resize(bx * by + 16);
+        }
+        float* ip_buf = reinterpret_cast<float*>(
+                (reinterpret_cast<uintptr_t>(s_ip.data()) + 63) &
+                ~uintptr_t(63));
+        for (size_t i0 = 0; i0 < nx; i0 += bx) {
+            const size_t cur_nx = std::min(bx, nx - i0);
+            for (size_t ii = 0; ii < cur_nx; ++ii) {
+                heap_heapify<C>(k, vals + (i0 + ii) * k, ids + (i0 + ii) * k);
+            }
+            for (size_t j0 = 0; j0 < ny; j0 += by) {
+                const size_t cur_ny = std::min(by, ny - j0);
+                FINTEGER m = static_cast<FINTEGER>(cur_ny);
+                FINTEGER n = static_cast<FINTEGER>(cur_nx);
+                FINTEGER kk = static_cast<FINTEGER>(d);
+                float alpha = 1.0f;
+                float beta = 0.0f;
+                sgemm_("T",
+                       "N",
+                       &m,
+                       &n,
+                       &kk,
+                       &alpha,
+                       y + j0 * d,
+                       &kk,
+                       x + i0 * d,
+                       &kk,
+                       &beta,
+                       ip_buf,
+                       &m);
+                for (size_t ii = 0; ii < cur_nx; ++ii) {
+                    const size_t qi = i0 + ii;
+                    float* hd = vals + qi * k;
+                    int64_t* hi = ids + qi * k;
+                    const float* ip_row = ip_buf + ii * cur_ny;
+                    float tq = hd[0];
+                    size_t j = 0;
+#if defined(__AVX512F__)
+                    __m512 vtq = _mm512_set1_ps(tq);
+                    for (; j + 16 <= cur_ny; j += 16) {
+                        uint32_t mask = static_cast<uint32_t>(_mm512_cmp_ps_mask(
+                                _mm512_loadu_ps(ip_row + j), vtq, _CMP_GT_OQ));
+                        while (mask) {
+                            int b = __builtin_ctz(mask);
+                            mask &= mask - 1;
+                            const size_t jj = j + static_cast<size_t>(b);
+                            if (ip_row[jj] > tq) {
+                                minheap_replace_top(
+                                        k, hd, hi, ip_row[jj], int64_t(j0 + jj));
+                                tq = hd[0];
+                                vtq = _mm512_set1_ps(tq);
+                            }
+                        }
+                    }
+#elif defined(__AVX2__)
+                    __m256 vtq = _mm256_set1_ps(tq);
+                    for (; j + 8 <= cur_ny; j += 8) {
+                        int mask = _mm256_movemask_ps(_mm256_cmp_ps(
+                                _mm256_loadu_ps(ip_row + j), vtq, _CMP_GT_OQ));
+                        while (mask) {
+                            int b = __builtin_ctz(mask);
+                            mask &= mask - 1;
+                            const size_t jj = j + static_cast<size_t>(b);
+                            if (ip_row[jj] > tq) {
+                                minheap_replace_top(
+                                        k, hd, hi, ip_row[jj], int64_t(j0 + jj));
+                                tq = hd[0];
+                                vtq = _mm256_set1_ps(tq);
+                            }
+                        }
+                    }
+#endif
+                    for (; j < cur_ny; ++j) {
+                        if (ip_row[j] > tq) {
+                            minheap_replace_top(
+                                    k, hd, hi, ip_row[j], int64_t(j0 + j));
+                            tq = hd[0];
+                        }
+                    }
+                }
+            }
+            for (size_t ii = 0; ii < cur_nx; ++ii) {
+                heap_reorder<C>(k, vals + (i0 + ii) * k, ids + (i0 + ii) * k);
+            }
+        }
+        return;
+    }
+
+    // Small-nx regime (nx = 2..24, arbitrary ny): zero-pack direct-stream.
+    if (nx <= 24) {
+        constexpr size_t kMaxStackTiles = 8;
+        constexpr size_t kMaxStackK = 64;
+        const size_t min_per_thr = 1024;
+        const size_t max_tiles = (ny <= 4096) ? kMaxStackTiles : size_t(32);
+        const size_t n_tiles = std::min<size_t>(
+                std::min<size_t>(nt, max_tiles),
+                std::max<size_t>(1, ny / min_per_thr));
+        const size_t tile_stride = std::max<size_t>(k, 16);
+
+        alignas(64) float stack_dis[kMaxStackTiles * 24 * kMaxStackK];
+        alignas(64) int64_t stack_ids[kMaxStackTiles * 24 * kMaxStackK];
+        std::vector<float> heap_dis;
+        std::vector<int64_t> heap_ids;
+        float* tile_dis_ptr = stack_dis;
+        int64_t* tile_ids_ptr = stack_ids;
+        if (n_tiles > 1 &&
+            (n_tiles > kMaxStackTiles || tile_stride > kMaxStackK)) {
+            heap_dis.resize(n_tiles * nx * tile_stride);
+            heap_ids.resize(n_tiles * nx * tile_stride);
+            tile_dis_ptr = heap_dis.data();
+            tile_ids_ptr = heap_ids.data();
+        }
+
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+        if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
+            const size_t k2 = (d + 1) >> 1;
+            const size_t k2_pad = (k2 + 15) & ~size_t(15);
+            const float bf16_ip_margin = 0.0082f + eps_margin;
+            alignas(64) float x_norms[24];
+            static thread_local std::vector<uint32_t> s_qbf16;
+            if (s_qbf16.size() < 24 * k2_pad + 16) {
+                s_qbf16.resize(24 * k2_pad + 16);
+            }
+            uint32_t* q_bf16 = reinterpret_cast<uint32_t*>(
+                    (reinterpret_cast<uintptr_t>(s_qbf16.data()) + 63) &
+                    ~uintptr_t(63));
+            for (size_t i = 0; i < nx; ++i) {
+                uint32_t* dst = q_bf16 + i * k2_pad;
+                x_norms[i] = std::sqrt(
+                        gemm_bf16_detail::convert_vec_f32_to_bf16_norm2(
+                                x + i * d, d, dst));
+                if (k2 < k2_pad) {
+                    std::memset(dst + k2, 0, (k2_pad - k2) * sizeof(uint32_t));
+                }
+            }
+
+#pragma omp parallel num_threads(static_cast<int>(n_tiles)) if (n_tiles > 1)
+            {
+                const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                const size_t j_begin = tid * ny / n_tiles;
+                const size_t j_end = (tid + 1) * ny / n_tiles;
+
+                float* my_dis = (n_tiles == 1)
+                        ? vals
+                        : (tile_dis_ptr + tid * nx * tile_stride);
+                int64_t* my_ids = (n_tiles == 1)
+                        ? ids
+                        : (tile_ids_ptr + tid * nx * tile_stride);
+                const size_t my_stride = (n_tiles == 1) ? k : tile_stride;
+
+                for (size_t i = 0; i < nx; ++i) {
+                    heap_heapify<C>(
+                            k, my_dis + i * my_stride, my_ids + i * my_stride);
+                }
+
+                constexpr size_t kBlk = 48;
+                alignas(64) float yn_buf[kBlk];
+                alignas(64) float ip_buf[24][kBlk];
+
+                for (size_t j0 = j_begin; j0 < j_end; j0 += kBlk) {
+                    const size_t nr = std::min<size_t>(kBlk, j_end - j0);
+                    size_t b = 0;
+                    for (; b + 3 <= nr; b += 3) {
+                        const float* y0 = y + (j0 + b + 0) * d;
+                        const float* y1 = y + (j0 + b + 1) * d;
+                        const float* y2 = y + (j0 + b + 2) * d;
+                        for (size_t q0 = 0; q0 < nx; q0 += 8) {
+                            const size_t qcnt = std::min<size_t>(8, nx - q0);
+                            const uint32_t* qs[8];
+                            for (size_t u = 0; u < qcnt; ++u) {
+                                qs[u] = q_bf16 + (q0 + u) * k2_pad;
+                            }
+                            for (size_t u = qcnt; u < 8; ++u) {
+                                qs[u] = qs[0];
+                            }
+                            float ip3[8][3];
+                            gemm_bf16_detail::direct_8x3_bf16_avx512(
+                                    qs,
+                                    y0,
+                                    y1,
+                                    y2,
+                                    d,
+                                    (q0 == 0),
+                                    yn_buf + b,
+                                    ip3);
+                            for (size_t u = 0; u < qcnt; ++u) {
+                                ip_buf[q0 + u][b + 0] = ip3[u][0];
+                                ip_buf[q0 + u][b + 1] = ip3[u][1];
+                                ip_buf[q0 + u][b + 2] = ip3[u][2];
+                            }
+                        }
+                    }
+                    // Convert squared norms to norms via SIMD sqrt
+                    for (size_t c = 0; c < b; c += 16) {
+                        if (c + 16 <= b) {
+                            _mm512_store_ps(
+                                    yn_buf + c,
+                                    _mm512_sqrt_ps(_mm512_load_ps(yn_buf + c)));
+                        } else {
+                            for (size_t cc = c; cc < b; ++cc) {
+                                yn_buf[cc] = std::sqrt(yn_buf[cc]);
+                            }
+                        }
+                    }
+                    if (b < nr) {
+                        for (size_t r = b; r < nr; ++r) {
+                            const float* yr = y + (j0 + r) * d;
+                            for (size_t i = 0; i < nx; ++i) {
+                                const float exact = fvec_inner_product<SL>(
+                                        x + i * d, yr, d);
+                                float* hd = my_dis + i * my_stride;
+                                int64_t* hi = my_ids + i * my_stride;
+                                if (exact > hd[0]) {
+                                    minheap_replace_top(
+                                            k, hd, hi, exact, int64_t(j0 + r));
+                                }
+                            }
+                        }
+                    }
+                    if (b > 0) {
+                        for (size_t i = 0; i < nx; ++i) {
+                            gemm_bf16_detail::filter_panel_knn_ip_bf16_avx512(
+                                    x + i * d,
+                                    y,
+                                    yn_buf,
+                                    ip_buf[i],
+                                    d,
+                                    j0,
+                                    b,
+                                    k,
+                                    x_norms[i],
+                                    bf16_ip_margin,
+                                    my_dis + i * my_stride,
+                                    my_ids + i * my_stride);
+                        }
+                    }
+                }
+                if (n_tiles == 1) {
+                    for (size_t i = 0; i < nx; ++i) {
+                        heap_reorder<C>(k, vals + i * k, ids + i * k);
+                    }
+                }
+            }
+
+            if (n_tiles > 1) {
+                for (size_t i = 0; i < nx; ++i) {
+                    float* out_d = vals + i * k;
+                    int64_t* out_i = ids + i * k;
+                    heap_heapify<C>(k, out_d, out_i);
+                    for (size_t t = 0; t < n_tiles; ++t) {
+                        const float* td =
+                                tile_dis_ptr + (t * nx + i) * tile_stride;
+                        const int64_t* ti =
+                                tile_ids_ptr + (t * nx + i) * tile_stride;
+                        for (size_t r = 0; r < k; ++r) {
+                            if (ti[r] >= 0 && td[r] > out_d[0]) {
+                                minheap_replace_top(
+                                        k, out_d, out_i, td[r], ti[r]);
+                            }
+                        }
+                    }
+                    heap_reorder<C>(k, out_d, out_i);
+                }
+            }
+            return;
+        }
+#endif
+
+#pragma omp parallel num_threads(static_cast<int>(n_tiles)) if (n_tiles > 1)
+        {
+            const size_t tid = static_cast<size_t>(omp_get_thread_num());
+            const size_t j_begin = tid * ny / n_tiles;
+            const size_t j_end = (tid + 1) * ny / n_tiles;
+
+            float* my_dis = (n_tiles == 1)
+                    ? vals
+                    : (tile_dis_ptr + tid * nx * tile_stride);
+            int64_t* my_ids = (n_tiles == 1)
+                    ? ids
+                    : (tile_ids_ptr + tid * nx * tile_stride);
+            const size_t my_stride = (n_tiles == 1) ? k : tile_stride;
+
+            for (size_t i = 0; i < nx; ++i) {
+                heap_heapify<C>(
+                        k, my_dis + i * my_stride, my_ids + i * my_stride);
+            }
+
+#if defined(__AVX2__) && !defined(__AVX512F__)
+            constexpr size_t kBlk = 24;
+            alignas(64) float ip_buf[24][kBlk];
+            float dummy_yn[3];
+
+            for (size_t j0 = j_begin; j0 < j_end; j0 += kBlk) {
+                const size_t nr = std::min<size_t>(kBlk, j_end - j0);
+                size_t b = 0;
+                for (; b + 3 <= nr; b += 3) {
+                    const float* y0 = y + (j0 + b + 0) * d;
+                    const float* y1 = y + (j0 + b + 1) * d;
+                    const float* y2 = y + (j0 + b + 2) * d;
+                    for (size_t q0 = 0; q0 < nx; q0 += 4) {
+                        const size_t qcnt = std::min<size_t>(4, nx - q0);
+                        const float* qs[4];
+                        for (size_t u = 0; u < qcnt; ++u) {
+                            qs[u] = x + (q0 + u) * d;
+                        }
+                        for (size_t u = qcnt; u < 4; ++u) {
+                            qs[u] = qs[0];
+                        }
+                        float ip3[4][3];
+                        direct_4x3_avx2(
+                                qs[0],
+                                qs[1],
+                                qs[2],
+                                qs[3],
+                                y0,
+                                y1,
+                                y2,
+                                d,
+                                false,
+                                dummy_yn,
+                                ip3);
+                        for (size_t u = 0; u < qcnt; ++u) {
+                            ip_buf[q0 + u][b + 0] = ip3[u][0];
+                            ip_buf[q0 + u][b + 1] = ip3[u][1];
+                            ip_buf[q0 + u][b + 2] = ip3[u][2];
+                        }
+                    }
+                }
+                if (b < nr) {
+                    for (size_t r = b; r < nr; ++r) {
+                        const float* yr = y + (j0 + r) * d;
+                        for (size_t i = 0; i < nx; ++i) {
+                            const float exact =
+                                    fvec_inner_product<SL>(x + i * d, yr, d);
+                            float* hd = my_dis + i * my_stride;
+                            int64_t* hi = my_ids + i * my_stride;
+                            if (exact > hd[0]) {
+                                minheap_replace_top(
+                                        k, hd, hi, exact, int64_t(j0 + r));
+                            }
+                        }
+                    }
+                }
+                if (b > 0) {
+                    for (size_t i = 0; i < nx; ++i) {
+                        run_filter_knn_ip<SL>(
+                                ip_buf[i],
+                                j0,
+                                b,
+                                k,
+                                my_dis + i * my_stride,
+                                my_ids + i * my_stride);
+                    }
+                }
+            }
+#else
+            constexpr size_t kKc = 128;
+            alignas(64) float b_tile[kKc * kNR];
+            alignas(64) float out_all[24][kNR];
+
+            for (size_t j0 = j_begin; j0 < j_end; j0 += kNR) {
+                const size_t nr = std::min<size_t>(kNR, j_end - j0);
+                for (size_t k0 = 0; k0 < d; k0 += kKc) {
+                    const size_t kc = std::min(kKc, d - k0);
+                    pack_b_panel<kNR>(y + j0 * d, d, nr, k0, kc, b_tile);
+                    const bool accum = (k0 > 0);
+                    for (size_t q0 = 0; q0 < nx; q0 += kMR) {
+                        const size_t qcnt = std::min(kMR, nx - q0);
+                        const float* qs[kMR];
+                        for (size_t u = 0; u < qcnt; ++u) {
+                            qs[u] = x + (q0 + u) * d;
+                        }
+                        for (size_t u = qcnt; u < kMR; ++u) {
+                            qs[u] = qs[0];
+                        }
+                        alignas(64) float out_blk[kMR][kNR];
+                        if (accum) {
+                            for (size_t u = 0; u < qcnt; ++u) {
+                                std::memcpy(
+                                        out_blk[u],
+                                        out_all[q0 + u],
+                                        sizeof(float) * kNR);
+                            }
+                        }
+                        run_micro_kernel<SL>(qs, b_tile, k0, kc, out_blk, accum);
+                        for (size_t u = 0; u < qcnt; ++u) {
+                            std::memcpy(
+                                    out_all[q0 + u],
+                                    out_blk[u],
+                                    sizeof(float) * kNR);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < nx; ++i) {
+                    run_filter_knn_ip<SL>(
+                            out_all[i],
+                            j0,
+                            nr,
+                            k,
+                            my_dis + i * my_stride,
+                            my_ids + i * my_stride);
+                }
+            }
+#endif
+            if (n_tiles == 1) {
+                for (size_t i = 0; i < nx; ++i) {
+                    heap_reorder<C>(k, vals + i * k, ids + i * k);
+                }
+            }
+        }
+
+        if (n_tiles > 1) {
+            for (size_t i = 0; i < nx; ++i) {
+                float* out_d = vals + i * k;
+                int64_t* out_i = ids + i * k;
+                heap_heapify<C>(k, out_d, out_i);
+                for (size_t t = 0; t < n_tiles; ++t) {
+                    const float* td =
+                            tile_dis_ptr + (t * nx + i) * tile_stride;
+                    const int64_t* ti =
+                            tile_ids_ptr + (t * nx + i) * tile_stride;
+                    for (size_t r = 0; r < k; ++r) {
+                        if (ti[r] >= 0 && td[r] > out_d[0]) {
+                            minheap_replace_top(k, out_d, out_i, td[r], ti[r]);
+                        }
+                    }
+                }
+                heap_reorder<C>(k, out_d, out_i);
+            }
+        }
+        return;
+    }
+
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+    // Zen 5 / SPR AVX512_BF16 large-nx IP regime (L3-tiled kYBlk).
+    if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
+        const size_t k2 = (d + 1) >> 1;
+        const size_t kYBlk = (ny <= 4096)
+                ? ny
+                : std::max<size_t>(
+                          256,
+                          ((1536ULL * 1024) / std::max<size_t>(k2 * 4, 1)) &
+                                  ~size_t(31));
+        const size_t max_panels = (kYBlk + 31) >> 5;
+        const float bf16_ip_margin = 0.0082f + eps_margin;
+
+        static thread_local std::vector<uint32_t> s_bpack_bf16;
+        static thread_local std::vector<uint32_t> s_qpack_bf16;
+        const size_t b_u32 = max_panels * k2 * 32 + 16;
+        const size_t q_u32 = nx * k2 + 16;
+        if (s_bpack_bf16.size() < b_u32) {
+            s_bpack_bf16.resize(b_u32);
+        }
+        if (s_qpack_bf16.size() < q_u32) {
+            s_qpack_bf16.resize(q_u32);
+        }
+        uint32_t* b_base = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(s_bpack_bf16.data()) + 63) &
+                ~uintptr_t(63));
+        uint32_t* q_base = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(s_qpack_bf16.data()) + 63) &
+                ~uintptr_t(63));
+
+        std::vector<float> x_norms(nx);
+        std::vector<float> y_norms_blk(kYBlk);
+
+        const size_t n_mrgroups = (nx + 11) / 12;
+        const size_t groups_per_blk = std::clamp<size_t>(
+                n_mrgroups / std::max<size_t>(nt * 2, 1), 1, 4);
+        const size_t kQBlk = groups_per_blk * 12;
+        const size_t n_qblks = (nx + kQBlk - 1) / kQBlk;
+        const size_t use_nt = std::min(nt, std::max(n_qblks, size_t(1)));
+        const bool multi_ytile = (kYBlk < ny);
+
+#pragma omp parallel num_threads(static_cast<int>(use_nt)) if (use_nt > 1)
+        {
+#pragma omp for schedule(static) nowait
+            for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
+                x_norms[i] = std::sqrt(
+                        gemm_bf16_detail::convert_vec_f32_to_bf16_norm2(
+                                x + static_cast<size_t>(i) * d,
+                                d,
+                                q_base + static_cast<size_t>(i) * k2));
+            }
+            if (multi_ytile) {
+#pragma omp for schedule(static)
+                for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
+                    heap_heapify<C>(
+                            k,
+                            vals + static_cast<size_t>(i) * k,
+                            ids + static_cast<size_t>(i) * k);
+                }
+            }
+
+            std::vector<uint32_t> tmp_rows(32 * k2);
+            alignas(64) float out[12][32];
+            std::vector<float> loc_d(kQBlk * k);
+            std::vector<int64_t> loc_i(kQBlk * k);
+
+            for (size_t yb0 = 0; yb0 < ny; yb0 += kYBlk) {
+                const size_t yb1 = std::min(ny, yb0 + kYBlk);
+                const size_t blk_ny = yb1 - yb0;
+                const size_t blk_panels = (blk_ny + 31) >> 5;
+
+#pragma omp for schedule(static)
+                for (int64_t p = 0; p < static_cast<int64_t>(blk_panels); ++p) {
+                    const size_t local_j0 = static_cast<size_t>(p) * 32;
+                    const size_t nr = std::min<size_t>(32, blk_ny - local_j0);
+                    float* ynp = y_norms_blk.data() + local_j0;
+                    gemm_bf16_detail::pack_b_panel_bf16_32(
+                            y + (yb0 + local_j0) * d,
+                            d,
+                            nr,
+                            b_base + static_cast<size_t>(p) * k2 * 32,
+                            ynp,
+                            tmp_rows.data());
+                    for (size_t r = 0; r < nr; ++r) {
+                        ynp[r] = std::sqrt(ynp[r]);
+                    }
+                }
+
+#pragma omp for schedule(static)
+                for (int64_t qb = 0; qb < static_cast<int64_t>(n_qblks); ++qb) {
+                    const size_t q_start = static_cast<size_t>(qb) * kQBlk;
+                    const size_t q_cnt = std::min(kQBlk, nx - q_start);
+                    if (multi_ytile) {
+                        std::memcpy(
+                                loc_d.data(),
+                                vals + q_start * k,
+                                sizeof(float) * q_cnt * k);
+                        std::memcpy(
+                                loc_i.data(),
+                                ids + q_start * k,
+                                sizeof(int64_t) * q_cnt * k);
+                    } else {
+                        for (size_t q = 0; q < q_cnt; ++q) {
+                            heap_heapify<C>(
+                                    k,
+                                    loc_d.data() + q * k,
+                                    loc_i.data() + q * k);
+                        }
+                    }
+
+                    for (size_t p = 0; p < blk_panels; ++p) {
+                        const size_t local_j0 = p * 32;
+                        const size_t j0 = yb0 + local_j0;
+                        const size_t nr = std::min<size_t>(32, blk_ny - local_j0);
+                        const uint32_t* b_panel = b_base + p * k2 * 32;
+                        const float* yn_panel = y_norms_blk.data() + local_j0;
+
+                        for (size_t q_off = 0; q_off < q_cnt; q_off += 12) {
+                            const size_t m_cnt =
+                                    std::min<size_t>(12, q_cnt - q_off);
+                            const uint32_t* qs[12];
+                            for (size_t u = 0; u < m_cnt; ++u) {
+                                qs[u] = q_base + (q_start + q_off + u) * k2;
+                            }
+                            for (size_t u = m_cnt; u < 12; ++u) {
+                                qs[u] = qs[0];
+                            }
+                            gemm_bf16_detail::micro_12x32_bf16_avx512(
+                                    qs, b_panel, k2, out);
+                            for (size_t u = 0; u < m_cnt; ++u) {
+                                const size_t lq = q_off + u;
+                                gemm_bf16_detail::filter_panel_knn_ip_bf16_avx512(
+                                        x + (q_start + lq) * d,
+                                        y,
+                                        yn_panel,
+                                        out[u],
+                                        d,
+                                        j0,
+                                        nr,
+                                        k,
+                                        x_norms[q_start + lq],
+                                        bf16_ip_margin,
+                                        loc_d.data() + lq * k,
+                                        loc_i.data() + lq * k);
+                            }
+                        }
+                    }
+
+                    if (yb1 == ny) {
+                        for (size_t q = 0; q < q_cnt; ++q) {
+                            heap_reorder<C>(
+                                    k,
+                                    loc_d.data() + q * k,
+                                    loc_i.data() + q * k);
+                        }
+                    }
+                    std::memcpy(
+                            vals + q_start * k,
+                            loc_d.data(),
+                            sizeof(float) * q_cnt * k);
+                    std::memcpy(
+                            ids + q_start * k,
+                            loc_i.data(),
+                            sizeof(int64_t) * q_cnt * k);
+                }
+            }
+        }
+        return;
+    }
+#endif
+
+    // Large-nx multi-threaded FP32 IP regime (L3-tiled kYBlk, zero norms!).
+    const size_t kYBlk = (ny <= 4096)
+            ? ny
+            : std::max<size_t>(
+                      kNR * 8,
+                      ((1536ULL * 1024) / std::max<size_t>(d * 4, 1)) / kNR *
+                              kNR);
+    const size_t max_panels = (kYBlk + kNR - 1) / kNR;
+    static thread_local std::vector<float> s_bpack;
+    const size_t b_floats = max_panels * d * kNR + 16;
+    if (s_bpack.size() < b_floats) {
+        s_bpack.resize(b_floats);
+    }
+    float* b_base = reinterpret_cast<float*>(
+            (reinterpret_cast<uintptr_t>(s_bpack.data()) + 63) & ~uintptr_t(63));
+
+    const size_t n_mrgroups = (nx + kMR - 1) / kMR;
+    const size_t groups_per_blk =
+            std::clamp<size_t>(n_mrgroups / std::max<size_t>(nt * 2, 1), 1, 4);
+    const size_t kQBlk = groups_per_blk * kMR;
+    const size_t n_qblks = (nx + kQBlk - 1) / kQBlk;
+    const size_t use_nt = std::min(nt, std::max(n_qblks, size_t(1)));
+    const bool multi_ytile = (kYBlk < ny);
+
+#pragma omp parallel num_threads(static_cast<int>(use_nt)) if (use_nt > 1)
+    {
+        if (multi_ytile) {
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
+                heap_heapify<C>(
+                        k,
+                        vals + static_cast<size_t>(i) * k,
+                        ids + static_cast<size_t>(i) * k);
+            }
+        }
+
+        alignas(64) float out[kMR][kNR];
+        std::vector<float> loc_d(kQBlk * k);
+        std::vector<int64_t> loc_i(kQBlk * k);
+
+        for (size_t yb0 = 0; yb0 < ny; yb0 += kYBlk) {
+            const size_t yb1 = std::min(ny, yb0 + kYBlk);
+            const size_t blk_ny = yb1 - yb0;
+            const size_t blk_panels = (blk_ny + kNR - 1) / kNR;
+
+#pragma omp for schedule(static)
+            for (int64_t p = 0; p < static_cast<int64_t>(blk_panels); ++p) {
+                const size_t local_j0 = static_cast<size_t>(p) * kNR;
+                const size_t nr = std::min<size_t>(kNR, blk_ny - local_j0);
+                pack_b_panel<kNR>(
+                        y + (yb0 + local_j0) * d,
+                        d,
+                        nr,
+                        0,
+                        d,
+                        b_base + static_cast<size_t>(p) * d * kNR);
+            }
+
+#pragma omp for schedule(static)
+            for (int64_t qb = 0; qb < static_cast<int64_t>(n_qblks); ++qb) {
+                const size_t q_start = static_cast<size_t>(qb) * kQBlk;
+                const size_t q_cnt = std::min(kQBlk, nx - q_start);
+                if (multi_ytile) {
+                    std::memcpy(
+                            loc_d.data(),
+                            vals + q_start * k,
+                            sizeof(float) * q_cnt * k);
+                    std::memcpy(
+                            loc_i.data(),
+                            ids + q_start * k,
+                            sizeof(int64_t) * q_cnt * k);
+                } else {
+                    for (size_t q = 0; q < q_cnt; ++q) {
+                        heap_heapify<C>(
+                                k,
+                                loc_d.data() + q * k,
+                                loc_i.data() + q * k);
+                    }
+                }
+
+                for (size_t p = 0; p < blk_panels; ++p) {
+                    const size_t local_j0 = p * kNR;
+                    const size_t j0 = yb0 + local_j0;
+                    const size_t nr = std::min<size_t>(kNR, blk_ny - local_j0);
+                    const float* b_panel = b_base + p * d * kNR;
+
+                    for (size_t q_off = 0; q_off < q_cnt; q_off += kMR) {
+                        const size_t m_cnt = std::min(kMR, q_cnt - q_off);
+                        const float* qs[kMR];
+                        for (size_t u = 0; u < m_cnt; ++u) {
+                            qs[u] = x + (q_start + q_off + u) * d;
+                        }
+                        for (size_t u = m_cnt; u < kMR; ++u) {
+                            qs[u] = qs[0];
+                        }
+                        run_micro_kernel<SL>(qs, b_panel, 0, d, out, false);
+                        for (size_t u = 0; u < m_cnt; ++u) {
+                            const size_t lq = q_off + u;
+                            run_filter_knn_ip<SL>(
+                                    out[u],
+                                    j0,
+                                    nr,
+                                    k,
+                                    loc_d.data() + lq * k,
+                                    loc_i.data() + lq * k);
+                        }
+                    }
+                }
+
+                if (yb1 == ny) {
+                    for (size_t q = 0; q < q_cnt; ++q) {
+                        heap_reorder<C>(
+                                k,
+                                loc_d.data() + q * k,
+                                loc_i.data() + q * k);
+                    }
+                }
+                std::memcpy(
+                        vals + q_start * k,
+                        loc_d.data(),
+                        sizeof(float) * q_cnt * k);
+                std::memcpy(
+                        ids + q_start * k,
+                        loc_i.data(),
+                        sizeof(int64_t) * q_cnt * k);
+            }
+        }
+    }
+}
+
+template <SIMDLevel SL>
+size_t ivf_flat_scan_packed_ip_core(
+        size_t nq,
+        const float* const* queries,
+        size_t list_size,
+        const float* y,
+        const idx_t* ids,
+        size_t d,
+        InvertedListScanner::MultiQueryHits* hits) {
+    if (nq == 0 || list_size == 0) {
+        return 0;
+    }
+
+    const float eps_margin =
+            std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
+
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+    if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
+        const size_t k2 = (d + 1) >> 1;
+        const float bf16_ip_margin = 0.0082f + eps_margin;
+
+        static thread_local std::vector<float> s_ynorms_bf;
+        static thread_local std::vector<uint32_t> s_bpack_bf;
+        static thread_local std::vector<uint32_t> s_tmp_bf;
+        static thread_local std::vector<uint32_t> s_qpack_bf;
+        static thread_local std::vector<float> s_qnorms_bf;
+        static thread_local std::vector<float> s_lthr_bf;
+        static thread_local std::vector<uint8_t> s_hbuilt_bf;
+
+        if (s_ynorms_bf.size() < list_size) {
+            s_ynorms_bf.resize(list_size);
+        }
+        if (s_qnorms_bf.size() < nq) {
+            s_qnorms_bf.resize(nq);
+            s_lthr_bf.resize(nq);
+            s_hbuilt_bf.resize(nq);
+        }
+        if (s_qpack_bf.size() < nq * k2 + 16) {
+            s_qpack_bf.resize(nq * k2 + 16);
+        }
+        if (s_bpack_bf.size() < k2 * 32 + 16) {
+            s_bpack_bf.resize(k2 * 32 + 16);
+        }
+        if (s_tmp_bf.size() < 32 * k2) {
+            s_tmp_bf.resize(32 * k2);
+        }
+
+        uint32_t* q_base = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(s_qpack_bf.data()) + 63) &
+                ~uintptr_t(63));
+        uint32_t* b_panel = reinterpret_cast<uint32_t*>(
+                (reinterpret_cast<uintptr_t>(s_bpack_bf.data()) + 63) &
+                ~uintptr_t(63));
+
+        for (size_t q = 0; q < nq; ++q) {
+            s_qnorms_bf[q] = std::sqrt(
+                    gemm_bf16_detail::convert_vec_f32_to_bf16_norm2(
+                            queries[q], d, q_base + q * k2));
+            s_lthr_bf[q] = hits[q].threshold;
+            s_hbuilt_bf[q] = 0;
+        }
+
+        const size_t npanels = (list_size + 31) >> 5;
+        alignas(64) float out[12][32];
+
+        for (size_t p = 0; p < npanels; ++p) {
+            const size_t j0 = p * 32;
+            const size_t nr = std::min<size_t>(32, list_size - j0);
+            float* yn_panel = s_ynorms_bf.data() + j0;
+            gemm_bf16_detail::pack_b_panel_bf16_32(
+                    y + j0 * d, d, nr, b_panel, yn_panel, s_tmp_bf.data());
+            for (size_t r = 0; r < nr; ++r) {
+                yn_panel[r] = std::sqrt(yn_panel[r]);
+            }
+
+            for (size_t qi = 0; qi < nq; qi += 12) {
+                const size_t m_cnt = std::min<size_t>(12, nq - qi);
+                const uint32_t* qs[12];
+                for (size_t u = 0; u < m_cnt; ++u) {
+                    qs[u] = q_base + (qi + u) * k2;
+                }
+                for (size_t u = m_cnt; u < 12; ++u) {
+                    qs[u] = qs[0];
+                }
+                gemm_bf16_detail::micro_12x32_bf16_avx512(qs, b_panel, k2, out);
+                for (size_t u = 0; u < m_cnt; ++u) {
+                    const size_t q = qi + u;
+                    bool hb = (s_hbuilt_bf[q] != 0);
+                    filter_panel_ivf_ip_bf16_avx512(
+                            queries[q],
+                            y,
+                            ids,
+                            yn_panel,
+                            out[u],
+                            d,
+                            j0,
+                            nr,
+                            s_qnorms_bf[q],
+                            bf16_ip_margin,
+                            hits[q],
+                            hb,
+                            s_lthr_bf[q]);
+                    s_hbuilt_bf[q] = hb ? 1 : 0;
+                }
+            }
+        }
+        return nq * list_size;
+    }
+#endif
+
+    static thread_local std::vector<float> s_bpack;
+    static thread_local std::vector<float> s_lthr;
+    static thread_local std::vector<uint8_t> s_hbuilt;
+
+    if (s_lthr.size() < nq) {
+        s_lthr.resize(nq);
+        s_hbuilt.resize(nq);
+    }
+    for (size_t q = 0; q < nq; ++q) {
+        s_lthr[q] = hits[q].threshold;
+        s_hbuilt[q] = 0;
+    }
+
+    const size_t npanels = (list_size + kNR - 1) / kNR;
+    const size_t b_floats = d * kNR + 16;
+    if (s_bpack.size() < b_floats) {
+        s_bpack.resize(b_floats);
+    }
+    float* b_panel = reinterpret_cast<float*>(
+            (reinterpret_cast<uintptr_t>(s_bpack.data()) + 63) & ~uintptr_t(63));
+
+    alignas(64) float out[kMR][kNR];
+
+    for (size_t p = 0; p < npanels; ++p) {
+        const size_t j0 = p * kNR;
+        const size_t nr = std::min<size_t>(kNR, list_size - j0);
+        pack_b_panel<kNR>(y + j0 * d, d, nr, 0, d, b_panel);
+
+        for (size_t qi = 0; qi < nq; qi += kMR) {
+            const size_t m_cnt = std::min(kMR, nq - qi);
+            const float* qs[kMR];
+            for (size_t u = 0; u < m_cnt; ++u) {
+                qs[u] = queries[qi + u];
+            }
+            for (size_t u = m_cnt; u < kMR; ++u) {
+                qs[u] = qs[0];
+            }
+            run_micro_kernel<SL>(qs, b_panel, 0, d, out, false);
+            for (size_t u = 0; u < m_cnt; ++u) {
+                const size_t q = qi + u;
+                bool hb = (s_hbuilt[q] != 0);
+                run_filter_ivf_ip<SL>(
+                        ids, out[u], j0, nr, hits[q], hb, s_lthr[q]);
+                s_hbuilt[q] = hb ? 1 : 0;
+            }
+        }
+    }
     return nq * list_size;
 }
 

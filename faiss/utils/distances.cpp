@@ -15,6 +15,7 @@
 
 #include <faiss/utils/distances.h>
 #include <faiss/utils/simd_impl/gemm_packed.h>
+#include <faiss/utils/simd_impl/x86_isa_caps.h>
 
 #include <algorithm>
 #include <cassert>
@@ -1028,7 +1029,42 @@ void knn_inner_product(
         return;
     }
 
-    if (should_use_db_parallel(nx, ny, k, sel)) {
+    if (!sel && nx >= 1 && ny >= 256 && k > 0 && d >= 32 &&
+        (x86_isa_caps::has_avx512_bf16() || !should_use_blas(nx, ny, d) ||
+         ny <= 4096 || nx <= 24)) {
+        bool dispatched_packed = false;
+        with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_L2_4X4>(
+                [&]<SIMDLevel SL>() {
+                    if constexpr (
+                            SL == SIMDLevel::AVX512 || SL == SIMDLevel::AVX2) {
+                        knn_inner_product_packed_impl<SL>(
+                                x, y, d, nx, ny, k, vals, ids);
+                        dispatched_packed = true;
+                    }
+                });
+        if (!dispatched_packed) {
+            if (should_use_db_parallel(nx, ny, k, sel)) {
+                knn_db_parallel_impl<CMin<float, int64_t>>(
+                        x, y, d, nx, ny, k, vals, ids, nullptr);
+            } else {
+                Run_search_inner_product r;
+                // @lint-ignore CLANGTIDY facebook-hte-NullableDereference
+                dispatch_knn_ResultHandler(
+                        nx,
+                        vals,
+                        ids,
+                        k,
+                        METRIC_INNER_PRODUCT,
+                        sel,
+                        r,
+                        x,
+                        y,
+                        d,
+                        nx,
+                        ny);
+            }
+        }
+    } else if (should_use_db_parallel(nx, ny, k, sel)) {
         knn_db_parallel_impl<CMin<float, int64_t>>(
                 x, y, d, nx, ny, k, vals, ids, nullptr);
     } else {
@@ -1436,8 +1472,9 @@ void knn_L2sqr(
         return;
     }
 
-    if (!sel && nx >= 4 && ny >= 256 && k > 0 &&
-        (!should_use_blas(nx, ny, d) || (ny <= 4096 && d >= 32))) {
+    if (!sel && nx >= 1 && ny >= 256 && k > 0 &&
+        (x86_isa_caps::has_avx512_bf16() || !should_use_blas(nx, ny, d) ||
+         (d >= 32 && (ny <= 4096 || nx <= 24)))) {
         bool dispatched_packed = false;
         if (d >= 32) {
             with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_L2_4X4>(
@@ -1452,7 +1489,29 @@ void knn_L2sqr(
                     });
         }
         if (!dispatched_packed) {
-            knn_L2sqr_small_nx_4x4(x, y, d, nx, ny, k, vals, ids, y_norm2);
+            if (nx >= 4) {
+                knn_L2sqr_small_nx_4x4(x, y, d, nx, ny, k, vals, ids, y_norm2);
+            } else if (should_use_db_parallel(nx, ny, k, sel)) {
+                knn_db_parallel_impl<CMax<float, int64_t>>(
+                        x, y, d, nx, ny, k, vals, ids, y_norm2);
+            } else {
+                Run_search_L2sqr r;
+                // @lint-ignore CLANGTIDY facebook-hte-NullableDereference
+                dispatch_knn_ResultHandler(
+                        nx,
+                        vals,
+                        ids,
+                        k,
+                        METRIC_L2,
+                        sel,
+                        r,
+                        x,
+                        y,
+                        d,
+                        nx,
+                        ny,
+                        y_norm2);
+            }
         }
     } else if (should_use_db_parallel(nx, ny, k, sel)) {
         knn_db_parallel_impl<CMax<float, int64_t>>(

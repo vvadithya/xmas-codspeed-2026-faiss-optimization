@@ -554,17 +554,16 @@ void IndexIVF::search(
             std::unique_ptr<float[]> coarse_dis(new float[n * cur_nprobe]);
 
             double t0 = getmillisecs();
-            // For small Flat L2 coarse quantizers (ntotal <= 4096), call
-            // quantizer->search once so knn_L2sqr computes centroid norms once
-            // and runs its single-team OpenMP pure-FMA micro-GEMM (zero
-            // OpenBLAS contention). For other quantizers (e.g. HNSW), slice
-            // across OpenMP threads.
-            const bool flat_small_l2 =
-                    quantizer->metric_type == METRIC_L2 &&
-                    quantizer->ntotal >= 256 && quantizer->ntotal <= 4096 &&
-                    d >= 32 &&
+            // For Flat L2/IP coarse quantizers (ntotal >= 256), call
+            // quantizer->search once so knn_L2sqr / knn_inner_product runs our
+            // single-team OpenMP Zen 5 BF16 / AVX2 micro-GEMM (zero OpenBLAS
+            // contention). For other quantizers (e.g. HNSW), slice across OMP.
+            const bool flat_fast_q =
+                    (quantizer->metric_type == METRIC_L2 ||
+                     quantizer->metric_type == METRIC_INNER_PRODUCT) &&
+                    quantizer->ntotal >= 256 && d >= 32 &&
                     dynamic_cast<const IndexFlat*>(quantizer) != nullptr;
-            if (flat_small_l2) {
+            if (flat_fast_q) {
                 quantizer->search(
                         n,
                         x,
@@ -883,12 +882,186 @@ void IndexIVF::search(
         std::vector<IndexIVFStats> stats(nt);
         std::exception_ptr ex;
 
-        const bool flat_small_l2_qm =
-                n >= 16 && quantizer->metric_type == METRIC_L2 &&
-                quantizer->ntotal >= 256 && quantizer->ntotal <= 4096 &&
-                d >= 32 &&
+        // Small-batch / single-query parallel-over-probes path:
+        // When n < omp_get_max_threads() (e.g. nq = 1..15) and n * cur_nprobe
+        // >= 4, slicing by query leaves most cores idle (for nq = 1, 31/32
+        // cores sit idle!). Instead, quantize once (DB-parallel for Flat) and
+        // scan all n * cur_nprobe lists in parallel with per-thread local
+        // heaps (zero lock contention) then merge once.
+        const int max_nt = omp_get_max_threads();
+        const bool do_small_n_probe_par = max_nt > 1 && n < max_nt &&
+                static_cast<size_t>(n) * cur_nprobe >= 4 &&
+                cur_max_codes == 0 && !ensure_topk_full &&
+                !invlists->use_iterator && !sel && k > 0 &&
+                static_cast<size_t>(n) * static_cast<size_t>(k) <= (1ULL << 16);
+        if (do_small_n_probe_par) {
+            std::unique_ptr<idx_t[]> all_idx(new idx_t[n * cur_nprobe]);
+            std::unique_ptr<float[]> all_cdis(new float[n * cur_nprobe]);
+            double t0 = getmillisecs();
+            quantizer->search(
+                    n,
+                    x,
+                    cur_nprobe,
+                    all_cdis.get(),
+                    all_idx.get(),
+                    params ? params->quantizer_params : nullptr);
+            double t1 = getmillisecs();
+
+            const bool do_heap_init =
+                    !(this->parallel_mode & PARALLEL_MODE_NO_HEAP_INIT);
+            const bool is_sim = is_similarity_metric(metric_type);
+            void* inverted_list_context =
+                    params ? params->inverted_list_context : nullptr;
+            using HeapForIP = CMin<float, idx_t>;
+            using HeapForL2 = CMax<float, idx_t>;
+
+            const size_t total_probes = static_cast<size_t>(n) * cur_nprobe;
+            const int use_nt = std::min<int>(
+                    max_nt, static_cast<int>(total_probes));
+            const size_t n_sz = static_cast<size_t>(n);
+            const size_t k_sz = static_cast<size_t>(k);
+            std::vector<float> thr_dis(static_cast<size_t>(use_nt) * n_sz * k_sz);
+            std::vector<idx_t> thr_ids(static_cast<size_t>(use_nt) * n_sz * k_sz);
+
+            size_t nlistv = 0, ndis = 0, nheap = 0;
+            std::atomic<bool> interrupt{false};
+
+#pragma omp parallel num_threads(use_nt) reduction(+ : nlistv, ndis, nheap)
+            {
+                const int tid = omp_get_thread_num();
+                float* my_dis = thr_dis.data() + static_cast<size_t>(tid) * n_sz * k_sz;
+                idx_t* my_ids = thr_ids.data() + static_cast<size_t>(tid) * n_sz * k_sz;
+                for (size_t q = 0; q < n_sz; ++q) {
+                    if (is_sim) {
+                        heap_heapify<HeapForIP>(
+                                k, my_dis + q * k_sz, my_ids + q * k_sz);
+                    } else {
+                        heap_heapify<HeapForL2>(
+                                k, my_dis + q * k_sz, my_ids + q * k_sz);
+                    }
+                }
+                try {
+                    std::unique_ptr<InvertedListScanner> scanner(
+                            get_InvertedListScanner(false, nullptr, params));
+                    idx_t last_q = -1;
+#pragma omp for schedule(dynamic, 1)
+                    for (int64_t ij = 0;
+                         ij < static_cast<int64_t>(total_probes);
+                         ++ij) {
+                        if (interrupt.load(std::memory_order_relaxed)) {
+                            continue;
+                        }
+                        try {
+                            const idx_t q = ij / static_cast<int64_t>(cur_nprobe);
+                            const idx_t key = all_idx[ij];
+                            if (key < 0) {
+                                continue;
+                            }
+                            FAISS_THROW_IF_NOT_FMT(
+                                    key < static_cast<idx_t>(nlist),
+                                    "Invalid key=%" PRId64 " nlist=%zd\n",
+                                    key,
+                                    nlist);
+                            if (invlists->is_empty(key, inverted_list_context)) {
+                                continue;
+                            }
+                            if (q != last_q) {
+                                scanner->set_query(x + static_cast<size_t>(q) * d);
+                                last_q = q;
+                            }
+                            const size_t list_size = invlists->list_size(key);
+                            if (list_size == 0) {
+                                continue;
+                            }
+                            nlistv++;
+                            scanner->set_list(key, all_cdis[ij]);
+                            InvertedLists::ScopedIds sids(invlists, key);
+                            InvertedLists::ScopedCodes scodes(invlists, key);
+                            float* simi = my_dis + static_cast<size_t>(q) * k_sz;
+                            idx_t* idxi = my_ids + static_cast<size_t>(q) * k_sz;
+                            if (is_sim) {
+                                HeapResultHandler<HeapForIP, false> handler(
+                                        k, simi, idxi);
+                                scanner->scan_codes(
+                                        list_size, scodes.get(), sids.get(), handler);
+                                ndis += handler.stats.scan_cnt;
+                                nheap += handler.stats.nheap_updates;
+                            } else {
+                                HeapResultHandler<HeapForL2, false> handler(
+                                        k, simi, idxi);
+                                scanner->scan_codes(
+                                        list_size, scodes.get(), sids.get(), handler);
+                                ndis += handler.stats.scan_cnt;
+                                nheap += handler.stats.nheap_updates;
+                            }
+                        } catch (...) {
+                            omp_capture_exception(
+                                    ex, [&] { interrupt = true; });
+                        }
+                    }
+                } catch (...) {
+                    omp_capture_exception(ex, [&] { interrupt = true; });
+                }
+            }
+            omp_rethrow_if_exception(ex);
+
+            for (size_t q = 0; q < n_sz; ++q) {
+                float* simi = distances + q * k_sz;
+                idx_t* idxi = labels + q * k_sz;
+                if (do_heap_init) {
+                    if (is_sim) {
+                        heap_heapify<HeapForIP>(k, simi, idxi);
+                    } else {
+                        heap_heapify<HeapForL2>(k, simi, idxi);
+                    }
+                }
+                for (int t = 0; t < use_nt; ++t) {
+                    const float* td =
+                            thr_dis.data() + (static_cast<size_t>(t) * n_sz + q) * k_sz;
+                    const idx_t* ti =
+                            thr_ids.data() + (static_cast<size_t>(t) * n_sz + q) * k_sz;
+                    if (is_sim) {
+                        for (size_t r = 0; r < k_sz; ++r) {
+                            if (ti[r] >= 0 && td[r] > simi[0]) {
+                                minheap_replace_top(k, simi, idxi, td[r], ti[r]);
+                            }
+                        }
+                    } else {
+                        for (size_t r = 0; r < k_sz; ++r) {
+                            if (ti[r] >= 0 && td[r] < simi[0]) {
+                                maxheap_replace_top(k, simi, idxi, td[r], ti[r]);
+                            }
+                        }
+                    }
+                }
+                if (do_heap_init) {
+                    if (is_sim) {
+                        heap_reorder<HeapForIP>(k, simi, idxi);
+                    } else {
+                        heap_reorder<HeapForL2>(k, simi, idxi);
+                    }
+                }
+            }
+
+            double t2 = getmillisecs();
+            IndexIVFStats search_stats;
+            search_stats.nq = n;
+            search_stats.nlist = nlistv;
+            search_stats.ndis = ndis;
+            search_stats.nheap_updates = nheap;
+            search_stats.quantization_time = t1 - t0;
+            search_stats.search_time = t2 - t0;
+            indexIVF_stats.add(search_stats);
+            return;
+        }
+
+        const bool flat_fast_qm =
+                n >= 16 &&
+                (quantizer->metric_type == METRIC_L2 ||
+                 quantizer->metric_type == METRIC_INNER_PRODUCT) &&
+                quantizer->ntotal >= 256 && d >= 32 &&
                 dynamic_cast<const IndexFlat*>(quantizer) != nullptr;
-        if (flat_small_l2_qm) {
+        if (flat_fast_qm) {
             std::unique_ptr<idx_t[]> all_idx(new idx_t[n * cur_nprobe]);
             std::unique_ptr<float[]> all_cdis(new float[n * cur_nprobe]);
             double t0 = getmillisecs();

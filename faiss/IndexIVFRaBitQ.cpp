@@ -319,7 +319,7 @@ void IndexIVFRaBitQ::search_preassigned(
     // batch-4 Stage-2 (zero _pdep_u64).
     if (!(rabitq.nb_bits == 4 && used_qb == 4 && !used_centered &&
           !store_pairs && sel == nullptr && max_codes == 0 && !any_early &&
-          do_heap_init && pmode == 0 && k > 0 && n >= 16 && cur_nprobe >= 2 &&
+          do_heap_init && pmode == 0 && k > 0 && n >= 1 && cur_nprobe >= 2 &&
           (metric_type == MetricType::METRIC_L2 ||
            metric_type == MetricType::METRIC_INNER_PRODUCT))) {
         IndexIVF::search_preassigned(

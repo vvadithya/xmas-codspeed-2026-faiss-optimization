@@ -2519,7 +2519,7 @@ void hnsw_flat_search_core(
                 }
             };
 
-#pragma omp for schedule(dynamic, 2) nowait
+#pragma omp for schedule(guided, 4) nowait
             for (idx_t b = 0; b < n_batches; ++b) {
                 const idx_t pos0 = b * Q;
                 const int bsize =

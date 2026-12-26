@@ -584,12 +584,14 @@ void IndexIVFPQ::search(
             new float[static_cast<size_t>(n) * cur_nprobe]);
 
     double t0 = getmillisecs();
-    // Stage 1: For small Flat L2 coarse quantizers, run a single-team parallel
-    // micro-GEMM once (1x y_norms, zero OpenBLAS contention).
-    const bool flat_small_l2 = quantizer->metric_type == METRIC_L2 &&
-            quantizer->ntotal >= 256 && quantizer->ntotal <= 4096 && d >= 32 &&
+    // Stage 1: For Flat L2/IP coarse quantizers, run a single-team parallel
+    // Zen 5 BF16 / AVX2 micro-GEMM once (zero OpenBLAS contention).
+    const bool flat_fast_q =
+            (quantizer->metric_type == METRIC_L2 ||
+             quantizer->metric_type == METRIC_INNER_PRODUCT) &&
+            quantizer->ntotal >= 256 && d >= 32 &&
             dynamic_cast<const IndexFlat*>(quantizer) != nullptr;
-    if (flat_small_l2) {
+    if (flat_fast_q) {
         quantizer->search(
                 n,
                 x,

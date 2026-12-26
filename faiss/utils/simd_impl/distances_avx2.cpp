@@ -1866,4 +1866,31 @@ size_t ivf_flat_scan_packed_l2<SIMDLevel::AVX2>(
             nq, queries, list_size, y, ids, d, hits);
 }
 
+template <>
+void knn_inner_product_packed_impl<SIMDLevel::AVX2>(
+        const float* x,
+        const float* y,
+        size_t d,
+        size_t nx,
+        size_t ny,
+        size_t k,
+        float* vals,
+        int64_t* ids) {
+    gemm_packed_detail::knn_inner_product_packed_core<SIMDLevel::AVX2>(
+            x, y, d, nx, ny, k, vals, ids);
+}
+
+template <>
+size_t ivf_flat_scan_packed_ip<SIMDLevel::AVX2>(
+        size_t nq,
+        const float* const* queries,
+        size_t list_size,
+        const float* y,
+        const idx_t* ids,
+        size_t d,
+        InvertedListScanner::MultiQueryHits* hits) {
+    return gemm_packed_detail::ivf_flat_scan_packed_ip_core<SIMDLevel::AVX2>(
+            nq, queries, list_size, y, ids, d, hits);
+}
+
 } // namespace faiss

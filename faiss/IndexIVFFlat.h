@@ -103,9 +103,7 @@ struct IVFFlatScanner : InvertedListScanner {
             const idx_t* ids,
             ResultHandler& handler) const override;
 
-    bool supports_list_major() const override {
-        return !sel && !store_pairs && !vd.is_similarity;
-    }
+    bool supports_list_major() const override;
 
     size_t scan_codes_multi_query(
             size_t nq,

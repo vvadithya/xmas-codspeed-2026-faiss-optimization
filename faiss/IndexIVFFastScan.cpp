@@ -590,9 +590,18 @@ void IndexIVFFastScan::search_dispatch_implem(
             (static_cast<size_t>(n) * static_cast<size_t>(cur_nprobe) * ksub *
                      M2 <=
              precomputed_table_max_bytes);
+    const size_t est_scan_codes = static_cast<size_t>(n) *
+            static_cast<size_t>(cur_nprobe) *
+            (ntotal / std::max<size_t>(nlist, 1));
+    const bool small_n_list_par = omp_get_max_threads() > 1 &&
+            n < omp_get_max_threads() &&
+            static_cast<size_t>(n) * static_cast<size_t>(cur_nprobe) >= 4 &&
+            est_scan_codes >= 32768;
     if (this->implem == 0 && bbs == 32 && !any_early_term_knob &&
-        sel == nullptr && (skip & 16) == 0 && k > 0 && k <= 256 && n >= 16 &&
-        static_cast<size_t>(n) * static_cast<size_t>(cur_nprobe) >= 128 &&
+        sel == nullptr && (skip & 16) == 0 && k > 0 && k <= 256 && n >= 1 &&
+        (small_n_list_par ||
+         (n >= 16 &&
+          static_cast<size_t>(n) * static_cast<size_t>(cur_nprobe) >= 128)) &&
         ntotal < (size_t(1) << 32) && lut_fits_budget &&
         context.query_factors == nullptr && context.rotated_q == nullptr &&
         context.qb == 0) {
