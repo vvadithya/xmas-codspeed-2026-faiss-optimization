@@ -652,7 +652,6 @@ void IndexIVFRaBitQFastScan::search_preassigned(
             static thread_local std::vector<float> tls_centroid;
             static thread_local std::vector<uint8_t> tls_rqq;
             static thread_local AlignedTable<uint8_t> tls_unpacked_lut;
-            static thread_local AlignedTable<uint8_t> tls_packed_lut;
 
             if (tls_rotated_q.size() < d_sz) {
                 tls_rotated_q.resize(d_sz);
@@ -666,8 +665,6 @@ void IndexIVFRaBitQFastScan::search_preassigned(
             tls_unpacked_lut.keep_capacity = true;
             tls_unpacked_lut.resize(
                     static_cast<size_t>(max_qbs_batch) * dim12_2);
-            tls_packed_lut.keep_capacity = true;
-            tls_packed_lut.resize(static_cast<size_t>(max_qbs_batch) * dim12_2);
 
             std::vector<float> local_h_dis(
                     static_cast<size_t>(max_qbs_batch) * k_sz);
@@ -678,6 +675,7 @@ void IndexIVFRaBitQFastScan::search_preassigned(
             std::vector<float> batch_bias(max_qbs_batch);
             std::vector<float> batch_c34(max_qbs_batch);
             std::vector<float> batch_qr_l2(max_qbs_batch);
+            std::vector<const uint8_t*> batch_luts(max_qbs_batch);
             std::vector<std::pair<float, idx_t>> resolved_hits(k_sz);
 
             with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
@@ -715,7 +713,6 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                                 static_cast<uint32_t>(
                                                         max_qbs_batch));
                                 const int nc = static_cast<int>(p1 - p0);
-                                const int qbs_list = pq4_preferred_qbs(nc);
 
                                 for (int lq = 0; lq < nc; ++lq) {
                                     const int qno = csr_qnos[p0 + lq];
@@ -776,6 +773,7 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                     uint8_t* lut_dst =
                                             tls_unpacked_lut.get() +
                                             static_cast<size_t>(lq) * dim12_2;
+                                    batch_luts[lq] = lut_dst;
                                     rabitq::rabitq_fs_build_lut_u8<SL>(
                                             tls_rqq.data(),
                                             d_sz,
@@ -811,18 +809,12 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                     local_n_pushed[lq] = 0;
                                 }
 
-                                pq4_pack_LUT_qbs(
-                                        qbs_list,
-                                        static_cast<int>(M2),
-                                        tls_unpacked_lut.get(),
-                                        tls_packed_lut.get());
-
-                                pq4_scan_list_major_rabitq1_l2(
-                                        qbs_list,
+                                pq4_scan_list_major_rabitq1_l2_ptrs(
+                                        nc,
                                         ls,
                                         static_cast<int>(M2),
                                         codes_ptr,
-                                        tls_packed_lut.get(),
+                                        batch_luts.data(),
                                         packed_block_size,
                                         block_stride,
                                         batch_one_a.data(),

@@ -738,4 +738,269 @@ void pq4_scan_list_major_rabitq1_l2_impl<THE_LEVEL_TO_DISPATCH>(
             qbs, nb, nsq, codes, LUT, 0, block_stride, handler);
 }
 
+namespace {
+
+#if FAISS_SIMD_TU(AVX2) || FAISS_SIMD_TU(AVX512)
+// Zero-pack 256-bit (AVX2) 32B direct-pointer kernel (NQ = 1..3):
+// reads 2 contiguous subquantizers (32B) directly from q_luts[q] + off,
+// completely eliminating pq4_pack_LUT_qbs_q_map memory traffic!
+FAISS_PRAGMA_IMPRECISE_FUNCTION_BEGIN
+template <int NQ, class ResultHandler>
+void kernel_accumulate_block_avx2_32b_ptrs(
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        size_t q_offset,
+        ResultHandler& res) {
+    using simd16uint16 = simd16uint16_tpl<SIMDLevel::AVX2>;
+    using simd32uint8 = simd32uint8_tpl<SIMDLevel::AVX2>;
+
+    static_assert(NQ >= 1 && NQ <= 3, "NQ must be in 1..3");
+    simd16uint16 accu[NQ][4];
+    const uint8_t* lp[NQ];
+    for (int q = 0; q < NQ; q++) {
+        accu[q][0].clear();
+        accu[q][1].clear();
+        accu[q][2].clear();
+        accu[q][3].clear();
+        lp[q] = q_luts[q];
+    }
+
+    const simd32uint8 mask(0xf);
+    const size_t total_bytes = static_cast<size_t>(nsq) * 16;
+    for (size_t off = 0; off < total_bytes; off += 32) {
+        simd32uint8 c(codes);
+        codes += 32;
+
+        simd32uint8 clo = c & mask;
+        simd32uint8 chi = simd32uint8(simd16uint16(c) >> 4) & mask;
+
+        for (int q = 0; q < NQ; q++) {
+            simd32uint8 lut(lp[q] + off);
+
+            simd32uint8 res0 = lut.lookup_2_lanes(clo);
+            simd32uint8 res1 = lut.lookup_2_lanes(chi);
+
+            accu[q][0] += simd16uint16(res0);
+            accu[q][1] += simd16uint16(res0) >> 8;
+            accu[q][2] += simd16uint16(res1);
+            accu[q][3] += simd16uint16(res1) >> 8;
+        }
+    }
+
+    for (int q = 0; q < NQ; q++) {
+        accu[q][0] -= accu[q][1] << 8;
+        simd16uint16 dis0 = combine2x2(accu[q][0], accu[q][1]);
+        accu[q][2] -= accu[q][3] << 8;
+        simd16uint16 dis1 = combine2x2(accu[q][2], accu[q][3]);
+        res.handle(q_offset + static_cast<size_t>(q), 0, dis0, dis1);
+    }
+}
+FAISS_PRAGMA_IMPRECISE_FUNCTION_END
+#endif
+
+template <class Handler>
+void run_ptrs_list_major(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        int pq2x4_scale,
+        size_t block_stride,
+        Handler& handler) {
+    if (nq <= 0 || nb == 0) {
+        return;
+    }
+#if FAISS_SIMD_TU(AVX512)
+    constexpr bool use_avx512 =
+            (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512 ||
+             THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512_SPR);
+    if constexpr (use_avx512) {
+        if (!SIMDConfig::avx512_split && pq2x4_scale == 0 && (nsq & 3) == 0) {
+            auto dispatch_64b = [&](int g,
+                                    const uint8_t* block_codes,
+                                    const uint8_t* const* luts_g,
+                                    size_t q_off) {
+                switch (g) {
+                    case 1:
+                        kernel_accumulate_block_avx512_64b_ptrs<1>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                    case 2:
+                        kernel_accumulate_block_avx512_64b_ptrs<2>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                    case 3:
+                        kernel_accumulate_block_avx512_64b_ptrs<3>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                    case 4:
+                        kernel_accumulate_block_avx512_64b_ptrs<4>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                    case 5:
+                        kernel_accumulate_block_avx512_64b_ptrs<5>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                    case 6:
+                        kernel_accumulate_block_avx512_64b_ptrs<6>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                }
+            };
+            const uint8_t* c_ptr = codes;
+            for (size_t j0 = 0; j0 < nb; j0 += 32) {
+                handler.set_block_origin(0, j0);
+                for (int q0 = 0; q0 < nq; q0 += 6) {
+                    const int g = std::min(6, nq - q0);
+                    dispatch_64b(g, c_ptr, q_luts + q0, static_cast<size_t>(q0));
+                }
+                c_ptr += block_stride;
+            }
+            return;
+        }
+    }
+#endif
+#if FAISS_SIMD_TU(AVX2) || FAISS_SIMD_TU(AVX512)
+    constexpr bool use_avx2 =
+            (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX2 ||
+             THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512 ||
+             THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512_SPR);
+    if constexpr (use_avx2) {
+        if (pq2x4_scale == 0 && (nsq & 1) == 0) {
+            auto dispatch_32b = [&](int g,
+                                    const uint8_t* block_codes,
+                                    const uint8_t* const* luts_g,
+                                    size_t q_off) {
+                switch (g) {
+                    case 1:
+                        kernel_accumulate_block_avx2_32b_ptrs<1>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                    case 2:
+                        kernel_accumulate_block_avx2_32b_ptrs<2>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                    case 3:
+                        kernel_accumulate_block_avx2_32b_ptrs<3>(
+                                nsq, block_codes, luts_g, q_off, handler);
+                        break;
+                }
+            };
+            const uint8_t* c_ptr = codes;
+            for (size_t j0 = 0; j0 < nb; j0 += 32) {
+                handler.set_block_origin(0, j0);
+                for (int q0 = 0; q0 < nq; q0 += 3) {
+                    const int g = std::min(3, nq - q0);
+                    dispatch_32b(g, c_ptr, q_luts + q0, static_cast<size_t>(q0));
+                }
+                c_ptr += block_stride;
+            }
+            return;
+        }
+    }
+#endif
+    // Fallback for pq2x4_scale != 0 or non-x86 SIMD levels: pack into TLS LUT.
+    static thread_local AlignedTable<uint8_t> tls_unpacked;
+    static thread_local AlignedTable<uint8_t> tls_packed;
+    const size_t dim12 = static_cast<size_t>(nsq) * 16;
+    tls_unpacked.keep_capacity = true;
+    tls_unpacked.resize(static_cast<size_t>(nq) * dim12);
+    tls_packed.keep_capacity = true;
+    tls_packed.resize(static_cast<size_t>(nq) * dim12);
+    for (int q = 0; q < nq; ++q) {
+        memcpy(tls_unpacked.get() + static_cast<size_t>(q) * dim12,
+               q_luts[q],
+               dim12);
+    }
+    const int qbs = pq4_preferred_qbs(nq);
+    pq4_pack_LUT_qbs(qbs, nsq, tls_unpacked.get(), tls_packed.get());
+    run_qbs_list_major(
+            qbs, nb, nsq, codes, tls_packed.get(), pq2x4_scale, block_stride, handler);
+}
+
+} // namespace
+
+template <>
+void pq4_scan_list_major_u16_ptrs_impl<THE_LEVEL_TO_DISPATCH>(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        const uint16_t* dbias,
+        int k,
+        uint16_t* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed) {
+    if (is_max) {
+        ListMajorU16Handler<true> handler{
+                nb,
+                0,
+                dbias,
+                k,
+                local_heap_dis,
+                local_heap_pos,
+                local_n_pushed};
+        run_ptrs_list_major(
+                nq, nb, nsq, codes, q_luts, pq2x4_scale, block_stride, handler);
+    } else {
+        ListMajorU16Handler<false> handler{
+                nb,
+                0,
+                dbias,
+                k,
+                local_heap_dis,
+                local_heap_pos,
+                local_n_pushed};
+        run_ptrs_list_major(
+                nq, nb, nsq, codes, q_luts, pq2x4_scale, block_stride, handler);
+    }
+}
+
+template <>
+void pq4_scan_list_major_rabitq1_l2_ptrs_impl<THE_LEVEL_TO_DISPATCH>(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        size_t packed_block_size,
+        size_t block_stride,
+        const float* one_a,
+        const float* bias,
+        const float* c34,
+        const float* qr_to_c,
+        int k,
+        float* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed) {
+    constexpr SIMDLevel eval_sl =
+            (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512 ||
+             THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512_SPR)
+            ? SIMDLevel::AVX512
+            : (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX2 ? SIMDLevel::AVX2
+                                                        : SIMDLevel::NONE);
+    ListMajorRaBitQ1L2Handler<eval_sl> handler{
+            nb,
+            0,
+            codes,
+            packed_block_size,
+            block_stride,
+            one_a,
+            bias,
+            c34,
+            qr_to_c,
+            k,
+            local_heap_dis,
+            local_heap_pos,
+            local_n_pushed};
+    run_ptrs_list_major(
+            nq, nb, nsq, codes, q_luts, 0, block_stride, handler);
+}
+
 } // namespace faiss

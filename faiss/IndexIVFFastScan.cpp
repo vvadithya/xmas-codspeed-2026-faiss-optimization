@@ -718,17 +718,13 @@ void IndexIVFFastScan::search_dispatch_implem(
 
 #pragma omp parallel if (use_omp) reduction(+ : ndis, nlist_visited)
         {
-            static thread_local AlignedTable<uint8_t> tls_lut;
-            tls_lut.keep_capacity = true;
-            tls_lut.resize(static_cast<size_t>(max_qbs_batch) * dim12);
-
             std::vector<uint16_t> local_h_dis(
                     static_cast<size_t>(max_qbs_batch) * k_sz);
             std::vector<uint32_t> local_h_pos(
                     static_cast<size_t>(max_qbs_batch) * k_sz);
             std::vector<uint32_t> local_n_pushed(max_qbs_batch);
             std::vector<int> q_map(max_qbs_batch);
-            std::vector<int> lut_entries(max_qbs_batch);
+            std::vector<const uint8_t*> q_luts(max_qbs_batch);
             std::vector<uint16_t> tmp_bias(has_biases ? max_qbs_batch : 0);
             std::vector<std::pair<uint16_t, idx_t>> resolved_hits(k_sz);
 
@@ -751,15 +747,16 @@ void IndexIVFFastScan::search_dispatch_implem(
                     const uint32_t p1 = std::min(
                             al.end, p0 + static_cast<uint32_t>(max_qbs_batch));
                     const int nc = static_cast<int>(p1 - p0);
-                    const int qbs_list = pq4_preferred_qbs(nc);
 
                     for (int lq = 0; lq < nc; ++lq) {
                         const ListQueryEntry& e = csr_entries[p0 + lq];
                         q_map[lq] = e.qno;
-                        const int ij = static_cast<int>(
+                        const size_t ij =
                                 static_cast<size_t>(e.qno) * nprobe_sz +
-                                static_cast<size_t>(e.rank));
-                        lut_entries[lq] = single_LUT ? e.qno : ij;
+                                static_cast<size_t>(e.rank);
+                        const size_t lut_idx =
+                                single_LUT ? static_cast<size_t>(e.qno) : ij;
+                        q_luts[lq] = dis_tables.get() + lut_idx * dim12;
                         if (has_biases) {
                             tmp_bias[lq] = biases[ij];
                         }
@@ -775,19 +772,12 @@ void IndexIVFFastScan::search_dispatch_implem(
                         local_n_pushed[lq] = 0;
                     }
 
-                    pq4_pack_LUT_qbs_q_map(
-                            qbs_list,
-                            static_cast<int>(M2),
-                            dis_tables.get(),
-                            lut_entries.data(),
-                            tls_lut.get());
-
-                    pq4_scan_list_major_u16(
-                            qbs_list,
+                    pq4_scan_list_major_u16_ptrs(
+                            nc,
                             ls,
                             static_cast<int>(M2),
                             codes_ptr,
-                            tls_lut.get(),
+                            q_luts.data(),
                             context.pq2x4_scale,
                             block_stride,
                             is_max,

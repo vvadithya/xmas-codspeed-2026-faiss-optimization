@@ -22,7 +22,6 @@
 #include <faiss/utils/Heap.h>
 #include <faiss/utils/distances.h>
 #include <faiss/utils/simd_impl/gemm_bf16_inl.h>
-#include <faiss/utils/simd_impl/gemm_vnni_inl.h>
 
 namespace faiss {
 
@@ -1322,18 +1321,18 @@ void knn_L2sqr_packed_core(
         return;
     }
 
-    // Single-threaded large-nx fast path (non-VNNI CPUs): tiled BLAS sgemm
+    // Single-threaded large-nx fast path (non-BF16 CPUs): tiled BLAS sgemm
     // (zero OMP spinlock clash when nt == 1) + single-pass SIMD top-k.
-    // On Zen 5 (AVX512_VNNI), skip BLAS FP32 sgemm and run 12x32 vpdpbusd
-    // below (128 MAC/cycle = 4x FP32 even at nt == 1!).
+    // On Zen 5 (AVX512_BF16), skip FP32 BLAS sgemm and run 12x32 vdpbf16ps
+    // below (128 FLOP/cycle = 2x FP32 with 1-pass vcvtne2ps2bf16 even at nt==1!).
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
-    const bool use_vnni_large =
-            x86_isa_caps::has_avx512_vnni() && d >= 64 && nx > 24;
+    const bool use_bf16_large =
+            x86_isa_caps::has_avx512_bf16() && d >= 32 && nx > 24;
 #else
-    const bool use_vnni_large = false;
+    const bool use_bf16_large = false;
 #endif
-    if (!use_vnni_large && nt == 1 && nx >= 64 && ny >= 64) {
+    if (!use_bf16_large && nt == 1 && nx >= 64 && ny >= 64) {
         static thread_local std::vector<float> s_xn;
         static thread_local std::vector<float> s_yn;
         static thread_local std::vector<float> s_ip;
@@ -1499,9 +1498,8 @@ void knn_L2sqr_packed_core(
     }
 
     // Small-nx regime (e.g., flat_l2_k10: nx=2..24, arbitrary ny):
-    // Keep n_tiles = ny/1024 (4 threads for ny=4096) to avoid OMP barrier
-    // overhead on sub-millisecond searches, with Zen 5 AVX512_VNNI 12x32 >
-    // BF16 > FP32.
+    // Zero-pack direct-stream kernel (no B-pack transpose, fused y_norm2,
+    // up to 32 DB-parallel threads for large ny).
     if (nx <= 24) {
         constexpr size_t kMaxStackTiles = 8;
         constexpr size_t kMaxStackK = 64;
@@ -1528,134 +1526,6 @@ void knn_L2sqr_packed_core(
 
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
-        if (x86_isa_caps::has_avx512_vnni() && d >= 64) {
-            const size_t k4 = (d + 3) >> 2;
-            alignas(64) gemm_vnni_detail::Int8QueryMeta qm[24];
-            static thread_local std::vector<uint32_t> s_qi8;
-            if (s_qi8.size() < 24 * k4 + 16) {
-                s_qi8.resize(24 * k4 + 16);
-            }
-            uint32_t* q_u32 = reinterpret_cast<uint32_t*>(
-                    (reinterpret_cast<uintptr_t>(s_qi8.data()) + 63) &
-                    ~uintptr_t(63));
-            for (size_t i = 0; i < nx; ++i) {
-                gemm_vnni_detail::quantize_f32_to_i8_avx512(
-                        x + i * d,
-                        d,
-                        k4,
-                        reinterpret_cast<int8_t*>(q_u32 + i * k4),
-                        qm[i]);
-            }
-
-#pragma omp parallel num_threads(static_cast<int>(n_tiles)) if (n_tiles > 1)
-            {
-                const size_t tid = static_cast<size_t>(omp_get_thread_num());
-                const size_t j_begin = tid * ny / n_tiles;
-                const size_t j_end = (tid + 1) * ny / n_tiles;
-
-                float* my_dis = (n_tiles == 1)
-                        ? vals
-                        : (tile_dis_ptr + tid * nx * tile_stride);
-                int64_t* my_ids = (n_tiles == 1)
-                        ? ids
-                        : (tile_ids_ptr + tid * nx * tile_stride);
-                const size_t my_stride = (n_tiles == 1) ? k : tile_stride;
-
-                for (size_t i = 0; i < nx; ++i) {
-                    heap_heapify<C>(
-                            k, my_dis + i * my_stride, my_ids + i * my_stride);
-                }
-
-                static thread_local std::vector<uint32_t> t_bpack;
-                static thread_local std::vector<uint32_t> t_tmp;
-                if (t_bpack.size() < k4 * 32 + 16) {
-                    t_bpack.resize(k4 * 32 + 16);
-                }
-                if (t_tmp.size() < 32 * k4) {
-                    t_tmp.resize(32 * k4);
-                }
-                uint32_t* b_panel = reinterpret_cast<uint32_t*>(
-                        (reinterpret_cast<uintptr_t>(t_bpack.data()) + 63) &
-                        ~uintptr_t(63));
-                alignas(64) float yn2_p[32], yn_p[32], sy_p[32], ey_p[32];
-                alignas(64) int32_t dot_out[12][32];
-
-                for (size_t j0 = j_begin; j0 < j_end; j0 += 32) {
-                    const size_t nr = std::min<size_t>(32, j_end - j0);
-                    gemm_vnni_detail::pack_b_panel_f32_to_u8_k4_avx512(
-                            y + j0 * d,
-                            d,
-                            k4,
-                            nr,
-                            b_panel,
-                            y_norm2 ? (y_norm2 + j0) : nullptr,
-                            yn2_p,
-                            yn_p,
-                            sy_p,
-                            ey_p,
-                            t_tmp.data());
-
-                    for (size_t q0 = 0; q0 < nx; q0 += 12) {
-                        const size_t m_cnt = std::min<size_t>(12, nx - q0);
-                        const uint32_t* qs[12];
-                        for (size_t u = 0; u < m_cnt; ++u) {
-                            qs[u] = q_u32 + (q0 + u) * k4;
-                        }
-                        for (size_t u = m_cnt; u < 12; ++u) {
-                            qs[u] = qs[0];
-                        }
-                        gemm_vnni_detail::micro_12x32_vnni_avx512(
-                                qs, b_panel, k4, dot_out);
-                        for (size_t u = 0; u < m_cnt; ++u) {
-                            const size_t i = q0 + u;
-                            gemm_vnni_detail::filter_panel_knn_vnni_avx512(
-                                    x + i * d,
-                                    y,
-                                    yn2_p,
-                                    yn_p,
-                                    sy_p,
-                                    ey_p,
-                                    dot_out[u],
-                                    d,
-                                    j0,
-                                    nr,
-                                    k,
-                                    qm[i],
-                                    eps_margin,
-                                    my_dis + i * my_stride,
-                                    my_ids + i * my_stride);
-                        }
-                    }
-                }
-                if (n_tiles == 1) {
-                    for (size_t i = 0; i < nx; ++i) {
-                        heap_reorder<C>(k, vals + i * k, ids + i * k);
-                    }
-                }
-            }
-
-            if (n_tiles > 1) {
-                for (size_t i = 0; i < nx; ++i) {
-                    float* out_d = vals + i * k;
-                    int64_t* out_i = ids + i * k;
-                    heap_heapify<C>(k, out_d, out_i);
-                    for (size_t t = 0; t < n_tiles; ++t) {
-                        const float* td =
-                                tile_dis_ptr + (t * nx + i) * tile_stride;
-                        const int64_t* ti =
-                                tile_ids_ptr + (t * nx + i) * tile_stride;
-                        for (size_t r = 0; r < k; ++r) {
-                            if (ti[r] >= 0 && td[r] < out_d[0]) {
-                                maxheap_replace_top(
-                                        k, out_d, out_i, td[r], ti[r]);
-                            }
-                        }
-                    }
-                    heap_reorder<C>(k, out_d, out_i);
-                }
-            }
-            return;
-        }
         if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
             const size_t k2 = (d + 1) >> 1;
             const size_t k2_pad = (k2 + 15) & ~size_t(15);
@@ -1990,185 +1860,6 @@ void knn_L2sqr_packed_core(
 
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
-    // Zen 5 AVX512_VNNI large-nx regime (coarse_q 1000x1024 on ALL 8 IVF
-    // benchmarks, plus general IndexFlatL2 at BOTH nt==1 and nt>1!):
-    // 12x32 vpdpbusd runs at 128 MACs/cycle (2x BF16, 4x FP32) with 384 KB
-    // L2-resident B-pack for ny=1024 and exact Cauchy-Schwarz + FP32 rescore.
-    if (x86_isa_caps::has_avx512_vnni() && d >= 64) {
-        const size_t k4 = (d + 3) >> 2;
-        const size_t kYBlk = (ny <= 4096)
-                ? ny
-                : std::max<size_t>(
-                          256,
-                          ((1536ULL * 1024) / std::max<size_t>(k4 * 4, 1)) &
-                                  ~size_t(31));
-        const size_t max_panels = (kYBlk + 31) >> 5;
-
-        static thread_local std::vector<uint32_t> s_bpack_vnni;
-        static thread_local std::vector<uint32_t> s_qpack_vnni;
-        const size_t b_u32 = max_panels * k4 * 32 + 16;
-        const size_t q_u32 = nx * k4 + 16;
-        if (s_bpack_vnni.size() < b_u32) {
-            s_bpack_vnni.resize(b_u32);
-        }
-        if (s_qpack_vnni.size() < q_u32) {
-            s_qpack_vnni.resize(q_u32);
-        }
-        uint32_t* b_base = reinterpret_cast<uint32_t*>(
-                (reinterpret_cast<uintptr_t>(s_bpack_vnni.data()) + 63) &
-                ~uintptr_t(63));
-        uint32_t* q_base = reinterpret_cast<uint32_t*>(
-                (reinterpret_cast<uintptr_t>(s_qpack_vnni.data()) + 63) &
-                ~uintptr_t(63));
-
-        std::vector<gemm_vnni_detail::Int8QueryMeta> qmeta(nx);
-        std::vector<float> yn2_blk(kYBlk);
-        std::vector<float> yn_blk(kYBlk);
-        std::vector<float> sy_blk(kYBlk);
-        std::vector<float> ey_blk(kYBlk);
-
-        const size_t n_mrgroups = (nx + 11) / 12;
-        const size_t groups_per_blk = std::clamp<size_t>(
-                n_mrgroups / std::max<size_t>(nt * 2, 1), 1, 4);
-        const size_t kQBlk = groups_per_blk * 12;
-        const size_t n_qblks = (nx + kQBlk - 1) / kQBlk;
-        const size_t use_nt = std::min(nt, std::max(n_qblks, size_t(1)));
-        const bool multi_ytile = (kYBlk < ny);
-
-#pragma omp parallel num_threads(static_cast<int>(use_nt)) if (use_nt > 1)
-        {
-#pragma omp for schedule(static) nowait
-            for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
-                gemm_vnni_detail::quantize_f32_to_i8_avx512(
-                        x + static_cast<size_t>(i) * d,
-                        d,
-                        k4,
-                        reinterpret_cast<int8_t*>(
-                                q_base + static_cast<size_t>(i) * k4),
-                        qmeta[static_cast<size_t>(i)]);
-            }
-            if (multi_ytile) {
-#pragma omp for schedule(static)
-                for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
-                    heap_heapify<C>(
-                            k,
-                            vals + static_cast<size_t>(i) * k,
-                            ids + static_cast<size_t>(i) * k);
-                }
-            }
-
-            std::vector<uint32_t> tmp_rows(32 * k4);
-            alignas(64) int32_t dot_out[12][32];
-            std::vector<float> loc_d(kQBlk * k);
-            std::vector<int64_t> loc_i(kQBlk * k);
-
-            for (size_t yb0 = 0; yb0 < ny; yb0 += kYBlk) {
-                const size_t yb1 = std::min(ny, yb0 + kYBlk);
-                const size_t blk_ny = yb1 - yb0;
-                const size_t blk_panels = (blk_ny + 31) >> 5;
-
-#pragma omp for schedule(static)
-                for (int64_t p = 0; p < static_cast<int64_t>(blk_panels); ++p) {
-                    const size_t local_j0 = static_cast<size_t>(p) * 32;
-                    const size_t nr = std::min<size_t>(32, blk_ny - local_j0);
-                    gemm_vnni_detail::pack_b_panel_f32_to_u8_k4_avx512(
-                            y + (yb0 + local_j0) * d,
-                            d,
-                            k4,
-                            nr,
-                            b_base + static_cast<size_t>(p) * k4 * 32,
-                            y_norm2 ? (y_norm2 + yb0 + local_j0) : nullptr,
-                            yn2_blk.data() + local_j0,
-                            yn_blk.data() + local_j0,
-                            sy_blk.data() + local_j0,
-                            ey_blk.data() + local_j0,
-                            tmp_rows.data());
-                }
-
-#pragma omp for schedule(static)
-                for (int64_t qb = 0; qb < static_cast<int64_t>(n_qblks); ++qb) {
-                    const size_t q_start = static_cast<size_t>(qb) * kQBlk;
-                    const size_t q_cnt = std::min(kQBlk, nx - q_start);
-                    if (multi_ytile) {
-                        std::memcpy(
-                                loc_d.data(),
-                                vals + q_start * k,
-                                sizeof(float) * q_cnt * k);
-                        std::memcpy(
-                                loc_i.data(),
-                                ids + q_start * k,
-                                sizeof(int64_t) * q_cnt * k);
-                    } else {
-                        for (size_t q = 0; q < q_cnt; ++q) {
-                            heap_heapify<C>(
-                                    k,
-                                    loc_d.data() + q * k,
-                                    loc_i.data() + q * k);
-                        }
-                    }
-
-                    for (size_t p = 0; p < blk_panels; ++p) {
-                        const size_t local_j0 = p * 32;
-                        const size_t j0 = yb0 + local_j0;
-                        const size_t nr = std::min<size_t>(32, blk_ny - local_j0);
-                        const uint32_t* b_panel = b_base + p * k4 * 32;
-
-                        for (size_t q_off = 0; q_off < q_cnt; q_off += 12) {
-                            const size_t m_cnt =
-                                    std::min<size_t>(12, q_cnt - q_off);
-                            const uint32_t* qs[12];
-                            for (size_t u = 0; u < m_cnt; ++u) {
-                                qs[u] = q_base + (q_start + q_off + u) * k4;
-                            }
-                            for (size_t u = m_cnt; u < 12; ++u) {
-                                qs[u] = qs[0];
-                            }
-                            gemm_vnni_detail::micro_12x32_vnni_avx512(
-                                    qs, b_panel, k4, dot_out);
-                            for (size_t u = 0; u < m_cnt; ++u) {
-                                const size_t lq = q_off + u;
-                                gemm_vnni_detail::filter_panel_knn_vnni_avx512(
-                                        x + (q_start + lq) * d,
-                                        y,
-                                        yn2_blk.data() + local_j0,
-                                        yn_blk.data() + local_j0,
-                                        sy_blk.data() + local_j0,
-                                        ey_blk.data() + local_j0,
-                                        dot_out[u],
-                                        d,
-                                        j0,
-                                        nr,
-                                        k,
-                                        qmeta[q_start + lq],
-                                        eps_margin,
-                                        loc_d.data() + lq * k,
-                                        loc_i.data() + lq * k);
-                            }
-                        }
-                    }
-
-                    if (yb1 == ny) {
-                        for (size_t q = 0; q < q_cnt; ++q) {
-                            heap_reorder<C>(
-                                    k,
-                                    loc_d.data() + q * k,
-                                    loc_i.data() + q * k);
-                        }
-                    }
-                    std::memcpy(
-                            vals + q_start * k,
-                            loc_d.data(),
-                            sizeof(float) * q_cnt * k);
-                    std::memcpy(
-                            ids + q_start * k,
-                            loc_i.data(),
-                            sizeof(int64_t) * q_cnt * k);
-                }
-            }
-        }
-        return;
-    }
-
     // Zen 5 / SPR AVX512_BF16 large-nx regime (e.g., coarse_q 1000 x 1024 OR
     // arbitrary IndexFlatL2 ny = 10k..1M):
     // L3-tiled kYBlk (<= 1.5 MB BF16 B-pack; single tile when ny <= 4096),
@@ -2524,104 +2215,6 @@ size_t ivf_flat_scan_packed_l2_core(
 
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
-    if (x86_isa_caps::has_avx512_vnni() && d >= 64 && nq >= 4) {
-        const size_t k4 = (d + 3) >> 2;
-        static thread_local std::vector<uint32_t> s_bpack_v;
-        static thread_local std::vector<uint32_t> s_tmp_v;
-        static thread_local std::vector<uint32_t> s_qpack_v;
-        static thread_local std::vector<gemm_vnni_detail::Int8QueryMeta> s_qm_v;
-        static thread_local std::vector<float> s_lthr_v;
-        static thread_local std::vector<uint8_t> s_hbuilt_v;
-
-        if (s_qm_v.size() < nq) {
-            s_qm_v.resize(nq);
-            s_lthr_v.resize(nq);
-            s_hbuilt_v.resize(nq);
-        }
-        if (s_qpack_v.size() < nq * k4 + 16) {
-            s_qpack_v.resize(nq * k4 + 16);
-        }
-        if (s_bpack_v.size() < k4 * 32 + 16) {
-            s_bpack_v.resize(k4 * 32 + 16);
-        }
-        if (s_tmp_v.size() < 32 * k4) {
-            s_tmp_v.resize(32 * k4);
-        }
-        uint32_t* q_base = reinterpret_cast<uint32_t*>(
-                (reinterpret_cast<uintptr_t>(s_qpack_v.data()) + 63) &
-                ~uintptr_t(63));
-        uint32_t* b_panel = reinterpret_cast<uint32_t*>(
-                (reinterpret_cast<uintptr_t>(s_bpack_v.data()) + 63) &
-                ~uintptr_t(63));
-
-        for (size_t q = 0; q < nq; ++q) {
-            gemm_vnni_detail::quantize_f32_to_i8_avx512(
-                    queries[q],
-                    d,
-                    k4,
-                    reinterpret_cast<int8_t*>(q_base + q * k4),
-                    s_qm_v[q]);
-            s_lthr_v[q] = hits[q].threshold;
-            s_hbuilt_v[q] = 0;
-        }
-
-        const size_t npanels = (list_size + 31) >> 5;
-        alignas(64) float yn2_p[32], yn_p[32], sy_p[32], ey_p[32];
-        alignas(64) int32_t dot_out[12][32];
-
-        for (size_t p = 0; p < npanels; ++p) {
-            const size_t j0 = p * 32;
-            const size_t nr = std::min<size_t>(32, list_size - j0);
-            gemm_vnni_detail::pack_b_panel_f32_to_u8_k4_avx512(
-                    y + j0 * d,
-                    d,
-                    k4,
-                    nr,
-                    b_panel,
-                    nullptr,
-                    yn2_p,
-                    yn_p,
-                    sy_p,
-                    ey_p,
-                    s_tmp_v.data());
-
-            for (size_t qi = 0; qi < nq; qi += 12) {
-                const size_t m_cnt = std::min<size_t>(12, nq - qi);
-                const uint32_t* qs[12];
-                for (size_t u = 0; u < m_cnt; ++u) {
-                    qs[u] = q_base + (qi + u) * k4;
-                }
-                for (size_t u = m_cnt; u < 12; ++u) {
-                    qs[u] = qs[0];
-                }
-                gemm_vnni_detail::micro_12x32_vnni_avx512(
-                        qs, b_panel, k4, dot_out);
-                for (size_t u = 0; u < m_cnt; ++u) {
-                    const size_t q = qi + u;
-                    bool hb = (s_hbuilt_v[q] != 0);
-                    gemm_vnni_detail::filter_panel_ivf_vnni_avx512(
-                            queries[q],
-                            y,
-                            ids,
-                            yn2_p,
-                            yn_p,
-                            sy_p,
-                            ey_p,
-                            dot_out[u],
-                            d,
-                            j0,
-                            nr,
-                            s_qm_v[q],
-                            eps_margin,
-                            hits[q],
-                            hb,
-                            s_lthr_v[q]);
-                    s_hbuilt_v[q] = hb ? 1 : 0;
-                }
-            }
-        }
-        return nq * list_size;
-    }
     if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
         const size_t k2 = (d + 1) >> 1;
         const float bf16_margin = 0.0082f + eps_margin;

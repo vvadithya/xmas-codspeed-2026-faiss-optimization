@@ -528,6 +528,62 @@ void kernel_accumulate_block_avx512_64b(
         res.handle(q_offset + static_cast<size_t>(q), 0, dis0, dis1);
     }
 }
+
+// Zero-pack Zen 5 AVX-512 64B single-load kernel: reads directly from each
+// query's unpacked nsq*16 LUT via q_luts[q] + sq*16 (eliminating ALL LUT
+// repacking — 4 consecutive subquantizers are already contiguous in 64 bytes!).
+template <int NQ, class ResultHandler>
+void kernel_accumulate_block_avx512_64b_ptrs(
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        size_t q_offset,
+        ResultHandler& res) {
+    using simd32uint16 = simd32uint16_tpl<SIMDLevel::AVX512>;
+    using simd64uint8 = simd64uint8_tpl<SIMDLevel::AVX512>;
+    using simd16uint16 = simd16uint16_tpl<SIMDLevel::AVX2>;
+
+    static_assert(NQ >= 1 && NQ <= 6, "NQ must be in 1..6");
+    simd32uint16 accu[NQ][4];
+    const uint8_t* lp[NQ];
+    for (int q = 0; q < NQ; q++) {
+        accu[q][0].clear();
+        accu[q][1].clear();
+        accu[q][2].clear();
+        accu[q][3].clear();
+        lp[q] = q_luts[q];
+    }
+
+    const simd64uint8 mask(0xf);
+    const size_t total_bytes = static_cast<size_t>(nsq) * 16;
+    for (size_t off = 0; off < total_bytes; off += 64) {
+        simd64uint8 c(codes);
+        codes += 64;
+
+        simd64uint8 clo = c & mask;
+        simd64uint8 chi = simd64uint8(simd32uint16(c) >> 4) & mask;
+
+        for (int q = 0; q < NQ; q++) {
+            simd64uint8 lut(lp[q] + off);
+
+            simd64uint8 res0 = lut.lookup_4_lanes(clo);
+            simd64uint8 res1 = lut.lookup_4_lanes(chi);
+
+            accu[q][0] += simd32uint16(res0);
+            accu[q][1] += simd32uint16(res0) >> 8;
+            accu[q][2] += simd32uint16(res1);
+            accu[q][3] += simd32uint16(res1) >> 8;
+        }
+    }
+
+    for (int q = 0; q < NQ; q++) {
+        accu[q][0] -= accu[q][1] << 8;
+        simd16uint16 dis0 = combine4x2(accu[q][0], accu[q][1]);
+        accu[q][2] -= accu[q][3] << 8;
+        simd16uint16 dis1 = combine4x2(accu[q][2], accu[q][3]);
+        res.handle(q_offset + static_cast<size_t>(q), 0, dis0, dis1);
+    }
+}
 FAISS_PRAGMA_IMPRECISE_FUNCTION_END
 
 } // namespace faiss
