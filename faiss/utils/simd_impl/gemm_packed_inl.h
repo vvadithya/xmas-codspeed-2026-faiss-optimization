@@ -1321,17 +1321,9 @@ void knn_L2sqr_packed_core(
         return;
     }
 
-    // Single-threaded large-nx fast path (non-BF16): tiled BLAS sgemm +
-    // single-pass SIMD top-k extraction + exact top-k rescore.
-    // On Zen 5 / SPR AVX512_BF16, skip FP32 sgemm so the 2x faster BF16 12x32
-    // micro-GEMM runs even when nt == 1.
-#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
-        (defined(__x86_64__) || defined(_M_X64))
-    const bool use_bf16_st = x86_isa_caps::has_avx512_bf16() && d >= 32;
-#else
-    const bool use_bf16_st = false;
-#endif
-    if (nt == 1 && !use_bf16_st && nx >= 64 && ny >= 64) {
+    // Single-threaded large-nx fast path: tiled BLAS sgemm (zero OMP spinlock
+    // clash when nt == 1) + single-pass SIMD top-k extraction + exact rescore.
+    if (nt == 1 && nx >= 64 && ny >= 64) {
         static thread_local std::vector<float> s_xn;
         static thread_local std::vector<float> s_yn;
         static thread_local std::vector<float> s_ip;
@@ -2478,14 +2470,8 @@ void knn_inner_product_packed_core(
         return;
     }
 
-    // Single-threaded large-nx fast path (non-BF16): tiled BLAS sgemm + SIMD minheap.
-#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
-        (defined(__x86_64__) || defined(_M_X64))
-    const bool use_bf16_st = x86_isa_caps::has_avx512_bf16() && d >= 32;
-#else
-    const bool use_bf16_st = false;
-#endif
-    if (nt == 1 && !use_bf16_st && nx >= 64 && ny >= 64) {
+    // Single-threaded large-nx fast path: tiled BLAS sgemm + SIMD minheap.
+    if (nt == 1 && nx >= 64 && ny >= 64) {
         static thread_local std::vector<float> s_ip;
         const size_t bx = std::min<size_t>(nx, 256);
         const size_t by = std::min<size_t>(ny, 4096);

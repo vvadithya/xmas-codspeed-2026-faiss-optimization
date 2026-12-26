@@ -512,6 +512,132 @@ void run_qbs_list_major(
             pq4_accumulate_loop_qbs_fixed_scaler_512(
                     qbs, nb, nsq, codes, LUT, handler, scaler, block_stride);
         } else {
+#if FAISS_SIMD_TU(AVX512)
+            // Zen 5 NQ<=6 64B single-load path: repack LUT chunks into 64B
+            // (4-SQ) contiguous blocks per query in L1D, then scan up to 6
+            // queries per pass (2x fewer codes reads + 3x fewer LUT load uops).
+            if ((nsq & 3) == 0 && nb >= 64) {
+                int chunks[8];
+                int nchunks = 0;
+                int nq_tot = 0;
+                int qi = qbs;
+                while (qi && nchunks < 8) {
+                    int c = qi & 15;
+                    qi >>= 4;
+                    chunks[nchunks++] = c;
+                    nq_tot += c;
+                }
+                if (qi == 0 && nq_tot >= 2 && nq_tot <= 12) {
+                    const int nsq4 = nsq >> 2;
+                    static thread_local std::vector<uint8_t> tls_lut64;
+                    const size_t need =
+                            static_cast<size_t>(nq_tot) * nsq * 16 + 64;
+                    if (tls_lut64.size() < need) {
+                        tls_lut64.resize(need);
+                    }
+                    uint8_t* lut64_base = reinterpret_cast<uint8_t*>(
+                            (reinterpret_cast<uintptr_t>(tls_lut64.data()) +
+                             63) &
+                            ~uintptr_t(63));
+
+                    // Build per-query pointers into the 32B-packed input LUT.
+                    const uint8_t* q_chunk_base[12];
+                    int q_chunk_nq[12];
+                    int q_in_chunk[12];
+                    int q_cur = 0;
+                    const uint8_t* lut_ptr = LUT;
+                    for (int ci = 0; ci < nchunks; ++ci) {
+                        const int nc = chunks[ci];
+                        for (int u = 0; u < nc; ++u) {
+                            q_chunk_base[q_cur] = lut_ptr;
+                            q_chunk_nq[q_cur] = nc;
+                            q_in_chunk[q_cur] = u;
+                            q_cur++;
+                        }
+                        lut_ptr += static_cast<size_t>(nc) * nsq * 16;
+                    }
+
+                    const int g0 = std::min(6, nq_tot);
+                    const int g1 = nq_tot - g0;
+                    auto pack_group = [&](int q_start, int g, uint8_t* dst) {
+                        for (int s4 = 0; s4 < nsq4; ++s4) {
+                            const size_t s2_a = static_cast<size_t>(s4) * 2;
+                            const size_t s2_b = s2_a + 1;
+                            uint8_t* d_grp =
+                                    dst + static_cast<size_t>(s4) * g * 64;
+                            for (int u = 0; u < g; ++u) {
+                                const int qid = q_start + u;
+                                const uint8_t* cb = q_chunk_base[qid];
+                                const size_t stride32 =
+                                        static_cast<size_t>(q_chunk_nq[qid]) *
+                                        32;
+                                const size_t qoff32 =
+                                        static_cast<size_t>(q_in_chunk[qid]) *
+                                        32;
+                                memcpy(d_grp + u * 64,
+                                       cb + s2_a * stride32 + qoff32,
+                                       32);
+                                memcpy(d_grp + u * 64 + 32,
+                                       cb + s2_b * stride32 + qoff32,
+                                       32);
+                            }
+                        }
+                    };
+
+                    uint8_t* lut64_0 = lut64_base;
+                    uint8_t* lut64_1 =
+                            lut64_base + static_cast<size_t>(g0) * nsq * 16;
+                    pack_group(0, g0, lut64_0);
+                    if (g1 > 0) {
+                        pack_group(g0, g1, lut64_1);
+                    }
+
+                    auto dispatch_64b = [&](int g,
+                                            const uint8_t* block_codes,
+                                            const uint8_t* lut_g,
+                                            size_t q_off) {
+                        switch (g) {
+                            case 1:
+                                kernel_accumulate_block_avx512_64b<1>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 2:
+                                kernel_accumulate_block_avx512_64b<2>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 3:
+                                kernel_accumulate_block_avx512_64b<3>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 4:
+                                kernel_accumulate_block_avx512_64b<4>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 5:
+                                kernel_accumulate_block_avx512_64b<5>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 6:
+                                kernel_accumulate_block_avx512_64b<6>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                        }
+                    };
+
+                    const uint8_t* c_ptr = codes;
+                    for (size_t j0 = 0; j0 < nb; j0 += 32) {
+                        handler.set_block_origin(0, j0);
+                        dispatch_64b(g0, c_ptr, lut64_0, 0);
+                        if (g1 > 0) {
+                            dispatch_64b(
+                                    g1, c_ptr, lut64_1, static_cast<size_t>(g0));
+                        }
+                        c_ptr += block_stride;
+                    }
+                    return;
+                }
+            }
+#endif
             DummyScaler<THE_LEVEL_TO_DISPATCH> dummy;
             pq4_accumulate_loop_qbs_fixed_scaler_512(
                     qbs, nb, nsq, codes, LUT, handler, dummy, block_stride);

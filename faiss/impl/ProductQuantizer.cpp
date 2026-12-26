@@ -749,6 +749,238 @@ void pq_knn_search_with_tables(
     int64_t nx_signed = nx;
     size_t ksub = pq.ksub, M = pq.M;
 
+    if (nx == 0) {
+        return;
+    }
+
+    // Fast transposed W-wide SIMD + DB-parallel path for 8-bit PQ (L2 & IP).
+    if (nbits == 8 && ksub == 256 && M >= 4 && ncodes > 0) {
+        constexpr bool max_heap = std::is_same_v<C, CMax<float, int64_t>>;
+        const size_t nt =
+                static_cast<size_t>(std::max(1, omp_get_max_threads()));
+
+        bool handled = false;
+        with_simd_level([&]<SIMDLevel SL>() {
+            constexpr size_t W = pq_code_distance::pq_group_width<SL>();
+            if constexpr (W >= 8) {
+                if (nx >= 4 && M * ksub * W * sizeof(float) <= (4ULL << 20)) {
+                    const size_t n_groups = (nx + W - 1) / W;
+                    const size_t min_codes_per_tile = 2048;
+                    const size_t dtiles =
+                            (nt > 1 && n_groups < nt && ncodes >= 4096)
+                            ? std::min<size_t>(
+                                      (nt + n_groups - 1) / n_groups,
+                                      std::max<size_t>(
+                                              1, ncodes / min_codes_per_tile))
+                            : size_t(1);
+
+                    if (dtiles == 1) {
+#pragma omp parallel if (nt > 1 && n_groups > 1)
+                        {
+                            std::vector<float> T_buf(M * ksub * W + 16);
+                            float* T_lut = reinterpret_cast<float*>(
+                                    (reinterpret_cast<uintptr_t>(T_buf.data()) +
+                                     63) &
+                                    ~uintptr_t(63));
+                            float* hd_ptrs[W];
+                            int64_t* hi_ptrs[W];
+
+#pragma omp for schedule(dynamic, 1)
+                            for (int64_t g = 0;
+                                 g < static_cast<int64_t>(n_groups);
+                                 ++g) {
+                                const size_t q0 = static_cast<size_t>(g) * W;
+                                const size_t nq_g = std::min(W, nx - q0);
+                                for (size_t u = 0; u < nq_g; ++u) {
+                                    hd_ptrs[u] = res->val + (q0 + u) * k;
+                                    hi_ptrs[u] = res->ids + (q0 + u) * k;
+                                    if (init_finalize_heap) {
+                                        heap_heapify<C>(
+                                                k, hd_ptrs[u], hi_ptrs[u]);
+                                    }
+                                }
+                                // Transpose dis_tables[q0..q0+nq_g-1][M][256] -> T[M][256][W]
+                                for (size_t m = 0; m < M; ++m) {
+                                    float* Tm = T_lut + m * ksub * W;
+                                    for (size_t u = 0; u < nq_g; ++u) {
+                                        const float* src = dis_tables +
+                                                (q0 + u) * M * ksub + m * ksub;
+                                        for (size_t c = 0; c < ksub; ++c) {
+                                            Tm[c * W + u] = src[c];
+                                        }
+                                    }
+                                }
+                                pq_code_distance::pq_scan_8bit_group_flat_impl<SL>(
+                                        M,
+                                        T_lut,
+                                        nq_g,
+                                        codes,
+                                        ncodes,
+                                        0,
+                                        k,
+                                        hd_ptrs,
+                                        hi_ptrs,
+                                        max_heap);
+                                if (init_finalize_heap) {
+                                    for (size_t u = 0; u < nq_g; ++u) {
+                                        heap_reorder<C>(
+                                                k, hd_ptrs[u], hi_ptrs[u]);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Pre-transpose T_lut per group, then parallelize across (group, dtile)
+                        std::vector<std::vector<float>> T_storage(n_groups);
+                        std::vector<float*> T_ptrs(n_groups);
+                        for (size_t g = 0; g < n_groups; ++g) {
+                            const size_t q0 = g * W;
+                            const size_t nq_g = std::min(W, nx - q0);
+                            T_storage[g].resize(M * ksub * W + 16);
+                            float* T_lut = reinterpret_cast<float*>(
+                                    (reinterpret_cast<uintptr_t>(
+                                             T_storage[g].data()) +
+                                     63) &
+                                    ~uintptr_t(63));
+                            T_ptrs[g] = T_lut;
+                            for (size_t m = 0; m < M; ++m) {
+                                float* Tm = T_lut + m * ksub * W;
+                                for (size_t u = 0; u < nq_g; ++u) {
+                                    const float* src = dis_tables +
+                                            (q0 + u) * M * ksub + m * ksub;
+                                    for (size_t c = 0; c < ksub; ++c) {
+                                        Tm[c * W + u] = src[c];
+                                    }
+                                }
+                            }
+                        }
+
+                        std::vector<float> t_dis(dtiles * nx * k);
+                        std::vector<int64_t> t_ids(dtiles * nx * k);
+                        const size_t n_tasks = n_groups * dtiles;
+
+#pragma omp parallel for schedule(static) num_threads(std::min<int>(static_cast<int>(nt), static_cast<int>(n_tasks)))
+                        for (int64_t tid = 0;
+                             tid < static_cast<int64_t>(n_tasks);
+                             ++tid) {
+                            const size_t g = static_cast<size_t>(tid) / dtiles;
+                            const size_t dt = static_cast<size_t>(tid) % dtiles;
+                            const size_t q0 = g * W;
+                            const size_t nq_g = std::min(W, nx - q0);
+                            const size_t j0 = dt * ncodes / dtiles;
+                            const size_t j1 = (dt + 1) * ncodes / dtiles;
+                            float* hd_ptrs[W];
+                            int64_t* hi_ptrs[W];
+                            for (size_t u = 0; u < nq_g; ++u) {
+                                hd_ptrs[u] = t_dis.data() +
+                                        (dt * nx + q0 + u) * k;
+                                hi_ptrs[u] = t_ids.data() +
+                                        (dt * nx + q0 + u) * k;
+                                heap_heapify<C>(k, hd_ptrs[u], hi_ptrs[u]);
+                            }
+                            if (j1 > j0) {
+                                pq_code_distance::pq_scan_8bit_group_flat_impl<SL>(
+                                        M,
+                                        T_ptrs[g],
+                                        nq_g,
+                                        codes + j0 * M,
+                                        j1 - j0,
+                                        static_cast<int64_t>(j0),
+                                        k,
+                                        hd_ptrs,
+                                        hi_ptrs,
+                                        max_heap);
+                            }
+                        }
+
+                        for (size_t q = 0; q < nx; ++q) {
+                            float* out_d = res->val + q * k;
+                            int64_t* out_i = res->ids + q * k;
+                            if (init_finalize_heap) {
+                                heap_heapify<C>(k, out_d, out_i);
+                            }
+                            for (size_t dt = 0; dt < dtiles; ++dt) {
+                                const float* td =
+                                        t_dis.data() + (dt * nx + q) * k;
+                                const int64_t* ti =
+                                        t_ids.data() + (dt * nx + q) * k;
+                                for (size_t r = 0; r < k; ++r) {
+                                    if (ti[r] >= 0 && C::cmp(out_d[0], td[r])) {
+                                        heap_replace_top<C>(
+                                                k, out_d, out_i, td[r], ti[r]);
+                                    }
+                                }
+                            }
+                            if (init_finalize_heap) {
+                                heap_reorder<C>(k, out_d, out_i);
+                            }
+                        }
+                    }
+                    handled = true;
+                }
+            }
+        });
+        if (handled) {
+            return;
+        }
+
+        // Single/tiny query DB-parallel path (nx = 1..3, ncodes >= 4096)
+        if (nt > 1 && nx < nt && ncodes >= 4096 && nx * k <= (1ULL << 16)) {
+            const size_t dtiles = std::min<size_t>(
+                    nt, std::max<size_t>(1, ncodes / 2048));
+            std::vector<float> t_dis(dtiles * nx * k);
+            std::vector<int64_t> t_ids(dtiles * nx * k);
+#pragma omp parallel for schedule(static) num_threads(static_cast<int>(dtiles))
+            for (int64_t dt = 0; dt < static_cast<int64_t>(dtiles); ++dt) {
+                const size_t j0 = static_cast<size_t>(dt) * ncodes / dtiles;
+                const size_t j1 = static_cast<size_t>(dt + 1) * ncodes / dtiles;
+                for (size_t i = 0; i < nx; ++i) {
+                    float* hd = t_dis.data() +
+                            (static_cast<size_t>(dt) * nx + i) * k;
+                    int64_t* hi = t_ids.data() +
+                            (static_cast<size_t>(dt) * nx + i) * k;
+                    heap_heapify<C>(k, hd, hi);
+                    if (j1 > j0) {
+                        pq_code_distance::pq_scan_8bit(
+                                M,
+                                dis_tables + i * ksub * M,
+                                codes + j0 * M,
+                                j1 - j0,
+                                k,
+                                hd,
+                                hi,
+                                max_heap);
+                        for (size_t r = 0; r < k; ++r) {
+                            if (hi[r] >= 0) {
+                                hi[r] += static_cast<int64_t>(j0);
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t i = 0; i < nx; ++i) {
+                float* out_d = res->val + i * k;
+                int64_t* out_i = res->ids + i * k;
+                if (init_finalize_heap) {
+                    heap_heapify<C>(k, out_d, out_i);
+                }
+                for (size_t dt = 0; dt < dtiles; ++dt) {
+                    const float* td = t_dis.data() + (dt * nx + i) * k;
+                    const int64_t* ti = t_ids.data() + (dt * nx + i) * k;
+                    for (size_t r = 0; r < k; ++r) {
+                        if (ti[r] >= 0 && C::cmp(out_d[0], td[r])) {
+                            heap_replace_top<C>(k, out_d, out_i, td[r], ti[r]);
+                        }
+                    }
+                }
+                if (init_finalize_heap) {
+                    heap_reorder<C>(k, out_d, out_i);
+                }
+            }
+            return;
+        }
+    }
+
 #pragma omp parallel for if (nx > 1)
     for (int64_t i = 0; i < nx_signed; i++) {
         /* query preparation for asymmetric search: compute look-up tables */

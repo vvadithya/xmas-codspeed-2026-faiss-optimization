@@ -457,6 +457,22 @@ size_t pq_scan_8bit_group_with_bias_impl(
         float* const* heap_dis_ptrs,
         int64_t* const* heap_ids_ptrs);
 
+/// Transposed W-wide SIMD flat 8-bit PQ scan (W=16 on AVX-512, W=8 on AVX2)
+/// for nq_g <= W queries sharing the same code array (supports both L2
+/// max_heap=true and IP max_heap=false, plus id_offset for DB tiling).
+template <SIMDLevel SL>
+void pq_scan_8bit_group_flat_impl(
+        size_t M,
+        const float* T_lut,
+        size_t nq_g,
+        const uint8_t* codes,
+        size_t ncodes,
+        int64_t id_offset,
+        size_t k,
+        float* const* heap_dis_ptrs,
+        int64_t* const* heap_ids_ptrs,
+        bool max_heap);
+
 /// Scan all ncodes 8-bit PQ codes, dispatching to the best SIMD level.
 /// max_heap=true for L2 (CMax), false for IP (CMin).
 FAISS_API void pq_scan_8bit(

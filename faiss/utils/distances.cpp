@@ -1030,8 +1030,7 @@ void knn_inner_product(
     }
 
     if (!sel && nx >= 1 && ny >= 256 && k > 0 && d >= 32 &&
-        (x86_isa_caps::has_avx512_bf16() || !should_use_blas(nx, ny, d) ||
-         ny <= 4096 || nx <= 24)) {
+        (!should_use_blas(nx, ny, d) || ny <= 4096 || nx <= 24)) {
         bool dispatched_packed = false;
         with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_L2_4X4>(
                 [&]<SIMDLevel SL>() {
@@ -1473,7 +1472,7 @@ void knn_L2sqr(
     }
 
     if (!sel && nx >= 1 && ny >= 256 && k > 0 &&
-        (x86_isa_caps::has_avx512_bf16() || !should_use_blas(nx, ny, d) ||
+        (!should_use_blas(nx, ny, d) ||
          (d >= 32 && (ny <= 4096 || nx <= 24)))) {
         bool dispatched_packed = false;
         if (d >= 32) {

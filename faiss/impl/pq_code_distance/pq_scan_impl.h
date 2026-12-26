@@ -864,5 +864,193 @@ size_t pq_scan_8bit_group_with_bias_impl<THE_SIMD_LEVEL>(
     return nheap;
 }
 
+// NOLINTNEXTLINE(facebook-hte-MisplacedTemplateSpecialization,facebook-modularize-issue-check)
+template <>
+void pq_scan_8bit_group_flat_impl<THE_SIMD_LEVEL>(
+        size_t M,
+        const float* __restrict T_lut,
+        size_t nq_g,
+        const uint8_t* __restrict codes,
+        size_t ncodes,
+        int64_t id_offset,
+        size_t k,
+        float* const* heap_dis_ptrs,
+        int64_t* const* heap_ids_ptrs,
+        bool max_heap) {
+    constexpr size_t ksub = 256;
+    constexpr size_t W = pq_group_width<THE_SIMD_LEVEL>();
+    const uint32_t qmask = (nq_g >= 32) ? ~uint32_t(0)
+                                        : ((uint32_t(1) << nq_g) - uint32_t(1));
+#if defined(__AVX512F__)
+    if constexpr (W == 16) {
+        alignas(64) float thr[16];
+        for (size_t u = 0; u < 16; ++u) {
+            thr[u] = (u < nq_g) ? heap_dis_ptrs[u][0]
+                                : (max_heap ? -std::numeric_limits<float>::infinity()
+                                            : std::numeric_limits<float>::infinity());
+        }
+        __m512 v_thr = _mm512_load_ps(thr);
+        const __mmask16 kmask = static_cast<__mmask16>(qmask);
+        alignas(64) float dis_arr[16];
+
+        for (size_t j = 0; j < ncodes; ++j) {
+            const uint8_t* c = codes + j * M;
+            __m512 a0 = _mm512_setzero_ps();
+            __m512 a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps();
+            __m512 a3 = _mm512_setzero_ps();
+            const float* Tm = T_lut;
+            size_t m = 0;
+            for (; m + 4 <= M; m += 4, Tm += 4 * ksub * 16) {
+                a0 = _mm512_add_ps(
+                        a0, _mm512_load_ps(Tm + size_t(c[m + 0]) * 16));
+                a1 = _mm512_add_ps(
+                        a1,
+                        _mm512_load_ps(
+                                Tm + (1 * ksub + size_t(c[m + 1])) * 16));
+                a2 = _mm512_add_ps(
+                        a2,
+                        _mm512_load_ps(
+                                Tm + (2 * ksub + size_t(c[m + 2])) * 16));
+                a3 = _mm512_add_ps(
+                        a3,
+                        _mm512_load_ps(
+                                Tm + (3 * ksub + size_t(c[m + 3])) * 16));
+            }
+            for (; m < M; ++m, Tm += ksub * 16) {
+                a0 = _mm512_add_ps(a0, _mm512_load_ps(Tm + size_t(c[m]) * 16));
+            }
+            const __m512 v_dis = _mm512_add_ps(
+                    _mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+            uint32_t hit = max_heap
+                    ? static_cast<uint32_t>(_mm512_mask_cmp_ps_mask(
+                              kmask, v_dis, v_thr, _CMP_LT_OQ))
+                    : static_cast<uint32_t>(_mm512_mask_cmp_ps_mask(
+                              kmask, v_dis, v_thr, _CMP_GT_OQ));
+            if (hit) {
+                _mm512_store_ps(dis_arr, v_dis);
+                const int64_t idj = id_offset + static_cast<int64_t>(j);
+                while (hit) {
+                    const int u = __builtin_ctz(hit);
+                    hit &= hit - 1;
+                    if (max_heap) {
+                        maxheap_replace_top(
+                                k,
+                                heap_dis_ptrs[u],
+                                heap_ids_ptrs[u],
+                                dis_arr[u],
+                                idj);
+                    } else {
+                        minheap_replace_top(
+                                k,
+                                heap_dis_ptrs[u],
+                                heap_ids_ptrs[u],
+                                dis_arr[u],
+                                idj);
+                    }
+                    thr[u] = heap_dis_ptrs[u][0];
+                }
+                v_thr = _mm512_load_ps(thr);
+            }
+        }
+        return;
+    }
+#elif defined(__AVX2__)
+    if constexpr (W == 8) {
+        alignas(32) float thr[8];
+        for (size_t u = 0; u < 8; ++u) {
+            thr[u] = (u < nq_g) ? heap_dis_ptrs[u][0]
+                                : (max_heap ? -std::numeric_limits<float>::infinity()
+                                            : std::numeric_limits<float>::infinity());
+        }
+        __m256 v_thr = _mm256_load_ps(thr);
+        alignas(32) float dis_arr[8];
+
+        for (size_t j = 0; j < ncodes; ++j) {
+            const uint8_t* c = codes + j * M;
+            __m256 a0 = _mm256_setzero_ps();
+            __m256 a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps();
+            __m256 a3 = _mm256_setzero_ps();
+            const float* Tm = T_lut;
+            size_t m = 0;
+            for (; m + 4 <= M; m += 4, Tm += 4 * ksub * 8) {
+                a0 = _mm256_add_ps(
+                        a0, _mm256_load_ps(Tm + size_t(c[m + 0]) * 8));
+                a1 = _mm256_add_ps(
+                        a1,
+                        _mm256_load_ps(Tm + (1 * ksub + size_t(c[m + 1])) * 8));
+                a2 = _mm256_add_ps(
+                        a2,
+                        _mm256_load_ps(Tm + (2 * ksub + size_t(c[m + 2])) * 8));
+                a3 = _mm256_add_ps(
+                        a3,
+                        _mm256_load_ps(Tm + (3 * ksub + size_t(c[m + 3])) * 8));
+            }
+            for (; m < M; ++m, Tm += ksub * 8) {
+                a0 = _mm256_add_ps(a0, _mm256_load_ps(Tm + size_t(c[m]) * 8));
+            }
+            const __m256 v_dis = _mm256_add_ps(
+                    _mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+            int hit = (max_heap
+                               ? _mm256_movemask_ps(
+                                         _mm256_cmp_ps(v_dis, v_thr, _CMP_LT_OQ))
+                               : _mm256_movemask_ps(
+                                         _mm256_cmp_ps(v_dis, v_thr, _CMP_GT_OQ))) &
+                    static_cast<int>(qmask);
+            if (hit) {
+                _mm256_store_ps(dis_arr, v_dis);
+                const int64_t idj = id_offset + static_cast<int64_t>(j);
+                while (hit) {
+                    const int u = __builtin_ctz(hit);
+                    hit &= hit - 1;
+                    if (max_heap) {
+                        maxheap_replace_top(
+                                k,
+                                heap_dis_ptrs[u],
+                                heap_ids_ptrs[u],
+                                dis_arr[u],
+                                idj);
+                    } else {
+                        minheap_replace_top(
+                                k,
+                                heap_dis_ptrs[u],
+                                heap_ids_ptrs[u],
+                                dis_arr[u],
+                                idj);
+                    }
+                    thr[u] = heap_dis_ptrs[u][0];
+                }
+                v_thr = _mm256_load_ps(thr);
+            }
+        }
+        return;
+    }
+#endif
+    for (size_t u = 0; u < nq_g; ++u) {
+        float* hd = heap_dis_ptrs[u];
+        int64_t* hi = heap_ids_ptrs[u];
+        float th = hd[0];
+        for (size_t j = 0; j < ncodes; ++j) {
+            const uint8_t* c = codes + j * M;
+            float dis = 0.0f;
+            const float* Tm = T_lut + u;
+            for (size_t m = 0; m < M; ++m, Tm += ksub * W) {
+                dis += Tm[size_t(c[m]) * W];
+            }
+            if (max_heap ? (dis < th) : (dis > th)) {
+                if (max_heap) {
+                    maxheap_replace_top(
+                            k, hd, hi, dis, id_offset + static_cast<int64_t>(j));
+                } else {
+                    minheap_replace_top(
+                            k, hd, hi, dis, id_offset + static_cast<int64_t>(j));
+                }
+                th = hd[0];
+            }
+        }
+    }
+}
+
 } // namespace pq_code_distance
 } // namespace faiss

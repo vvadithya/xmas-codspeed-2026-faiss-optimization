@@ -889,10 +889,12 @@ void IndexIVF::search(
         // scan all n * cur_nprobe lists in parallel with per-thread local
         // heaps (zero lock contention) then merge once.
         const int max_nt = omp_get_max_threads();
-        const bool do_small_n_probe_par = max_nt > 1 && n < max_nt &&
-                static_cast<size_t>(n) * cur_nprobe >= 4 &&
-                cur_max_codes == 0 && !ensure_topk_full &&
-                !invlists->use_iterator && !sel && k > 0 &&
+        const size_t est_probe_codes =
+                (ntotal / std::max<size_t>(nlist, 1)) * cur_nprobe;
+        const bool do_small_n_probe_par = max_nt > 1 && n <= 4 &&
+                static_cast<size_t>(n) * cur_nprobe >= 8 &&
+                est_probe_codes >= 4096 && cur_max_codes == 0 &&
+                !ensure_topk_full && !invlists->use_iterator && !sel && k > 0 &&
                 static_cast<size_t>(n) * static_cast<size_t>(k) <= (1ULL << 16);
         if (do_small_n_probe_par) {
             std::unique_ptr<idx_t[]> all_idx(new idx_t[n * cur_nprobe]);
