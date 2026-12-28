@@ -1569,38 +1569,65 @@ void knn_L2sqr_packed_core(
                 constexpr size_t kBlk = 48; // 16 x 3 vectors (multiple of 16)
                 alignas(64) float yn_buf[kBlk];
                 alignas(64) float ip_buf[24][kBlk];
+                const bool use_16x1 = (nx > 8 && nx <= 16);
+                const uint32_t* qs16[16];
+                if (use_16x1) {
+                    for (size_t u = 0; u < nx; ++u) {
+                        qs16[u] = q_bf16 + u * k2_pad;
+                    }
+                    for (size_t u = nx; u < 16; ++u) {
+                        qs16[u] = qs16[0];
+                    }
+                }
 
                 for (size_t j0 = j_begin; j0 < j_end; j0 += kBlk) {
                     const size_t nr = std::min<size_t>(kBlk, j_end - j0);
                     const float* yn_ptr = y_norm2 ? (y_norm2 + j0) : yn_buf;
                     size_t b = 0;
-                    for (; b + 3 <= nr; b += 3) {
-                        const float* y0 = y + (j0 + b + 0) * d;
-                        const float* y1 = y + (j0 + b + 1) * d;
-                        const float* y2 = y + (j0 + b + 2) * d;
-                        for (size_t q0 = 0; q0 < nx; q0 += 8) {
-                            const size_t qcnt = std::min<size_t>(8, nx - q0);
-                            const uint32_t* qs[8];
-                            for (size_t u = 0; u < qcnt; ++u) {
-                                qs[u] = q_bf16 + (q0 + u) * k2_pad;
-                            }
-                            for (size_t u = qcnt; u < 8; ++u) {
-                                qs[u] = qs[0];
-                            }
-                            float ip3[8][3];
-                            gemm_bf16_detail::direct_8x3_bf16_avx512(
-                                    qs,
-                                    y0,
-                                    y1,
-                                    y2,
+                    if (use_16x1) {
+                        for (; b < nr; ++b) {
+                            float ip16[16];
+                            gemm_bf16_detail::direct_16x1_bf16_avx512(
+                                    qs16,
+                                    y + (j0 + b) * d,
                                     d,
-                                    (!y_norm2 && q0 == 0),
-                                    yn_buf + b,
-                                    ip3);
-                            for (size_t u = 0; u < qcnt; ++u) {
-                                ip_buf[q0 + u][b + 0] = ip3[u][0];
-                                ip_buf[q0 + u][b + 1] = ip3[u][1];
-                                ip_buf[q0 + u][b + 2] = ip3[u][2];
+                                    !y_norm2,
+                                    yn_buf[b],
+                                    ip16);
+                            for (size_t u = 0; u < nx; ++u) {
+                                ip_buf[u][b] = ip16[u];
+                            }
+                        }
+                    } else {
+                        for (; b + 3 <= nr; b += 3) {
+                            const float* y0 = y + (j0 + b + 0) * d;
+                            const float* y1 = y + (j0 + b + 1) * d;
+                            const float* y2 = y + (j0 + b + 2) * d;
+                            for (size_t q0 = 0; q0 < nx; q0 += 8) {
+                                const size_t qcnt =
+                                        std::min<size_t>(8, nx - q0);
+                                const uint32_t* qs[8];
+                                for (size_t u = 0; u < qcnt; ++u) {
+                                    qs[u] = q_bf16 + (q0 + u) * k2_pad;
+                                }
+                                for (size_t u = qcnt; u < 8; ++u) {
+                                    qs[u] = qs[0];
+                                }
+                                float ip3[8][3];
+                                gemm_bf16_detail::direct_8x3_bf16_avx512(
+                                        qs,
+                                        y0,
+                                        y1,
+                                        y2,
+                                        d,
+                                        (!y_norm2 && q0 == 0),
+                                        yn_buf + b,
+                                        ip3);
+                                for (size_t u = 0; u < qcnt; ++u) {
+                                    ip_buf[q0 + u][b + 0] = ip3[u][0];
+                                    ip_buf[q0 + u][b + 1] = ip3[u][1];
+                                    ip_buf[q0 + u][b + 2] = ip3[u][2];
+                                }
                             }
                         }
                     }

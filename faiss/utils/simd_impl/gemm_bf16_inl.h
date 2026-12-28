@@ -459,6 +459,100 @@ direct_8x3_bf16_avx512(
     }
 }
 
+// Single-pass 16 queries x 1 DB vector in AVX512_BF16: converts each DB vector
+// to BF16 ONCE in registers (zero second load/convert when 8 < nx <= 16).
+__attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static void
+direct_16x1_bf16_avx512(
+        const uint32_t* const qs[16],
+        const float* __restrict y0,
+        size_t d,
+        bool compute_yn,
+        float& yn_out,
+        float ip_out[16]) {
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+    __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+    __m512 a8 = _mm512_setzero_ps(), a9 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+    __m512 a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+    __m512 a14 = _mm512_setzero_ps(), a15 = _mm512_setzero_ps();
+    __m512 ny0 = _mm512_setzero_ps();
+
+    size_t i = 0;
+    for (; i + 32 <= d; i += 32) {
+        const size_t k2 = i >> 1;
+        const __m512 f0a = _mm512_loadu_ps(y0 + i);
+        const __m512 f0b = _mm512_loadu_ps(y0 + i + 16);
+        const __m512bh b0 = _mm512_cvtne2ps_pbh(f0b, f0a);
+        if (compute_yn) {
+            ny0 = _mm512_fmadd_ps(f0a, f0a, ny0);
+            ny0 = _mm512_fmadd_ps(f0b, f0b, ny0);
+        }
+        a0 = _mm512_dpbf16_ps(a0, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[0] + k2))), b0);
+        a1 = _mm512_dpbf16_ps(a1, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[1] + k2))), b0);
+        a2 = _mm512_dpbf16_ps(a2, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[2] + k2))), b0);
+        a3 = _mm512_dpbf16_ps(a3, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[3] + k2))), b0);
+        a4 = _mm512_dpbf16_ps(a4, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[4] + k2))), b0);
+        a5 = _mm512_dpbf16_ps(a5, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[5] + k2))), b0);
+        a6 = _mm512_dpbf16_ps(a6, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[6] + k2))), b0);
+        a7 = _mm512_dpbf16_ps(a7, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[7] + k2))), b0);
+        a8 = _mm512_dpbf16_ps(a8, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[8] + k2))), b0);
+        a9 = _mm512_dpbf16_ps(a9, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[9] + k2))), b0);
+        a10 = _mm512_dpbf16_ps(a10, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[10] + k2))), b0);
+        a11 = _mm512_dpbf16_ps(a11, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[11] + k2))), b0);
+        a12 = _mm512_dpbf16_ps(a12, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[12] + k2))), b0);
+        a13 = _mm512_dpbf16_ps(a13, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[13] + k2))), b0);
+        a14 = _mm512_dpbf16_ps(a14, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[14] + k2))), b0);
+        a15 = _mm512_dpbf16_ps(a15, reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs[15] + k2))), b0);
+    }
+    if (i < d) {
+        const size_t rem = d - i;
+        const size_t k2 = i >> 1;
+        const __mmask16 m0 = (rem >= 16)
+                ? __mmask16(0xffffu)
+                : static_cast<__mmask16>((1u << rem) - 1u);
+        const __mmask16 m1 = (rem > 16)
+                ? static_cast<__mmask16>((1u << (rem - 16)) - 1u)
+                : __mmask16(0);
+        const size_t rem_u32 = (rem + 1) >> 1;
+        const __mmask16 mq = (rem_u32 >= 16)
+                ? __mmask16(0xffffu)
+                : static_cast<__mmask16>((1u << rem_u32) - 1u);
+        const __m512 f0a = _mm512_maskz_loadu_ps(m0, y0 + i);
+        const __m512 f0b = _mm512_maskz_loadu_ps(m1, y0 + i + 16);
+        const __m512bh b0 = _mm512_cvtne2ps_pbh(f0b, f0a);
+        if (compute_yn) {
+            ny0 = _mm512_fmadd_ps(f0a, f0a, ny0);
+            ny0 = _mm512_fmadd_ps(f0b, f0b, ny0);
+        }
+        a0 = _mm512_dpbf16_ps(a0, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[0] + k2)), b0);
+        a1 = _mm512_dpbf16_ps(a1, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[1] + k2)), b0);
+        a2 = _mm512_dpbf16_ps(a2, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[2] + k2)), b0);
+        a3 = _mm512_dpbf16_ps(a3, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[3] + k2)), b0);
+        a4 = _mm512_dpbf16_ps(a4, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[4] + k2)), b0);
+        a5 = _mm512_dpbf16_ps(a5, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[5] + k2)), b0);
+        a6 = _mm512_dpbf16_ps(a6, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[6] + k2)), b0);
+        a7 = _mm512_dpbf16_ps(a7, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[7] + k2)), b0);
+        a8 = _mm512_dpbf16_ps(a8, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[8] + k2)), b0);
+        a9 = _mm512_dpbf16_ps(a9, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[9] + k2)), b0);
+        a10 = _mm512_dpbf16_ps(a10, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[10] + k2)), b0);
+        a11 = _mm512_dpbf16_ps(a11, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[11] + k2)), b0);
+        a12 = _mm512_dpbf16_ps(a12, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[12] + k2)), b0);
+        a13 = _mm512_dpbf16_ps(a13, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[13] + k2)), b0);
+        a14 = _mm512_dpbf16_ps(a14, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[14] + k2)), b0);
+        a15 = _mm512_dpbf16_ps(a15, reinterpret_cast<__m512bh>(_mm512_maskz_loadu_epi32(mq, qs[15] + k2)), b0);
+    }
+
+    _mm_storeu_ps(ip_out + 0, reduce_4x16_ps(a0, a1, a2, a3));
+    _mm_storeu_ps(ip_out + 4, reduce_4x16_ps(a4, a5, a6, a7));
+    _mm_storeu_ps(ip_out + 8, reduce_4x16_ps(a8, a9, a10, a11));
+    _mm_storeu_ps(ip_out + 12, reduce_4x16_ps(a12, a13, a14, a15));
+    if (compute_yn) {
+        yn_out = _mm512_reduce_add_ps(ny0);
+    }
+}
+
 // Exact Cauchy-Schwarz BF16 lower-bound screening for knn (16-wide SIMD).
 // Guarantee: for all finite floats, 2*|<q,y> - <bf16(q),bf16(y)>|
 // <= (2^-7 + 2^-16) * (||q||^2 + ||y||^2) < 0.00783 * (||q||^2 + ||y||^2).

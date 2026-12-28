@@ -1394,7 +1394,7 @@ struct BuildPool {
 };
 
 // Devirtualized exact L2 heuristic pruning using BF16/int8/VNNI Cauchy-Schwarz
-// screening + exact FP32 L2 rescoring + incremental diversity skip fo
+// screening + exact FP32 L2 rescoring + incremental diversity skip for
 // previously pruned pairs (100% identical pruning decisions).
 static void shrink_neighbors_flat_l2(
         const float* __restrict xb,
@@ -2267,7 +2267,7 @@ static void hnsw_flat_add_l2_core(
                                 const float* x_node =
                                         xb + static_cast<size_t>(node) * d;
                                 arr.resize(n_existing + n_new_inc);
-                                // Reuse cached exact distance + pruned flag fo
+                                // Reuse cached exact distance + pruned flag for
                                 // existing neighbors; incoming reverse edges
                                 // already carry exact distance.
                                 for (size_t ci = 0; ci < n_existing; ++ci) {
@@ -2689,7 +2689,7 @@ void hnsw_flat_search_core(
             hnsw.max_level * static_cast<int>(d) * efSearch);
     check_period *= omp_get_max_threads();
 
-    constexpr int Q = 4;
+    constexpr int Q = 8;
 
     enum class SlotState : uint8_t {
         SCAN_VT,
