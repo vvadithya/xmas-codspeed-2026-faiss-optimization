@@ -27,6 +27,7 @@
 #include <faiss/utils/distances.h>
 #include <faiss/utils/prefetch.h>
 #include <faiss/utils/random.h>
+#include <faiss/utils/simd_impl/gemm_bf16_inl.h>
 #include <faiss/utils/utils.h>
 
 namespace faiss {
@@ -36,6 +37,149 @@ namespace hnsw_flat_detail {
 using storage_idx_t = HNSW::storage_idx_t;
 
 #if defined(__AVX512F__)
+
+#if (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static float
+convert_vec_f32_to_bf16_norm2_err(
+        const float* __restrict src,
+        size_t d,
+        uint32_t* __restrict dst_u32,
+        float& err_out) {
+    __m512 n0 = _mm512_setzero_ps();
+    __m512 n1 = _mm512_setzero_ps();
+    __m512 e0 = _mm512_setzero_ps();
+    __m512 e1 = _mm512_setzero_ps();
+    size_t i = 0;
+    for (; i + 32 <= d; i += 32) {
+        const __m512 v0 = _mm512_loadu_ps(src + i);
+        const __m512 v1 = _mm512_loadu_ps(src + i + 16);
+        n0 = _mm512_fmadd_ps(v0, v0, n0);
+        n1 = _mm512_fmadd_ps(v1, v1, n1);
+        const __m512bh bh = _mm512_cvtne2ps_pbh(v1, v0);
+        const __m512i bhi = reinterpret_cast<__m512i>(bh);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_u32 + (i >> 1)), bhi);
+        const __m512 r0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm512_castsi512_si256(bhi)), 16));
+        const __m512 r1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(bhi, 1)), 16));
+        const __m512 d0 = _mm512_sub_ps(v0, r0);
+        const __m512 d1 = _mm512_sub_ps(v1, r1);
+        e0 = _mm512_fmadd_ps(d0, d0, e0);
+        e1 = _mm512_fmadd_ps(d1, d1, e1);
+    }
+    if (i + 16 <= d) {
+        const __m512 v0 = _mm512_loadu_ps(src + i);
+        n0 = _mm512_fmadd_ps(v0, v0, n0);
+        const __m256bh bh = _mm512_cvtneps_pbh(v0);
+        const __m256i bhi = reinterpret_cast<__m256i>(bh);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_u32 + (i >> 1)), bhi);
+        const __m512 r0 = _mm512_castsi512_ps(
+                _mm512_slli_epi32(_mm512_cvtepu16_epi32(bhi), 16));
+        const __m512 d0 = _mm512_sub_ps(v0, r0);
+        e0 = _mm512_fmadd_ps(d0, d0, e0);
+        i += 16;
+    }
+    if (i < d) {
+        const size_t rem = d - i;
+        const __mmask16 m = static_cast<__mmask16>((1u << rem) - 1u);
+        const __m512 v0 = _mm512_maskz_loadu_ps(m, src + i);
+        n0 = _mm512_fmadd_ps(v0, v0, n0);
+        const __m256bh bh = _mm512_cvtneps_pbh(v0);
+        const __m256i bhi = reinterpret_cast<__m256i>(bh);
+        alignas(32) uint32_t tmp[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), bhi);
+        const size_t rem_u32 = (rem + 1) >> 1;
+        std::memcpy(dst_u32 + (i >> 1), tmp, rem_u32 * sizeof(uint32_t));
+        const __m512 r0 = _mm512_castsi512_ps(
+                _mm512_slli_epi32(_mm512_cvtepu16_epi32(bhi), 16));
+        const __m512 d0 = _mm512_sub_ps(v0, r0);
+        e0 = _mm512_fmadd_ps(d0, d0, e0);
+    }
+    const float n2 = _mm512_reduce_add_ps(_mm512_add_ps(n0, n1));
+    const float err2 = _mm512_reduce_add_ps(_mm512_add_ps(e0, e1));
+    err_out = (std::isfinite(n2) && std::isfinite(err2))
+            ? std::sqrt(std::max(0.0f, err2))
+            : std::numeric_limits<float>::infinity();
+    return n2;
+}
+
+__attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static void
+simd_dot_bf16_4_avx512(
+        const uint32_t* __restrict q,
+        const uint32_t* __restrict y0,
+        const uint32_t* __restrict y1,
+        const uint32_t* __restrict y2,
+        const uint32_t* __restrict y3,
+        size_t k2_pad,
+        float out[4]) {
+    __m512 a0 = _mm512_setzero_ps();
+    __m512 a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps();
+    __m512 a3 = _mm512_setzero_ps();
+    for (size_t i = 0; i < k2_pad; i += 16) {
+        const __m512bh vq = reinterpret_cast<__m512bh>(
+                _mm512_loadu_si512(reinterpret_cast<const __m512i*>(q + i)));
+        a0 = _mm512_dpbf16_ps(
+                a0,
+                vq,
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(y0 + i))));
+        a1 = _mm512_dpbf16_ps(
+                a1,
+                vq,
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(y1 + i))));
+        a2 = _mm512_dpbf16_ps(
+                a2,
+                vq,
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(y2 + i))));
+        a3 = _mm512_dpbf16_ps(
+                a3,
+                vq,
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(y3 + i))));
+    }
+    out[0] = _mm512_reduce_add_ps(a0);
+    out[1] = _mm512_reduce_add_ps(a1);
+    out[2] = _mm512_reduce_add_ps(a2);
+    out[3] = _mm512_reduce_add_ps(a3);
+}
+
+__attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static float
+simd_dot_bf16_1_avx512(
+        const uint32_t* __restrict q,
+        const uint32_t* __restrict y0,
+        size_t k2_pad) {
+    __m512 a0 = _mm512_setzero_ps();
+    __m512 a1 = _mm512_setzero_ps();
+    size_t i = 0;
+    for (; i + 32 <= k2_pad; i += 32) {
+        a0 = _mm512_dpbf16_ps(
+                a0,
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(q + i))),
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(y0 + i))));
+        a1 = _mm512_dpbf16_ps(
+                a1,
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(q + i + 16))),
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(y0 + i + 16))));
+    }
+    for (; i < k2_pad; i += 16) {
+        a0 = _mm512_dpbf16_ps(
+                a0,
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(q + i))),
+                reinterpret_cast<__m512bh>(_mm512_loadu_si512(
+                        reinterpret_cast<const __m512i*>(y0 + i))));
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+}
+#endif
 
 inline bool hnsw_cpu_has_avx512_vnni() {
 #if defined(__AVX512VNNI__)
@@ -663,9 +807,14 @@ FAISS_ALWAYS_INLINE int32_t simd_dot_u8_i8_1_fallback(
 struct BuildInt8Scratch {
     size_t d = 0;
     size_t stride = 0; // padded to 64B multiple
+    size_t k2_pad = 0;
+    bool use_bf16 = false;
     bool use_int8 = false;
     bool use_vnni = false;
     float eps_margin = 0.0f;
+    float bf16_margin = 0.0f;
+    std::vector<uint32_t> bf16_codes;
+    std::vector<float> err_bf16;
     std::vector<uint8_t> u8_codes;
     std::vector<int8_t> i8_codes;
     std::vector<float> norm2;
@@ -680,8 +829,34 @@ struct BuildInt8Scratch {
     void init(const float* xb, size_t ntotal, size_t d_in) {
         d = d_in;
         stride = (d + 63) & ~size_t(63);
+        eps_margin = std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
+        if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
+            use_bf16 = true;
+            use_int8 = false;
+            use_vnni = false;
+            const size_t k2 = (d + 1) >> 1;
+            k2_pad = (k2 + 15) & ~size_t(15);
+            bf16_margin = 0.0082f + eps_margin;
+            bf16_codes.assign(ntotal * k2_pad, 0);
+            err_bf16.resize(ntotal);
+            norm2.resize(ntotal);
+            norm.resize(ntotal);
+#pragma omp parallel for schedule(static) if (ntotal >= 256)
+            for (int64_t idx = 0; idx < static_cast<int64_t>(ntotal); ++idx) {
+                const float* x = xb + static_cast<size_t>(idx) * d;
+                uint32_t* dst =
+                        bf16_codes.data() + static_cast<size_t>(idx) * k2_pad;
+                float eb = 0.0f;
+                const float n2 =
+                        convert_vec_f32_to_bf16_norm2_err(x, d, dst, eb);
+                norm2[idx] = n2;
+                norm[idx] = std::sqrt(std::max(0.0f, n2));
+                err_bf16[idx] = eb;
+            }
+            return;
+        }
         use_vnni = hnsw_cpu_has_avx512_vnni();
 #else
         use_vnni = false;
@@ -1028,6 +1203,96 @@ struct BuildInt8Scratch {
             prefetch_L1(p + off);
         }
     }
+
+    FAISS_ALWAYS_INLINE void prefetch_bf16(storage_idx_t id) const {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(
+                bf16_codes.data() + static_cast<size_t>(id) * k2_pad);
+        const size_t lim = std::min<size_t>(k2_pad * 4, 768);
+        for (size_t off = 0; off < lim; off += 64) {
+            prefetch_L1(p + off);
+        }
+    }
+
+    FAISS_ALWAYS_INLINE void bf16_dot4(
+            const uint32_t* q,
+            storage_idx_t v0,
+            storage_idx_t v1,
+            storage_idx_t v2,
+            storage_idx_t v3,
+            float out[4]) const {
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+        simd_dot_bf16_4_avx512(
+                q,
+                bf16_codes.data() + static_cast<size_t>(v0) * k2_pad,
+                bf16_codes.data() + static_cast<size_t>(v1) * k2_pad,
+                bf16_codes.data() + static_cast<size_t>(v2) * k2_pad,
+                bf16_codes.data() + static_cast<size_t>(v3) * k2_pad,
+                k2_pad,
+                out);
+#else
+        (void)q;
+        (void)v0;
+        (void)v1;
+        (void)v2;
+        (void)v3;
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+#endif
+    }
+
+    FAISS_ALWAYS_INLINE float bf16_dot1(const uint32_t* q, storage_idx_t v0)
+            const {
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+        return simd_dot_bf16_1_avx512(
+                q, bf16_codes.data() + static_cast<size_t>(v0) * k2_pad, k2_pad);
+#else
+        (void)q;
+        (void)v0;
+        return 0.0f;
+#endif
+    }
+
+    FAISS_ALWAYS_INLINE float bf16_lower_bound(
+            storage_idx_t qid,
+            storage_idx_t vid,
+            float dot_bf) const {
+        const float nsum = norm2[qid] + norm2[vid];
+        const float eq = err_bf16[qid];
+        const float ev = err_bf16[vid];
+        const float margin =
+                2.0f * (eq * norm[vid] + (norm[qid] + eq) * ev) +
+                nsum * eps_margin;
+        return nsum - 2.0f * dot_bf - margin;
+    }
+
+    FAISS_ALWAYS_INLINE void bf16_bounds(
+            storage_idx_t qid,
+            storage_idx_t vid,
+            float dot_bf,
+            float& lb,
+            float& ub) const {
+        const float nsum = norm2[qid] + norm2[vid];
+        const float approx = nsum - 2.0f * dot_bf;
+        const float eq = err_bf16[qid];
+        const float ev = err_bf16[vid];
+        const float margin =
+                2.0f * (eq * norm[vid] + (norm[qid] + eq) * ev) +
+                nsum * eps_margin;
+        lb = approx - margin;
+        ub = approx + margin;
+    }
+};
+
+struct BuildCand {
+    float dist;
+    storage_idx_t id;
+    uint8_t pruned;
+};
+
+struct BuildSlot {
+    float dist = -1.0f;
+    uint8_t pruned = 0;
 };
 
 struct BuildBitset {
@@ -1128,43 +1393,71 @@ struct BuildPool {
     }
 };
 
-// Devirtualized exact L2 heuristic pruning using int8/VNNI Cauchy-Schwarz
-// screening + exact FP32 L2 rescoring (100% identical pruning decisions).
+// Devirtualized exact L2 heuristic pruning using BF16/int8/VNNI Cauchy-Schwarz
+// screening + exact FP32 L2 rescoring + incremental diversity skip fo
+// previously pruned pairs (100% identical pruning decisions).
 static void shrink_neighbors_flat_l2(
         const float* __restrict xb,
         const BuildInt8Scratch& sc,
         size_t d,
-        const std::vector<std::pair<float, storage_idx_t>>& arr,
+        const std::vector<BuildCand>& arr,
         size_t max_size,
         size_t pruned_size,
         bool keep_max_size_level0,
-        std::vector<storage_idx_t>& kept,
-        std::vector<storage_idx_t>& outsiders) {
+        std::vector<BuildCand>& kept,
+        std::vector<BuildCand>& outsiders,
+        std::vector<storage_idx_t>& kept_new) {
     kept.clear();
     outsiders.clear();
+    kept_new.clear();
 
     for (const auto& cand : arr) {
-        const float dist_v1_q = cand.first;
-        const storage_idx_t cid = cand.second;
+        const float dist_v1_q = cand.dist;
+        const storage_idx_t cid = cand.id;
         const float* x_cand = xb + static_cast<size_t>(cid) * d;
+        const uint32_t* q_bf16 = sc.use_bf16
+                ? (sc.bf16_codes.data() + static_cast<size_t>(cid) * sc.k2_pad)
+                : nullptr;
         const int8_t* q_cand = sc.use_int8
                 ? (sc.i8_codes.data() + static_cast<size_t>(cid) * sc.stride)
                 : nullptr;
         const float nc = sc.norm[cid];
 
         bool good = true;
-        const size_t nk = kept.size();
+        const bool only_new = (cand.pruned != 0);
+        const size_t nk = only_new ? kept_new.size() : kept.size();
         storage_idx_t batch[4];
         int nb = 0;
         for (size_t j = 0; j < nk; ++j) {
-            const storage_idx_t kid = kept[j];
+            const storage_idx_t kid = only_new ? kept_new[j] : kept[j].id;
             const float dn = nc - sc.norm[kid];
             if (dn * dn >= dist_v1_q) {
                 continue;
             }
             batch[nb++] = kid;
             if (nb == 4) {
-                if (sc.use_int8) {
+                if (sc.use_bf16) {
+                    float dots[4];
+                    sc.bf16_dot4(
+                            q_bf16, batch[0], batch[1], batch[2], batch[3], dots);
+                    for (int b = 0; b < 4; ++b) {
+                        float lb, ub;
+                        sc.bf16_bounds(cid, batch[b], dots[b], lb, ub);
+                        if (ub < dist_v1_q) {
+                            good = false;
+                            break;
+                        }
+                        if (lb < dist_v1_q) {
+                            if (simd_l2_1(
+                                        x_cand,
+                                        xb + static_cast<size_t>(batch[b]) * d,
+                                        d) < dist_v1_q) {
+                                good = false;
+                                break;
+                            }
+                        }
+                    }
+                } else if (sc.use_int8) {
                     int32_t dots[4];
                     sc.dot4(q_cand, batch[0], batch[1], batch[2], batch[3], dots);
                     for (int b = 0; b < 4; ++b) {
@@ -1210,7 +1503,18 @@ static void shrink_neighbors_flat_l2(
         }
         if (good && nb > 0) {
             for (int b = 0; b < nb; ++b) {
-                if (sc.use_int8) {
+                if (sc.use_bf16) {
+                    const float dot = sc.bf16_dot1(q_bf16, batch[b]);
+                    float lb, ub;
+                    sc.bf16_bounds(cid, batch[b], dot, lb, ub);
+                    if (ub < dist_v1_q) {
+                        good = false;
+                        break;
+                    }
+                    if (lb >= dist_v1_q) {
+                        continue;
+                    }
+                } else if (sc.use_int8) {
                     int32_t dot = sc.dot1(q_cand, batch[b]);
                     float lb, ub;
                     sc.bounds(cid, batch[b], dot, lb, ub);
@@ -1232,12 +1536,15 @@ static void shrink_neighbors_flat_l2(
             }
         }
         if (good) {
-            kept.push_back(cid);
+            kept.push_back({dist_v1_q, cid, 1});
+            if (cand.pruned == 0) {
+                kept_new.push_back(cid);
+            }
             if (kept.size() >= pruned_size) {
                 break;
             }
         } else if (keep_max_size_level0) {
-            outsiders.push_back(cid);
+            outsiders.push_back({dist_v1_q, cid, 0});
         }
     }
     for (size_t idx = 0;
@@ -1257,6 +1564,9 @@ static void greedy_descent_flat_l2(
         storage_idx_t& nearest,
         float& d_nearest) {
     const float* xq = xb + static_cast<size_t>(pt_id) * d;
+    const uint32_t* q_bf16 = sc.use_bf16
+            ? (sc.bf16_codes.data() + static_cast<size_t>(pt_id) * sc.k2_pad)
+            : nullptr;
     const int8_t* q_i8 = sc.use_int8
             ? (sc.i8_codes.data() + static_cast<size_t>(pt_id) * sc.stride)
             : nullptr;
@@ -1274,7 +1584,21 @@ static void greedy_descent_flat_l2(
             }
             buf[nb++] = v;
             if (nb == 4) {
-                if (sc.use_int8) {
+                if (sc.use_bf16) {
+                    float dots[4];
+                    sc.bf16_dot4(q_bf16, buf[0], buf[1], buf[2], buf[3], dots);
+                    for (int k = 0; k < 4; ++k) {
+                        if (sc.bf16_lower_bound(pt_id, buf[k], dots[k]) <
+                            d_nearest) {
+                            float dk = simd_l2_1(
+                                    xq, xb + static_cast<size_t>(buf[k]) * d, d);
+                            if (dk < d_nearest) {
+                                d_nearest = dk;
+                                nearest = buf[k];
+                            }
+                        }
+                    }
+                } else if (sc.use_int8) {
                     int32_t dots[4];
                     sc.dot4(q_i8, buf[0], buf[1], buf[2], buf[3], dots);
                     for (int k = 0; k < 4; ++k) {
@@ -1311,7 +1635,12 @@ static void greedy_descent_flat_l2(
             }
         }
         for (int k = 0; k < nb; ++k) {
-            if (sc.use_int8) {
+            if (sc.use_bf16) {
+                const float dot = sc.bf16_dot1(q_bf16, buf[k]);
+                if (sc.bf16_lower_bound(pt_id, buf[k], dot) >= d_nearest) {
+                    continue;
+                }
+            } else if (sc.use_int8) {
                 int32_t dot = sc.dot1(q_i8, buf[k]);
                 if (sc.lower_bound(pt_id, buf[k], dot) >= d_nearest) {
                     continue;
@@ -1343,6 +1672,9 @@ static void search_level_flat_l2(
         std::vector<storage_idx_t>& unvis) {
     const int efC = hnsw.efConstruction;
     const float* xq = xb + static_cast<size_t>(pt_id) * d;
+    const uint32_t* q_bf16 = sc.use_bf16
+            ? (sc.bf16_codes.data() + static_cast<size_t>(pt_id) * sc.k2_pad)
+            : nullptr;
     const int8_t* q_i8 = sc.use_int8
             ? (sc.i8_codes.data() + static_cast<size_t>(pt_id) * sc.stride)
             : nullptr;
@@ -1374,7 +1706,9 @@ static void search_level_flat_l2(
             if (vt.set(v)) {
                 unvis.push_back(v);
                 if (unvis.size() <= 4) {
-                    if (sc.use_int8) {
+                    if (sc.use_bf16) {
+                        sc.prefetch_bf16(v);
+                    } else if (sc.use_int8) {
                         sc.prefetch_u8(v);
                     } else {
                         prefetch_fp32(v);
@@ -1387,7 +1721,9 @@ static void search_level_flat_l2(
         for (; u + 4 <= nu; u += 4) {
             const size_t pe = std::min(u + 8, nu);
             for (size_t p = u + 4; p < pe; ++p) {
-                if (sc.use_int8) {
+                if (sc.use_bf16) {
+                    sc.prefetch_bf16(unvis[p]);
+                } else if (sc.use_int8) {
                     sc.prefetch_u8(unvis[p]);
                 } else {
                     prefetch_fp32(unvis[p]);
@@ -1397,7 +1733,43 @@ static void search_level_flat_l2(
             const storage_idx_t v1 = unvis[u + 1];
             const storage_idx_t v2 = unvis[u + 2];
             const storage_idx_t v3 = unvis[u + 3];
-            if (sc.use_int8 && pool.sz == efC) {
+            if (sc.use_bf16 && pool.sz == efC) {
+                float dots[4];
+                sc.bf16_dot4(q_bf16, v0, v1, v2, v3, dots);
+                const float thr = pool.worst();
+                const storage_idx_t vs[4] = {v0, v1, v2, v3};
+                storage_idx_t surv[4];
+                int ns = 0;
+                for (int b = 0; b < 4; ++b) {
+                    if (sc.bf16_lower_bound(pt_id, vs[b], dots[b]) < thr) {
+                        surv[ns++] = vs[b];
+                    }
+                }
+                if (ns == 4) {
+                    float d0, d1, d2, d3;
+                    simd_l2_4(
+                            xq,
+                            xb + static_cast<size_t>(v0) * d,
+                            xb + static_cast<size_t>(v1) * d,
+                            xb + static_cast<size_t>(v2) * d,
+                            xb + static_cast<size_t>(v3) * d,
+                            d,
+                            d0,
+                            d1,
+                            d2,
+                            d3);
+                    pool.push(v0, d0);
+                    pool.push(v1, d1);
+                    pool.push(v2, d2);
+                    pool.push(v3, d3);
+                } else {
+                    for (int b = 0; b < ns; ++b) {
+                        const float exact = simd_l2_1(
+                                xq, xb + static_cast<size_t>(surv[b]) * d, d);
+                        pool.push(surv[b], exact);
+                    }
+                }
+            } else if (sc.use_int8 && pool.sz == efC) {
                 int32_t dots[4];
                 sc.dot4(q_i8, v0, v1, v2, v3, dots);
                 const float thr = pool.worst();
@@ -1454,7 +1826,14 @@ static void search_level_flat_l2(
         }
         for (; u < nu; ++u) {
             const storage_idx_t vu = unvis[u];
-            if (sc.use_int8 && pool.sz == efC) {
+            if (sc.use_bf16 && pool.sz == efC) {
+                const float dot = sc.bf16_dot1(q_bf16, vu);
+                if (sc.bf16_lower_bound(pt_id, vu, dot) < pool.worst()) {
+                    const float exact = simd_l2_1(
+                            xq, xb + static_cast<size_t>(vu) * d, d);
+                    pool.push(vu, exact);
+                }
+            } else if (sc.use_int8 && pool.sz == efC) {
                 const int32_t dot = sc.dot1(q_i8, vu);
                 if (sc.lower_bound(pt_id, vu, dot) < pool.worst()) {
                     const float exact = simd_l2_1(
@@ -1492,9 +1871,11 @@ static void hnsw_flat_add_l2_core(
         printf("  max_level = %d\n", max_level);
     }
 
-    // Build temporary int8 screening scratch (freed when this function returns).
+    // Build temporary BF16/int8 screening scratch & neighbor slot metadata
+    // (freed when this function returns — zero persistent memory).
     BuildInt8Scratch sc;
     sc.init(xb, ntotal, d);
+    std::vector<BuildSlot> nb_slots(hnsw.neighbors.size());
 
     std::vector<int> hist;
     std::vector<int> order(n);
@@ -1569,12 +1950,15 @@ static void hnsw_flat_add_l2_core(
         BuildPool pool;
         std::vector<storage_idx_t> unvis;
         unvis.reserve(128);
-        std::vector<std::pair<float, storage_idx_t>> arr;
+        std::vector<BuildCand> arr, kept, outsiders;
         arr.reserve(128);
-        std::vector<storage_idx_t> kept, outsiders, cands;
         kept.reserve(128);
         outsiders.reserve(128);
+        std::vector<storage_idx_t> kept_new, cands;
+        kept_new.reserve(128);
         cands.reserve(128);
+        std::vector<BuildSlot> ex_slots;
+        ex_slots.reserve(128);
         std::vector<std::pair<storage_idx_t, float>> incoming;
         incoming.reserve(64);
         struct LocalRevEdge {
@@ -1682,18 +2066,24 @@ static void hnsw_flat_add_l2_core(
                                     if (oid == pt_id) {
                                         continue;
                                     }
-                                    hnsw.neighbors[w++] = oid;
+                                    hnsw.neighbors[w] = oid;
+                                    nb_slots[w] = {pool.data[p].dis, 0};
+                                    ++w;
                                     pt_reverse_edges.push_back(
                                             {oid, level, pool.data[p].dis});
                                 }
                                 while (w < end) {
-                                    hnsw.neighbors[w++] = -1;
+                                    hnsw.neighbors[w] = -1;
+                                    nb_slots[w] = {-1.0f, 0};
+                                    ++w;
                                 }
                             } else {
                                 arr.clear();
                                 for (int p = 0; p < pool.sz; ++p) {
-                                    arr.emplace_back(
-                                            pool.data[p].dis, pool.data[p].id);
+                                    arr.push_back(
+                                            {pool.data[p].dis,
+                                             pool.data[p].id,
+                                             0});
                                 }
                                 shrink_neighbors_flat_l2(
                                         xb,
@@ -1704,26 +2094,23 @@ static void hnsw_flat_add_l2_core(
                                         M,
                                         keep_max_size_level0 && (level == 0),
                                         kept,
-                                        outsiders);
+                                        outsiders,
+                                        kept_new);
                                 size_t w = begin;
-                                for (storage_idx_t oid : kept) {
-                                    if (oid == pt_id) {
+                                for (const auto& kc : kept) {
+                                    if (kc.id == pt_id) {
                                         continue;
                                     }
-                                    hnsw.neighbors[w++] = oid;
-                                    // Retrieve already-computed exact distance
-                                    float od = 0.0f;
-                                    for (int p = 0; p < pool.sz; ++p) {
-                                        if (pool.data[p].id == oid) {
-                                            od = pool.data[p].dis;
-                                            break;
-                                        }
-                                    }
+                                    hnsw.neighbors[w] = kc.id;
+                                    nb_slots[w] = {kc.dist, kc.pruned};
+                                    ++w;
                                     pt_reverse_edges.push_back(
-                                            {oid, level, od});
+                                            {kc.id, level, kc.dist});
                                 }
                                 while (w < end) {
-                                    hnsw.neighbors[w++] = -1;
+                                    hnsw.neighbors[w] = -1;
+                                    nb_slots[w] = {-1.0f, 0};
+                                    ++w;
                                 }
                             }
                         }
@@ -1816,11 +2203,13 @@ static void hnsw_flat_add_l2_core(
                             const size_t max_size = end - begin;
 
                             cands.clear();
+                            ex_slots.clear();
                             for (size_t ii = begin; ii < end; ii++) {
                                 if (hnsw.neighbors[ii] < 0) {
                                     break;
                                 }
                                 cands.push_back(hnsw.neighbors[ii]);
+                                ex_slots.push_back(nb_slots[ii]);
                             }
                             const size_t n_existing = cands.size();
 
@@ -1863,69 +2252,59 @@ static void hnsw_flat_add_l2_core(
                             }
 
                             if (cands.size() <= max_size) {
-                                size_t w = begin;
-                                for (storage_idx_t v : cands) {
-                                    hnsw.neighbors[w++] = v;
+                                size_t w = begin + n_existing;
+                                for (size_t ii = 0; ii < n_new_inc; ++ii) {
+                                    hnsw.neighbors[w] = incoming[ii].first;
+                                    nb_slots[w] = {incoming[ii].second, 0};
+                                    ++w;
                                 }
                                 while (w < end) {
-                                    hnsw.neighbors[w++] = -1;
+                                    hnsw.neighbors[w] = -1;
+                                    nb_slots[w] = {-1.0f, 0};
+                                    ++w;
                                 }
                             } else {
                                 const float* x_node =
                                         xb + static_cast<size_t>(node) * d;
                                 arr.resize(n_existing + n_new_inc);
-                                // Compute distances ONLY for existing neighbors;
-                                // incoming reverse edges already carry exact dist!
-                                size_t ci = 0;
-                                for (; ci + 4 <= n_existing; ci += 4) {
-                                    float d0, d1, d2, d3;
-                                    simd_l2_4(
-                                            x_node,
-                                            xb + static_cast<size_t>(
-                                                         cands[ci + 0]) *
-                                                            d,
-                                            xb + static_cast<size_t>(
-                                                         cands[ci + 1]) *
-                                                            d,
-                                            xb + static_cast<size_t>(
-                                                         cands[ci + 2]) *
-                                                            d,
-                                            xb + static_cast<size_t>(
-                                                         cands[ci + 3]) *
-                                                            d,
-                                            d,
-                                            d0,
-                                            d1,
-                                            d2,
-                                            d3);
-                                    arr[ci + 0] = {d0, cands[ci + 0]};
-                                    arr[ci + 1] = {d1, cands[ci + 1]};
-                                    arr[ci + 2] = {d2, cands[ci + 2]};
-                                    arr[ci + 3] = {d3, cands[ci + 3]};
-                                }
-                                for (; ci < n_existing; ++ci) {
-                                    arr[ci] = {
-                                            simd_l2_1(
-                                                    x_node,
-                                                    xb + static_cast<size_t>(
-                                                                 cands[ci]) *
-                                                                    d,
-                                                    d),
-                                            cands[ci]};
+                                // Reuse cached exact distance + pruned flag fo
+                                // existing neighbors; incoming reverse edges
+                                // already carry exact distance.
+                                for (size_t ci = 0; ci < n_existing; ++ci) {
+                                    if (ex_slots[ci].dist >= 0.0f) {
+                                        arr[ci] = {
+                                                ex_slots[ci].dist,
+                                                cands[ci],
+                                                ex_slots[ci].pruned};
+                                    } else {
+                                        arr[ci] = {
+                                                simd_l2_1(
+                                                        x_node,
+                                                        xb +
+                                                                static_cast<
+                                                                        size_t>(
+                                                                        cands[ci]) *
+                                                                        d,
+                                                        d),
+                                                cands[ci],
+                                                0};
+                                    }
                                 }
                                 for (size_t ii = 0; ii < n_new_inc; ++ii) {
                                     arr[n_existing + ii] = {
                                             incoming[ii].second,
-                                            incoming[ii].first};
+                                            incoming[ii].first,
+                                            0};
                                 }
                                 std::sort(
                                         arr.begin(),
                                         arr.end(),
-                                        [](const auto& a, const auto& c) {
-                                            if (a.first != c.first) {
-                                                return a.first < c.first;
+                                        [](const BuildCand& a,
+                                           const BuildCand& c) {
+                                            if (a.dist != c.dist) {
+                                                return a.dist < c.dist;
                                             }
-                                            return a.second < c.second;
+                                            return a.id < c.id;
                                         });
 
                                 size_t pruned_size = static_cast<size_t>(
@@ -1947,13 +2326,18 @@ static void hnsw_flat_add_l2_core(
                                         pruned_size,
                                         keep_max_size_level0 && (level == 0),
                                         kept,
-                                        outsiders);
+                                        outsiders,
+                                        kept_new);
                                 size_t w = begin;
-                                for (storage_idx_t v : kept) {
-                                    hnsw.neighbors[w++] = v;
+                                for (const auto& kc : kept) {
+                                    hnsw.neighbors[w] = kc.id;
+                                    nb_slots[w] = {kc.dist, kc.pruned};
+                                    ++w;
                                 }
                                 while (w < end) {
-                                    hnsw.neighbors[w++] = -1;
+                                    hnsw.neighbors[w] = -1;
+                                    nb_slots[w] = {-1.0f, 0};
+                                    ++w;
                                 }
                             }
                             g = h;
