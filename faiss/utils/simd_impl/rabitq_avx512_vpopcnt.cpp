@@ -248,6 +248,34 @@ void bitwise_q4_dots_compact<SIMDLevel::AVX512_VPOPCNT>(
     }
 }
 
+static inline __m128 hsum4_epi64_to_ps(
+        __m512i a0,
+        __m512i a1,
+        __m512i a2,
+        __m512i a3) {
+    const __m256i r0 = _mm256_add_epi64(
+            _mm512_castsi512_si256(a0), _mm512_extracti64x4_epi64(a0, 1));
+    const __m256i r1 = _mm256_add_epi64(
+            _mm512_castsi512_si256(a1), _mm512_extracti64x4_epi64(a1, 1));
+    const __m256i r2 = _mm256_add_epi64(
+            _mm512_castsi512_si256(a2), _mm512_extracti64x4_epi64(a2, 1));
+    const __m256i r3 = _mm256_add_epi64(
+            _mm512_castsi512_si256(a3), _mm512_extracti64x4_epi64(a3, 1));
+    const __m256i t01 = _mm256_add_epi64(
+            _mm256_unpacklo_epi64(r0, r1), _mm256_unpackhi_epi64(r0, r1));
+    const __m256i t23 = _mm256_add_epi64(
+            _mm256_unpacklo_epi64(r2, r3), _mm256_unpackhi_epi64(r2, r3));
+    const __m128i s01 = _mm_add_epi64(
+            _mm256_castsi256_si128(t01), _mm256_extracti128_si256(t01, 1));
+    const __m128i s23 = _mm_add_epi64(
+            _mm256_castsi256_si128(t23), _mm256_extracti128_si256(t23, 1));
+    const __m128 packed = _mm_shuffle_ps(
+            _mm_castsi128_ps(s01),
+            _mm_castsi128_ps(s23),
+            _MM_SHUFFLE(2, 0, 2, 0));
+    return _mm_cvtepi32_ps(_mm_castps_si128(packed));
+}
+
 template <>
 size_t scan_stage1_strided_q4<SIMDLevel::AVX512_VPOPCNT>(
         const uint8_t* query_planes,
@@ -411,16 +439,8 @@ size_t scan_stage1_strided_q4<SIMDLevel::AVX512_VPOPCNT>(
                     _mm512_slli_epi64(
                             _mm512_popcnt_epi64(_mm512_and_si512(q3, x3)), 3));
 
-            const __m128 vdot = _mm_setr_ps(
-                    static_cast<float>(_mm512_reduce_add_epi64(s0)),
-                    static_cast<float>(_mm512_reduce_add_epi64(s1)),
-                    static_cast<float>(_mm512_reduce_add_epi64(s2)),
-                    static_cast<float>(_mm512_reduce_add_epi64(s3)));
-            const __m128 vpop = _mm_setr_ps(
-                    static_cast<float>(_mm512_reduce_add_epi64(p0)),
-                    static_cast<float>(_mm512_reduce_add_epi64(p1)),
-                    static_cast<float>(_mm512_reduce_add_epi64(p2)),
-                    static_cast<float>(_mm512_reduce_add_epi64(p3)));
+            const __m128 vdot = hsum4_epi64_to_ps(s0, s1, s2, s3);
+            const __m128 vpop = hsum4_epi64_to_ps(p0, p1, p2, p3);
             eval_4(j,
                    reinterpret_cast<const float*>(c0 + sign_bytes),
                    reinterpret_cast<const float*>(c1p + sign_bytes),

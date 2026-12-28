@@ -628,21 +628,23 @@ void IndexIVFRaBitQFastScan::search_preassigned(
         std::fill(distances, distances + n_sz * k_sz, neutral_f32);
         std::fill(labels, labels + n_sz * k_sz, idx_t(-1));
 
+        const bool use_omp =
+                (omp_get_max_threads() > 1) && (active_lists.size() > 1);
         struct alignas(64) QuerySync {
             std::atomic<uint8_t> lock{0};
             std::atomic<float> thr{0.0f};
         };
-        std::vector<QuerySync> qsync(n_sz);
-        for (size_t q = 0; q < n_sz; ++q) {
-            qsync[q].thr.store(neutral_f32, std::memory_order_relaxed);
+        std::vector<QuerySync> qsync(use_omp ? n_sz : 0);
+        if (use_omp) {
+            for (size_t q = 0; q < n_sz; ++q) {
+                qsync[q].thr.store(neutral_f32, std::memory_order_relaxed);
+            }
         }
 
         const int max_qbs_batch =
                 (this->qbs2 > 0 && this->qbs2 <= 12)
                 ? static_cast<int>(this->qbs2)
                 : 12;
-        const bool use_omp =
-                (omp_get_max_threads() > 1) && (active_lists.size() > 1);
         size_t ndis = 0;
         size_t nlist_visited = 0;
 
@@ -795,17 +797,12 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                             (delta * sum_qq + d_sz * v_min);
                                     batch_qr_l2[lq] = qr_l2;
 
-                                    const float thr = qsync[qno].thr.load(
-                                            std::memory_order_relaxed);
+                                    const float thr = use_omp
+                                            ? qsync[qno].thr.load(
+                                                      std::memory_order_relaxed)
+                                            : distances[qno * k_sz];
                                     float* hd = local_h_dis.data() + lq * k_sz;
-                                    uint32_t* hp =
-                                            local_h_pos.data() + lq * k_sz;
-                                    std::fill(hd, hd + k_sz, thr);
-                                    std::fill(
-                                            hp,
-                                            hp + k_sz,
-                                            std::numeric_limits<
-                                                    uint32_t>::max());
+                                    hd[0] = thr;
                                     local_n_pushed[lq] = 0;
                                 }
 
@@ -877,10 +874,10 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                                     resolved_hits[j].second);
                                         }
                                     }
-                                    qsync[qno].thr.store(
-                                            g_dis[0],
-                                            std::memory_order_relaxed);
                                     if (use_omp) {
+                                        qsync[qno].thr.store(
+                                                g_dis[0],
+                                                std::memory_order_relaxed);
                                         qsync[qno].lock.store(
                                                 0, std::memory_order_release);
                                     }

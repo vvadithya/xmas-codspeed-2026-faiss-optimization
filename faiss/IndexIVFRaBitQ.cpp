@@ -366,6 +366,9 @@ void IndexIVFRaBitQ::search_preassigned(
 
         with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_BASE_WITH_VPOPCNT>(
                 [&]<SIMDLevel SL>() {
+                    with_selected_simd_levels<
+                            rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
+                            [&]<SIMDLevel QSL>() {
 #pragma omp for schedule(dynamic, 4)
                     for (int64_t q = 0; q < n; ++q) {
                         const float* xq = x + static_cast<size_t>(q) * d_sz;
@@ -404,37 +407,30 @@ void IndexIVFRaBitQ::search_preassigned(
                             float v_min = 0.0f;
                             float v_max = 0.0f;
                             size_t sum_qq = 0;
-                            with_selected_simd_levels<
-                                    rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
-                                    [&]<SIMDLevel QSL>() {
-                                        rabitq::subtract_centroid_l2_minmax<
-                                                QSL>(
-                                                xq,
-                                                c_ptr,
-                                                d_sz,
-                                                tls_rotated_q.data(),
-                                                true,
-                                                qr_l2,
-                                                v_min,
-                                                v_max);
-                                        const float delta =
-                                                (v_max - v_min) / 15.0f;
-                                        if (delta <= 0.0f) {
-                                            std::memset(
-                                                    tls_rearranged_raw.data(),
-                                                    0,
-                                                    code_size_base * 4);
-                                        } else {
-                                            rabitq::quantize_and_rearrange_q4<
-                                                    QSL>(
-                                                    tls_rotated_q.data(),
-                                                    d_sz,
-                                                    v_min,
-                                                    1.0f / delta,
-                                                    tls_rearranged_raw.data(),
-                                                    sum_qq);
-                                        }
-                                    });
+                            rabitq::subtract_centroid_l2_minmax<QSL>(
+                                    xq,
+                                    c_ptr,
+                                    d_sz,
+                                    tls_rotated_q.data(),
+                                    true,
+                                    qr_l2,
+                                    v_min,
+                                    v_max);
+                            const float delta_q = (v_max - v_min) / 15.0f;
+                            if (delta_q <= 0.0f) {
+                                std::memset(
+                                        tls_rearranged_raw.data(),
+                                        0,
+                                        code_size_base * 4);
+                            } else {
+                                rabitq::quantize_and_rearrange_q4<QSL>(
+                                        tls_rotated_q.data(),
+                                        d_sz,
+                                        v_min,
+                                        1.0f / delta_q,
+                                        tls_rearranged_raw.data(),
+                                        sum_qq);
+                            }
 
                             const float delta = (v_max - v_min) / 15.0f;
                             const float c1 = 2.0f * delta * inv_d_sqrt;
@@ -470,6 +466,16 @@ void IndexIVFRaBitQ::search_preassigned(
 
                             size_t ri = 0;
                             for (; ri + 4 <= nref; ri += 4) {
+                                if (ri + 8 <= nref) {
+                                    for (int u = 4; u < 8; ++u) {
+                                        const uint8_t* ep = codes +
+                                                tls_ref_list[ri + u] *
+                                                        code_size +
+                                                ex_offset;
+                                        __builtin_prefetch(ep, 0, 3);
+                                        __builtin_prefetch(ep + 64, 0, 3);
+                                    }
+                                }
                                 const uint8_t* sptrs[4];
                                 const uint8_t* eptrs[4];
                                 for (int u = 0; u < 4; ++u) {
@@ -569,6 +575,7 @@ void IndexIVFRaBitQ::search_preassigned(
                                 g_ids,
                                 sizeof(idx_t) * k_sz);
                     }
+                            });
                 });
     }
     add_search_stats(n, nlist_visited, ndis, nheap_updates, stats);

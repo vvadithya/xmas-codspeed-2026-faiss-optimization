@@ -386,6 +386,11 @@ struct ListMajorU16Handler {
                 mask &= mask - 1;
                 const uint16_t d = d32tab[j];
                 if (C::cmp(h_dis[0], d)) {
+                    if (local_n_pushed[q] == 0) {
+                        std::fill_n(h_dis + 1, k - 1, h_dis[0]);
+                        std::fill_n(
+                                h_pos, k, std::numeric_limits<uint32_t>::max());
+                    }
                     heap_replace_top<C>(
                             k,
                             h_dis,
@@ -466,6 +471,11 @@ struct ListMajorRaBitQ1L2Handler {
             for (int h = 0; h < nhits; ++h) {
                 const float ad = hit_dis[h];
                 if (ad < h_dis[0]) {
+                    if (local_n_pushed[q] == 0) {
+                        std::fill_n(h_dis + 1, k - 1, h_dis[0]);
+                        std::fill_n(
+                                h_pos, k, std::numeric_limits<uint32_t>::max());
+                    }
                     heap_replace_top<CMax<float, uint32_t>>(
                             k,
                             h_dis,

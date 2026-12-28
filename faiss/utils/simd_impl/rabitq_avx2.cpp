@@ -1593,7 +1593,7 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX2>(
     const __m256i bit_pos = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
     const __m256i mask7 = _mm256_set1_epi32(7);
     const __m256i eight = _mm256_set1_epi32(8);
-    const __m256 v_cb = _mm256_set1_ps(cb);
+    __m256 q_sum_v = _mm256_setzero_ps();
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     __m256 acc2 = _mm256_setzero_ps();
@@ -1612,7 +1612,7 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX2>(
                 _mm256_and_si256(_mm256_set1_epi32(sb), bit_pos), bit_pos);
         const __m256i code =
                 _mm256_or_si256(ex, _mm256_and_si256(sb_eq, eight));
-        return _mm256_add_ps(_mm256_cvtepi32_ps(code), v_cb);
+        return _mm256_cvtepi32_ps(code);
     };
 
     const uint8_t* s0 = sign_ptrs[0];
@@ -1627,6 +1627,7 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX2>(
     size_t i = 0;
     for (; i + 8 <= d; i += 8) {
         const __m256 rq = _mm256_loadu_ps(rotated_q + i);
+        q_sum_v = _mm256_add_ps(q_sum_v, rq);
         const size_t boff = i >> 3;
         const size_t eoff = boff * 3;
         acc0 = _mm256_fmadd_ps(rq, unpack8(s0[boff], e0 + eoff), acc0);
@@ -1635,10 +1636,11 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX2>(
         acc3 = _mm256_fmadd_ps(rq, unpack8(s3[boff], e3 + eoff), acc3);
     }
 
-    out[0] = hsum_avx2(acc0);
-    out[1] = hsum_avx2(acc1);
-    out[2] = hsum_avx2(acc2);
-    out[3] = hsum_avx2(acc3);
+    const float bias = cb * hsum_avx2(q_sum_v);
+    out[0] = hsum_avx2(acc0) + bias;
+    out[1] = hsum_avx2(acc1) + bias;
+    out[2] = hsum_avx2(acc2) + bias;
+    out[3] = hsum_avx2(acc3) + bias;
     if (i < d) {
         for (int u = 0; u < 4; ++u) {
             out[u] += ip_scalar(sign_ptrs[u], ex_ptrs[u], rotated_q, i, d, 3, cb);

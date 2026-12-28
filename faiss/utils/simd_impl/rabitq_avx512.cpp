@@ -1639,7 +1639,7 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
             0, 3, 6, 9, 12, 15, 18, 21, 0, 3, 6, 9, 12, 15, 18, 21);
     const __m512i mask7 = _mm512_set1_epi32(7);
     const __m512i eight = _mm512_set1_epi32(8);
-    const __m512 v_cb = _mm512_set1_ps(cb);
+    __m512 q_sum_v = _mm512_setzero_ps();
     __m512 acc0 = _mm512_setzero_ps();
     __m512 acc1 = _mm512_setzero_ps();
     __m512 acc2 = _mm512_setzero_ps();
@@ -1665,7 +1665,7 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
                 _mm512_and_si512(_mm512_srlv_epi32(raw, shifts), mask7);
         const __m512i code = _mm512_mask_or_epi32(
                 ex, static_cast<__mmask16>(sb16), ex, eight);
-        return _mm512_add_ps(_mm512_cvtepi32_ps(code), v_cb);
+        return _mm512_cvtepi32_ps(code);
     };
 
     const uint8_t* s0 = sign_ptrs[0];
@@ -1680,6 +1680,7 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
     size_t i = 0;
     for (; i + 16 <= d; i += 16) {
         const __m512 rq = _mm512_loadu_ps(rotated_q + i);
+        q_sum_v = _mm512_add_ps(q_sum_v, rq);
         const size_t boff = i >> 3;
         const size_t eoff = boff * 3;
         acc0 = _mm512_fmadd_ps(rq, unpack16(s0, e0, boff, eoff), acc0);
@@ -1688,10 +1689,11 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
         acc3 = _mm512_fmadd_ps(rq, unpack16(s3, e3, boff, eoff), acc3);
     }
 
-    out[0] = _mm512_reduce_add_ps(acc0);
-    out[1] = _mm512_reduce_add_ps(acc1);
-    out[2] = _mm512_reduce_add_ps(acc2);
-    out[3] = _mm512_reduce_add_ps(acc3);
+    const float bias = cb * _mm512_reduce_add_ps(q_sum_v);
+    out[0] = _mm512_reduce_add_ps(acc0) + bias;
+    out[1] = _mm512_reduce_add_ps(acc1) + bias;
+    out[2] = _mm512_reduce_add_ps(acc2) + bias;
+    out[3] = _mm512_reduce_add_ps(acc3) + bias;
     if (i < d) {
         for (int u = 0; u < 4; ++u) {
             out[u] += ip_scalar(sign_ptrs[u], ex_ptrs[u], rotated_q, i, d, 3, cb);
