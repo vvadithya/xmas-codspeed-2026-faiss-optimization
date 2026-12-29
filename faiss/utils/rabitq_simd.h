@@ -1237,6 +1237,321 @@ bool quantize_rotated_q_i8<SIMDLevel::AVX512_VPOPCNT>(
         float& ip_err_out,
         float& bias_out);
 
+template <>
+bool quantize_rotated_q_i8<SIMDLevel::AVX2>(
+        const float* __restrict rq,
+        size_t d,
+        float s2_err_scale,
+        int8_t* __restrict qi8,
+        float& scale_out,
+        float& ip_err_out,
+        float& bias_out);
+
+/// Unpack a 4-bit RaBitQ code (sign_bits + 3-bit packed ex_code) into uint8[d]
+/// values in [0, 15].
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void unpack_4bit_code_u8(
+        const uint8_t* __restrict sign_bits,
+        const uint8_t* __restrict ex_code,
+        size_t d,
+        uint8_t* __restrict out_u8) {
+    for (size_t k = 0; k < d; ++k) {
+        const size_t bp = k * 3;
+        const size_t bi = bp >> 3;
+        const size_t bo = bp & 7;
+        unsigned raw = ex_code[bi];
+        if (bo + 3 > 8) {
+            raw |= static_cast<unsigned>(ex_code[bi + 1]) << 8;
+        }
+        const uint8_t ex_v = static_cast<uint8_t>((raw >> bo) & 7u);
+        const uint8_t sb = static_cast<uint8_t>(
+                (sign_bits[k >> 3] >> (k & 7)) & 1u);
+        out_u8[k] = static_cast<uint8_t>((sb << 3) | ex_v);
+    }
+}
+
+template <>
+void unpack_4bit_code_u8<SIMDLevel::AVX2>(
+        const uint8_t* __restrict sign_bits,
+        const uint8_t* __restrict ex_code,
+        size_t d,
+        uint8_t* __restrict out_u8);
+
+template <>
+void unpack_4bit_code_u8<SIMDLevel::AVX512>(
+        const uint8_t* __restrict sign_bits,
+        const uint8_t* __restrict ex_code,
+        size_t d,
+        uint8_t* __restrict out_u8);
+
+template <>
+void unpack_4bit_code_u8<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* __restrict sign_bits,
+        const uint8_t* __restrict ex_code,
+        size_t d,
+        uint8_t* __restrict out_u8);
+
+/// 4-way integer dot product between unpacked uint8[d_pad] RaBitQ4 codes and
+/// int8[d_pad] quantized query. Caller must zero-pad both to d_pad (multiple of 64).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void dot_u8_i8_unpacked_4(
+        const uint8_t* const* u8_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d_pad,
+        int32_t out[4]) {
+    for (int u = 0; u < 4; ++u) {
+        int32_t s = 0;
+        const uint8_t* p = u8_ptrs[u];
+        for (size_t i = 0; i < d_pad; ++i) {
+            s += static_cast<int32_t>(p[i]) * static_cast<int32_t>(q_i8[i]);
+        }
+        out[u] = s;
+    }
+}
+
+template <>
+void dot_u8_i8_unpacked_4<SIMDLevel::AVX2>(
+        const uint8_t* const* u8_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d_pad,
+        int32_t out[4]);
+
+template <>
+void dot_u8_i8_unpacked_4<SIMDLevel::AVX512>(
+        const uint8_t* const* u8_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d_pad,
+        int32_t out[4]);
+
+template <>
+void dot_u8_i8_unpacked_4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const* u8_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d_pad,
+        int32_t out[4]);
+
+/// 4-way FP32 inner product between unpacked uint8[d] RaBitQ4 codes and
+/// float[d] rotated query plus constant bias term cb * sum(rotated_q).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void compute_ip_u8_batch_4(
+        const uint8_t* const* u8_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float out[4]) {
+    float qsum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (size_t i = 0; i < d; ++i) {
+        const float q = rotated_q[i];
+        qsum += q;
+        a0 += q * static_cast<float>(u8_ptrs[0][i]);
+        a1 += q * static_cast<float>(u8_ptrs[1][i]);
+        a2 += q * static_cast<float>(u8_ptrs[2][i]);
+        a3 += q * static_cast<float>(u8_ptrs[3][i]);
+    }
+    const float bias = cb * qsum;
+    out[0] = a0 + bias;
+    out[1] = a1 + bias;
+    out[2] = a2 + bias;
+    out[3] = a3 + bias;
+}
+
+template <>
+void compute_ip_u8_batch_4<SIMDLevel::AVX2>(
+        const uint8_t* const* u8_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float out[4]);
+
+template <>
+void compute_ip_u8_batch_4<SIMDLevel::AVX512>(
+        const uint8_t* const* u8_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float out[4]);
+
+template <>
+void compute_ip_u8_batch_4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const* u8_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float out[4]);
+
+} // namespace faiss::rabitq::multibit
+
+namespace faiss::rabitq {
+
+/// Build 16-byte vpshufb lookup tables per 4-dim group for list-major 4-bit
+/// RaBitQ Stage-1 scanning (lut_out has size (d/4) * 16 bytes).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void build_q4_nibble_lut(
+        const float* __restrict rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* __restrict lut_out,
+        size_t& sum_qq) {
+    const float v_min_inv = v_min * inv_delta;
+    size_t sq = 0;
+    const size_t m_nib = d >> 2;
+    for (size_t g = 0; g < m_nib; ++g) {
+        uint8_t qv[4];
+        for (int u = 0; u < 4; ++u) {
+            float sc = rq[g * 4 + u] * inv_delta - v_min_inv;
+            if (sc < 0.0f) {
+                sc = 0.0f;
+            } else if (sc > 15.0f) {
+                sc = 15.0f;
+            }
+            qv[u] = static_cast<uint8_t>(static_cast<int>(sc + 0.5f));
+            sq += qv[u];
+        }
+        uint8_t* dst = lut_out + g * 16;
+        for (uint8_t b = 0; b < 16; ++b) {
+            dst[b] = static_cast<uint8_t>(
+                    ((b & 1) ? qv[0] : 0) + ((b & 2) ? qv[1] : 0) +
+                    ((b & 4) ? qv[2] : 0) + ((b & 8) ? qv[3] : 0));
+        }
+    }
+    sum_qq = sq;
+}
+
+template <>
+void build_q4_nibble_lut<SIMDLevel::AVX2>(
+        const float* __restrict rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* __restrict lut_out,
+        size_t& sum_qq);
+
+template <>
+void build_q4_nibble_lut<SIMDLevel::AVX512>(
+        const float* __restrict rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* __restrict lut_out,
+        size_t& sum_qq);
+
+template <>
+void build_q4_nibble_lut<SIMDLevel::AVX512_VPOPCNT>(
+        const float* __restrict rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* __restrict lut_out,
+        size_t& sum_qq);
+
+/// Scan list-major transposed nibble-packed sign bits against 16-byte LUTs
+/// with SoA factors (AVX2 kBlk=32, AVX512 kBlk=64). Writes surviving vector
+/// indices into ref_out and returns their count.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline size_t scan_stage1_nibble_lut(
+        const uint8_t* __restrict lut,
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out) {
+    (void)lut;
+    (void)nib_pack;
+    (void)pop;
+    (void)fac0;
+    (void)fac1;
+    (void)fac2;
+    (void)m_nib;
+    (void)list_size;
+    (void)is_l2;
+    (void)qr_l2;
+    (void)c1;
+    (void)c2;
+    (void)c34;
+    (void)g_error;
+    (void)qr_norm_ip;
+    (void)thresh;
+    (void)ref_out;
+    return 0;
+}
+
+template <>
+size_t scan_stage1_nibble_lut<SIMDLevel::AVX2>(
+        const uint8_t* __restrict lut,
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out);
+
+template <>
+size_t scan_stage1_nibble_lut<SIMDLevel::AVX512>(
+        const uint8_t* __restrict lut,
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out);
+
+template <>
+size_t scan_stage1_nibble_lut<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* __restrict lut,
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out);
+
+} // namespace faiss::rabitq
+
+namespace faiss::rabitq::multibit {
+
 /**
  * compute_inner_product with the sign term supplied by the caller:
  *

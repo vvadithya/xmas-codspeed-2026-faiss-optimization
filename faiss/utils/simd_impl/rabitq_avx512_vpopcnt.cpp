@@ -976,4 +976,142 @@ bool quantize_rotated_q_i8<SIMDLevel::AVX512_VPOPCNT>(
             rq, d, s2_err_scale, qi8, scale_out, ip_err_out, bias_out);
 }
 
+template <>
+void unpack_4bit_code_u8<SIMDLevel::AVX512>(
+        const uint8_t* __restrict sign_bits,
+        const uint8_t* __restrict ex_code,
+        size_t d,
+        uint8_t* __restrict out_u8);
+
+template <>
+void unpack_4bit_code_u8<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* __restrict sign_bits,
+        const uint8_t* __restrict ex_code,
+        size_t d,
+        uint8_t* __restrict out_u8) {
+    unpack_4bit_code_u8<SIMDLevel::AVX512>(sign_bits, ex_code, d, out_u8);
+}
+
+template <>
+void dot_u8_i8_unpacked_4<SIMDLevel::AVX512>(
+        const uint8_t* const* u8_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d_pad,
+        int32_t out[4]);
+
+template <>
+void dot_u8_i8_unpacked_4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const* u8_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d_pad,
+        int32_t out[4]) {
+    dot_u8_i8_unpacked_4<SIMDLevel::AVX512>(u8_ptrs, q_i8, d_pad, out);
+}
+
+template <>
+void compute_ip_u8_batch_4<SIMDLevel::AVX512>(
+        const uint8_t* const* u8_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float out[4]);
+
+template <>
+void compute_ip_u8_batch_4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const* u8_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float out[4]) {
+    compute_ip_u8_batch_4<SIMDLevel::AVX512>(u8_ptrs, rotated_q, d, cb, out);
+}
+
+} // namespace faiss::rabitq::multibit
+
+namespace faiss::rabitq {
+
+template <>
+void build_q4_nibble_lut<SIMDLevel::AVX512>(
+        const float* __restrict rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* __restrict lut_out,
+        size_t& sum_qq);
+
+template <>
+void build_q4_nibble_lut<SIMDLevel::AVX512_VPOPCNT>(
+        const float* __restrict rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* __restrict lut_out,
+        size_t& sum_qq) {
+    build_q4_nibble_lut<SIMDLevel::AVX512>(
+            rq, d, v_min, inv_delta, lut_out, sum_qq);
+}
+
+template <>
+size_t scan_stage1_nibble_lut<SIMDLevel::AVX512>(
+        const uint8_t* __restrict lut,
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out);
+
+template <>
+size_t scan_stage1_nibble_lut<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* __restrict lut,
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out) {
+    return scan_stage1_nibble_lut<SIMDLevel::AVX512>(
+            lut,
+            nib_pack,
+            pop,
+            fac0,
+            fac1,
+            fac2,
+            m_nib,
+            list_size,
+            is_l2,
+            qr_l2,
+            c1,
+            c2,
+            c34,
+            g_error,
+            qr_norm_ip,
+            thresh,
+            ref_out);
+}
+
+} // namespace faiss::rabitq
+
+namespace faiss::rabitq::multibit {
+
 } // namespace faiss::rabitq::multibit
