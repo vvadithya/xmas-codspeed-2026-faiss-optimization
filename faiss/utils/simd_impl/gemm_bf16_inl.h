@@ -94,6 +94,32 @@ FAISS_ALWAYS_INLINE void transpose_8x8_u32_strided(
             _mm256_permute2f128_ps(s3, s7, 0x31));
 }
 
+struct LbCand {
+    float lb;
+    uint32_t j;
+};
+
+FAISS_ALWAYS_INLINE void maxheap_replace_top_val(
+        size_t k,
+        float* __restrict hd,
+        float val) {
+    size_t i = 0;
+    for (;;) {
+        const size_t l = 2 * i + 1;
+        if (l >= k) {
+            break;
+        }
+        const size_t r = l + 1;
+        const size_t child = (r < k && hd[r] > hd[l]) ? r : l;
+        if (!(hd[child] > val)) {
+            break;
+        }
+        hd[i] = hd[child];
+        i = child;
+    }
+    hd[i] = val;
+}
+
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
 
@@ -658,6 +684,93 @@ direct_16x1_bf16_avx512(
     _mm_storeu_ps(ip_out + 12, reduce_4x16_ps(a12, a13, a14, a15));
     if (compute_yn) {
         yn_out = _mm512_reduce_add_ps(ny0);
+    }
+}
+
+// Deferred exact rescore collector for Zen 5 BF16 (16-wide SIMD).
+// Collects (lb, j) candidates passing lb < ub_d[0] while maintaining an exact
+// upper-bound max-heap ub_d[0..k-1] with ZERO fvec_L2sqr calls during GEMM!
+FAISS_ALWAYS_INLINE void collect_panel_knn_bf16_cs_avx512(
+        const float* yn2_panel,
+        const float* ynorm_panel,
+        const float* yerr_panel,
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float xnq2,
+        float xnorm_q,
+        float xerr_q,
+        float eps_margin,
+        float* ub_d,
+        std::vector<LbCand>& cands) {
+    float tq = ub_d[0];
+    const __m512 vxnq = _mm512_set1_ps(xnq2);
+    const __m512 vneg2 = _mm512_set1_ps(-2.0f);
+    const __m512 veq2 = _mm512_set1_ps(2.0f * xerr_q);
+    const __m512 vqpe2 = _mm512_set1_ps(2.0f * (xnorm_q + xerr_q));
+    const __m512 veps = _mm512_set1_ps(eps_margin);
+    __m512 vtq = _mm512_set1_ps(tq);
+
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        const __m512 vnsum = _mm512_add_ps(vxnq, _mm512_loadu_ps(yn2_panel + c));
+        const __m512 vraw =
+                _mm512_fmadd_ps(vneg2, _mm512_load_ps(ip_row + c), vnsum);
+        const __m512 vcs = _mm512_fmadd_ps(
+                veq2,
+                _mm512_loadu_ps(ynorm_panel + c),
+                _mm512_mul_ps(vqpe2, _mm512_loadu_ps(yerr_panel + c)));
+        const __m512 vmarg = _mm512_fmadd_ps(veps, vnsum, vcs);
+        const __m512 vlb = _mm512_sub_ps(vraw, vmarg);
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vlb, vtq, _CMP_NGT_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float nsum = xnq2 + yn2_panel[cc];
+            const float raw = nsum - 2.0f * ip_row[cc];
+            const float marg = 2.0f *
+                            (xerr_q * ynorm_panel[cc] +
+                             (xnorm_q + xerr_q) * yerr_panel[cc]) +
+                    nsum * eps_margin;
+            const float lb = raw - marg;
+            if (!(lb > tq) || nsum < 1e-30f) {
+                cands.push_back({nsum < 1e-30f
+                                         ? -std::numeric_limits<float>::infinity()
+                                         : lb,
+                                 static_cast<uint32_t>(j)});
+                const float ub = raw + marg;
+                if (nsum >= 1e-30f && std::isfinite(ub) && ub < tq) {
+                    maxheap_replace_top_val(k, ub_d, ub);
+                    tq = ub_d[0];
+                    vtq = _mm512_set1_ps(tq);
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float nsum = xnq2 + yn2_panel[c];
+        const float raw = nsum - 2.0f * ip_row[c];
+        const float marg = 2.0f *
+                        (xerr_q * ynorm_panel[c] +
+                         (xnorm_q + xerr_q) * yerr_panel[c]) +
+                nsum * eps_margin;
+        const float lb = raw - marg;
+        if (!(lb > tq) || nsum < 1e-30f) {
+            cands.push_back({nsum < 1e-30f
+                                     ? -std::numeric_limits<float>::infinity()
+                                     : lb,
+                             static_cast<uint32_t>(j)});
+            const float ub = raw + marg;
+            if (nsum >= 1e-30f && std::isfinite(ub) && ub < tq) {
+                maxheap_replace_top_val(k, ub_d, ub);
+                tq = ub_d[0];
+            }
+        }
     }
 }
 
