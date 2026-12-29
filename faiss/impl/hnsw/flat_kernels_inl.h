@@ -32,6 +32,7 @@
 
 namespace faiss {
 
+namespace {
 namespace hnsw_flat_detail {
 
 using storage_idx_t = HNSW::storage_idx_t;
@@ -1966,10 +1967,9 @@ static void hnsw_flat_add_l2_core(
         storage_idx_t src;
         float dist;
     };
-    std::vector<Edge> reverse_edges;
 
     RandomGenerator rng2(789);
-    constexpr int kBucketBits = 8;
+    constexpr int kBucketBits = 6;
     constexpr uint32_t kNumBuckets = 1u << kBucketBits;
     constexpr uint32_t kBucketMask = kNumBuckets - 1;
 
@@ -1990,14 +1990,26 @@ static void hnsw_flat_add_l2_core(
         }
     }
 
-    std::atomic<size_t> edge_counter{0};
+    struct alignas(64) ThreadBuckets {
+        uint64_t touched = 0;
+        std::vector<Edge> b[kNumBuckets];
+    };
+
     std::atomic<bool> interrupt{false};
-    size_t bstart[kNumBuckets + 1] = {};
     bool raise_entry_point = false;
 
     const bool use_par = (n >= 4 && omp_get_max_threads() > 1);
-#pragma omp parallel if (use_par)
+    const int nt_max = use_par ? omp_get_max_threads() : 1;
+    std::vector<ThreadBuckets> thr_buckets(static_cast<size_t>(nt_max));
+
+#pragma omp parallel num_threads(nt_max) if (use_par)
     {
+        const int tid = use_par ? omp_get_thread_num() : 0;
+        const int nt_cur = use_par ? omp_get_num_threads() : 1;
+        ThreadBuckets& my_tb = thr_buckets[static_cast<size_t>(tid)];
+        std::vector<Edge> bucket_edges;
+        bucket_edges.reserve(128);
+
         // Allocated ONCE per thread across all levels & theta batches!
         BuildBitset vt;
         vt.ensure(ntotal);
@@ -2023,6 +2035,244 @@ static void hnsw_flat_add_l2_core(
         std::vector<LocalRevEdge> pt_reverse_edges;
         pt_reverse_edges.reserve(128);
         size_t counter = 0;
+
+        auto compute_point_forward = [&](storage_idx_t pt_id) {
+            const int lvl = hnsw.levels[pt_id] - 1;
+            const float* xq = xb + static_cast<size_t>(pt_id) * d;
+
+            storage_idx_t nearest = hnsw.entry_point;
+            float d_nearest =
+                    simd_l2_1(xq, xb + static_cast<size_t>(nearest) * d, d);
+
+            int level = hnsw.max_level;
+            for (; level > lvl; level--) {
+                greedy_descent_flat_l2(
+                        hnsw, xb, sc, d, pt_id, level, nearest, d_nearest);
+            }
+
+            pt_reverse_edges.clear();
+            for (; level >= 0; level--) {
+                search_level_flat_l2(
+                        hnsw,
+                        xb,
+                        sc,
+                        d,
+                        pt_id,
+                        nearest,
+                        d_nearest,
+                        level,
+                        vt,
+                        pool,
+                        unvis);
+
+                const size_t M = static_cast<size_t>(hnsw.nb_neighbors(level));
+                size_t begin, end;
+                hnsw.neighbor_range(pt_id, level, &begin, &end);
+
+                if (static_cast<size_t>(pool.sz) <= M) {
+                    size_t w = begin;
+                    for (int p = 0; p < pool.sz; ++p) {
+                        storage_idx_t oid = pool.data[p].id;
+                        if (oid == pt_id) {
+                            continue;
+                        }
+                        hnsw.neighbors[w] = oid;
+                        nb_slots[w] = {pool.data[p].dis, 0};
+                        ++w;
+                        pt_reverse_edges.push_back(
+                                {oid, level, pool.data[p].dis});
+                    }
+                    while (w < end) {
+                        hnsw.neighbors[w] = -1;
+                        nb_slots[w] = {-1.0f, 0};
+                        ++w;
+                    }
+                } else {
+                    arr.clear();
+                    for (int p = 0; p < pool.sz; ++p) {
+                        arr.push_back({pool.data[p].dis, pool.data[p].id, 0});
+                    }
+                    shrink_neighbors_flat_l2(
+                            xb,
+                            sc,
+                            d,
+                            arr,
+                            M,
+                            M,
+                            keep_max_size_level0 && (level == 0),
+                            kept,
+                            outsiders,
+                            kept_new);
+                    size_t w = begin;
+                    for (const auto& kc : kept) {
+                        if (kc.id == pt_id) {
+                            continue;
+                        }
+                        hnsw.neighbors[w] = kc.id;
+                        nb_slots[w] = {kc.dist, kc.pruned};
+                        ++w;
+                        pt_reverse_edges.push_back({kc.id, level, kc.dist});
+                    }
+                    while (w < end) {
+                        hnsw.neighbors[w] = -1;
+                        nb_slots[w] = {-1.0f, 0};
+                        ++w;
+                    }
+                }
+            }
+        };
+
+        auto merge_group = [&](Edge* p, size_t m) {
+            std::sort(p, p + m, [](const Edge& a, const Edge& c) {
+                if (a.level != c.level) {
+                    return a.level < c.level;
+                }
+                return a.dest < c.dest;
+            });
+            size_t g = 0;
+            while (g < m) {
+                size_t h = g + 1;
+                while (h < m && p[h].level == p[g].level &&
+                       p[h].dest == p[g].dest) {
+                    h++;
+                }
+                const storage_idx_t node = p[g].dest;
+                const int level = p[g].level;
+                size_t begin, end;
+                hnsw.neighbor_range(node, level, &begin, &end);
+                const size_t max_size = end - begin;
+
+                cands.clear();
+                ex_slots.clear();
+                for (size_t ii = begin; ii < end; ii++) {
+                    if (hnsw.neighbors[ii] < 0) {
+                        break;
+                    }
+                    cands.push_back(hnsw.neighbors[ii]);
+                    ex_slots.push_back(nb_slots[ii]);
+                }
+                const size_t n_existing = cands.size();
+
+                incoming.clear();
+                for (size_t kk = g; kk < h; kk++) {
+                    incoming.emplace_back(p[kk].src, p[kk].dist);
+                }
+                std::sort(
+                        incoming.begin(),
+                        incoming.end(),
+                        [](const auto& a, const auto& c) {
+                            return a.first < c.first;
+                        });
+                incoming.erase(
+                        std::unique(
+                                incoming.begin(),
+                                incoming.end(),
+                                [](const auto& a, const auto& c) {
+                                    return a.first == c.first;
+                                }),
+                        incoming.end());
+
+                size_t n_new_inc = 0;
+                for (const auto& iv : incoming) {
+                    const storage_idx_t v = iv.first;
+                    if (v == node) {
+                        continue;
+                    }
+                    bool present = false;
+                    for (size_t ii = 0; ii < n_existing; ii++) {
+                        if (cands[ii] == v) {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if (!present) {
+                        cands.push_back(v);
+                        incoming[n_new_inc++] = iv;
+                    }
+                }
+
+                if (cands.size() <= max_size) {
+                    size_t w = begin + n_existing;
+                    for (size_t ii = 0; ii < n_new_inc; ++ii) {
+                        hnsw.neighbors[w] = incoming[ii].first;
+                        nb_slots[w] = {incoming[ii].second, 0};
+                        ++w;
+                    }
+                    while (w < end) {
+                        hnsw.neighbors[w] = -1;
+                        nb_slots[w] = {-1.0f, 0};
+                        ++w;
+                    }
+                } else {
+                    const float* x_node = xb + static_cast<size_t>(node) * d;
+                    arr.resize(n_existing + n_new_inc);
+                    for (size_t ci = 0; ci < n_existing; ++ci) {
+                        if (ex_slots[ci].dist >= 0.0f) {
+                            arr[ci] = {
+                                    ex_slots[ci].dist,
+                                    cands[ci],
+                                    ex_slots[ci].pruned};
+                        } else {
+                            arr[ci] = {
+                                    simd_l2_1(
+                                            x_node,
+                                            xb +
+                                                    static_cast<size_t>(
+                                                            cands[ci]) *
+                                                            d,
+                                            d),
+                                    cands[ci],
+                                    0};
+                        }
+                    }
+                    for (size_t ii = 0; ii < n_new_inc; ++ii) {
+                        arr[n_existing + ii] = {
+                                incoming[ii].second, incoming[ii].first, 0};
+                    }
+                    std::sort(
+                            arr.begin(),
+                            arr.end(),
+                            [](const BuildCand& a, const BuildCand& c) {
+                                if (a.dist != c.dist) {
+                                    return a.dist < c.dist;
+                                }
+                                return a.id < c.id;
+                            });
+
+                    size_t pruned_size = static_cast<size_t>(
+                            max_size -
+                            max_size *
+                                    std::clamp(
+                                            hnsw.prune_headroom, 0.0f, 0.5f));
+                    if (pruned_size < 1) {
+                        pruned_size = 1;
+                    }
+                    shrink_neighbors_flat_l2(
+                            xb,
+                            sc,
+                            d,
+                            arr,
+                            max_size,
+                            pruned_size,
+                            keep_max_size_level0 && (level == 0),
+                            kept,
+                            outsiders,
+                            kept_new);
+                    size_t w = begin;
+                    for (const auto& kc : kept) {
+                        hnsw.neighbors[w] = kc.id;
+                        nb_slots[w] = {kc.dist, kc.pruned};
+                        ++w;
+                    }
+                    while (w < end) {
+                        hnsw.neighbors[w] = -1;
+                        nb_slots[w] = {-1.0f, 0};
+                        ++w;
+                    }
+                }
+                g = h;
+            }
+        };
 
         size_t i1 = n;
         for (int pt_level = static_cast<int>(hist.size()) - 1;
@@ -2050,20 +2300,49 @@ static void hnsw_flat_add_l2_core(
                 const size_t grow = std::min(done == 0 ? size_t(1) : done, theta);
                 const size_t e = std::min(i1, s + grow);
 
-#pragma omp single
-                {
-                    size_t cap_sum = 0;
-                    for (size_t i = s; i < e; i++) {
-                        storage_idx_t pid = order[i];
-                        cap_sum += hnsw.offsets[pid + 1] - hnsw.offsets[pid];
+                // Fast single-point bootstrap path (1 barrier instead of 5).
+                if (e - s == 1) {
+                    if (tid == 0 && !interrupt.load(std::memory_order_relaxed)) {
+                        const storage_idx_t pt_id = order[s];
+                        compute_point_forward(pt_id);
+                        if (!pt_reverse_edges.empty()) {
+                            bucket_edges.clear();
+                            for (const auto& re : pt_reverse_edges) {
+                                bucket_edges.push_back(
+                                        {re.level, re.dest, pt_id, re.dist});
+                            }
+                            merge_group(
+                                    bucket_edges.data(), bucket_edges.size());
+                        }
+                        if (counter++ % check_period == 0 &&
+                            InterruptCallback::is_interrupted()) {
+                            interrupt.store(true, std::memory_order_relaxed);
+                        }
+                        if (raise_entry_point) {
+                            hnsw.max_level = pt_level;
+                            hnsw.entry_point = order[i0];
+                            raise_entry_point = false;
+                        }
                     }
-                    if (reverse_edges.size() < cap_sum) {
-                        reverse_edges.resize(cap_sum);
-                    }
-                    edge_counter.store(0, std::memory_order_relaxed);
-                    std::memset(bstart, 0, sizeof(bstart));
+#pragma omp barrier
+                    s = e;
+                    continue;
                 }
 
+                // Clear this thread's touched buckets from the previous batch
+                // (race-free: Phase B ended with an implicit barrier).
+                if (my_tb.touched) {
+                    uint64_t tm = my_tb.touched;
+                    while (tm) {
+                        const int b = __builtin_ctzll(tm);
+                        tm &= tm - 1;
+                        my_tb.b[b].clear();
+                    }
+                    my_tb.touched = 0;
+                }
+
+                // Phase A: parallel forward search -> thread-local buckets.
+                // ZERO atomics, ZERO contention!
                 if (!interrupt.load(std::memory_order_relaxed)) {
 #pragma omp for schedule(guided, 1)
                     for (int64_t i = static_cast<int64_t>(s);
@@ -2073,113 +2352,15 @@ static void hnsw_flat_add_l2_core(
                             continue;
                         }
                         const storage_idx_t pt_id = order[i];
-                        const int lvl = hnsw.levels[pt_id] - 1;
-                        const float* xq = xb + static_cast<size_t>(pt_id) * d;
-
-                        storage_idx_t nearest = hnsw.entry_point;
-                        float d_nearest = simd_l2_1(
-                                xq, xb + static_cast<size_t>(nearest) * d, d);
-
-                        int level = hnsw.max_level;
-                        for (; level > lvl; level--) {
-                            greedy_descent_flat_l2(
-                                    hnsw,
-                                    xb,
-                                    sc,
-                                    d,
-                                    pt_id,
-                                    level,
-                                    nearest,
-                                    d_nearest);
+                        compute_point_forward(pt_id);
+                        for (const auto& re : pt_reverse_edges) {
+                            const uint32_t b =
+                                    static_cast<uint32_t>(re.dest) &
+                                    kBucketMask;
+                            my_tb.b[b].push_back(
+                                    {re.level, re.dest, pt_id, re.dist});
+                            my_tb.touched |= (uint64_t(1) << b);
                         }
-
-                        pt_reverse_edges.clear();
-                        for (; level >= 0; level--) {
-                            search_level_flat_l2(
-                                    hnsw,
-                                    xb,
-                                    sc,
-                                    d,
-                                    pt_id,
-                                    nearest,
-                                    d_nearest,
-                                    level,
-                                    vt,
-                                    pool,
-                                    unvis);
-
-                            const size_t M = static_cast<size_t>(
-                                    hnsw.nb_neighbors(level));
-                            size_t begin, end;
-                            hnsw.neighbor_range(pt_id, level, &begin, &end);
-
-                            if (static_cast<size_t>(pool.sz) <= M) {
-                                size_t w = begin;
-                                for (int p = 0; p < pool.sz; ++p) {
-                                    storage_idx_t oid = pool.data[p].id;
-                                    if (oid == pt_id) {
-                                        continue;
-                                    }
-                                    hnsw.neighbors[w] = oid;
-                                    nb_slots[w] = {pool.data[p].dis, 0};
-                                    ++w;
-                                    pt_reverse_edges.push_back(
-                                            {oid, level, pool.data[p].dis});
-                                }
-                                while (w < end) {
-                                    hnsw.neighbors[w] = -1;
-                                    nb_slots[w] = {-1.0f, 0};
-                                    ++w;
-                                }
-                            } else {
-                                arr.clear();
-                                for (int p = 0; p < pool.sz; ++p) {
-                                    arr.push_back(
-                                            {pool.data[p].dis,
-                                             pool.data[p].id,
-                                             0});
-                                }
-                                shrink_neighbors_flat_l2(
-                                        xb,
-                                        sc,
-                                        d,
-                                        arr,
-                                        M,
-                                        M,
-                                        keep_max_size_level0 && (level == 0),
-                                        kept,
-                                        outsiders,
-                                        kept_new);
-                                size_t w = begin;
-                                for (const auto& kc : kept) {
-                                    if (kc.id == pt_id) {
-                                        continue;
-                                    }
-                                    hnsw.neighbors[w] = kc.id;
-                                    nb_slots[w] = {kc.dist, kc.pruned};
-                                    ++w;
-                                    pt_reverse_edges.push_back(
-                                            {kc.id, level, kc.dist});
-                                }
-                                while (w < end) {
-                                    hnsw.neighbors[w] = -1;
-                                    nb_slots[w] = {-1.0f, 0};
-                                    ++w;
-                                }
-                            }
-                        }
-
-                        const size_t off = edge_counter.fetch_add(
-                                pt_reverse_edges.size(),
-                                std::memory_order_relaxed);
-                        for (size_t k = 0; k < pt_reverse_edges.size(); k++) {
-                            reverse_edges[off + k] = {
-                                    pt_reverse_edges[k].level,
-                                    pt_reverse_edges[k].dest,
-                                    pt_id,
-                                    pt_reverse_edges[k].dist};
-                        }
-
                         if (counter++ % check_period == 0 &&
                             InterruptCallback::is_interrupted()) {
                             interrupt.store(true, std::memory_order_relaxed);
@@ -2187,225 +2368,34 @@ static void hnsw_flat_add_l2_core(
                     }
                 }
 
-#pragma omp single
-                {
-                    if (!interrupt.load(std::memory_order_relaxed)) {
-                        const size_t total =
-                                edge_counter.load(std::memory_order_relaxed);
-                        for (size_t idx = 0; idx < total; idx++) {
-                            bstart[(static_cast<uint32_t>(
-                                            reverse_edges[idx].dest) &
-                                    kBucketMask) +
-                                   1]++;
-                        }
-                        for (uint32_t b = 0; b < kNumBuckets; b++) {
-                            bstart[b + 1] += bstart[b];
-                        }
-                        size_t head[kNumBuckets];
-                        std::memcpy(head, bstart, kNumBuckets * sizeof(size_t));
-                        for (uint32_t b = 0; b < kNumBuckets; b++) {
-                            size_t end_b = bstart[b + 1];
-                            while (head[b] < end_b) {
-                                Edge cur_e = reverse_edges[head[b]];
-                                if ((static_cast<uint32_t>(cur_e.dest) &
-                                     kBucketMask) == b) {
-                                    head[b]++;
-                                    continue;
-                                }
-                                while ((static_cast<uint32_t>(cur_e.dest) &
-                                        kBucketMask) != b) {
-                                    uint32_t tb =
-                                            static_cast<uint32_t>(cur_e.dest) &
-                                            kBucketMask;
-                                    std::swap(cur_e, reverse_edges[head[tb]]);
-                                    head[tb]++;
-                                }
-                                reverse_edges[head[b]] = cur_e;
-                                head[b]++;
-                            }
-                        }
-                    }
-                }
-
+                // Phase B: parallel reverse-edge merge per bucket (2 barriers/batch total!).
                 if (!interrupt.load(std::memory_order_relaxed)) {
-                    Edge* base = reverse_edges.data();
-#pragma omp for schedule(dynamic, 4)
+#pragma omp for schedule(dynamic, 1)
                     for (int64_t b = 0; b < static_cast<int64_t>(kNumBuckets);
                          b++) {
-                        Edge* p = base + bstart[b];
-                        const size_t m = bstart[b + 1] - bstart[b];
-                        if (m == 0) {
-                            continue;
+                        bucket_edges.clear();
+                        const uint64_t bbit = uint64_t(1) << b;
+                        for (int t = 0; t < nt_cur; ++t) {
+                            const ThreadBuckets& tb =
+                                    thr_buckets[static_cast<size_t>(t)];
+                            if (tb.touched & bbit) {
+                                const auto& vec = tb.b[b];
+                                bucket_edges.insert(
+                                        bucket_edges.end(),
+                                        vec.begin(),
+                                        vec.end());
+                            }
                         }
-                        std::sort(p, p + m, [](const Edge& a, const Edge& c) {
-                            if (a.level != c.level) {
-                                return a.level < c.level;
-                            }
-                            return a.dest < c.dest;
-                        });
-                        size_t g = 0;
-                        while (g < m) {
-                            size_t h = g + 1;
-                            while (h < m && p[h].level == p[g].level &&
-                                   p[h].dest == p[g].dest) {
-                                h++;
-                            }
-                            const storage_idx_t node = p[g].dest;
-                            const int level = p[g].level;
-                            size_t begin, end;
-                            hnsw.neighbor_range(node, level, &begin, &end);
-                            const size_t max_size = end - begin;
-
-                            cands.clear();
-                            ex_slots.clear();
-                            for (size_t ii = begin; ii < end; ii++) {
-                                if (hnsw.neighbors[ii] < 0) {
-                                    break;
-                                }
-                                cands.push_back(hnsw.neighbors[ii]);
-                                ex_slots.push_back(nb_slots[ii]);
-                            }
-                            const size_t n_existing = cands.size();
-
-                            incoming.clear();
-                            for (size_t kk = g; kk < h; kk++) {
-                                incoming.emplace_back(p[kk].src, p[kk].dist);
-                            }
-                            std::sort(
-                                    incoming.begin(),
-                                    incoming.end(),
-                                    [](const auto& a, const auto& c) {
-                                        return a.first < c.first;
-                                    });
-                            incoming.erase(
-                                    std::unique(
-                                            incoming.begin(),
-                                            incoming.end(),
-                                            [](const auto& a, const auto& c) {
-                                                return a.first == c.first;
-                                            }),
-                                    incoming.end());
-
-                            size_t n_new_inc = 0;
-                            for (const auto& iv : incoming) {
-                                const storage_idx_t v = iv.first;
-                                if (v == node) {
-                                    continue;
-                                }
-                                bool present = false;
-                                for (size_t ii = 0; ii < n_existing; ii++) {
-                                    if (cands[ii] == v) {
-                                        present = true;
-                                        break;
-                                    }
-                                }
-                                if (!present) {
-                                    cands.push_back(v);
-                                    incoming[n_new_inc++] = iv;
-                                }
-                            }
-
-                            if (cands.size() <= max_size) {
-                                size_t w = begin + n_existing;
-                                for (size_t ii = 0; ii < n_new_inc; ++ii) {
-                                    hnsw.neighbors[w] = incoming[ii].first;
-                                    nb_slots[w] = {incoming[ii].second, 0};
-                                    ++w;
-                                }
-                                while (w < end) {
-                                    hnsw.neighbors[w] = -1;
-                                    nb_slots[w] = {-1.0f, 0};
-                                    ++w;
-                                }
-                            } else {
-                                const float* x_node =
-                                        xb + static_cast<size_t>(node) * d;
-                                arr.resize(n_existing + n_new_inc);
-                                // Reuse cached exact distance + pruned flag for
-                                // existing neighbors; incoming reverse edges
-                                // already carry exact distance.
-                                for (size_t ci = 0; ci < n_existing; ++ci) {
-                                    if (ex_slots[ci].dist >= 0.0f) {
-                                        arr[ci] = {
-                                                ex_slots[ci].dist,
-                                                cands[ci],
-                                                ex_slots[ci].pruned};
-                                    } else {
-                                        arr[ci] = {
-                                                simd_l2_1(
-                                                        x_node,
-                                                        xb +
-                                                                static_cast<
-                                                                        size_t>(
-                                                                        cands[ci]) *
-                                                                        d,
-                                                        d),
-                                                cands[ci],
-                                                0};
-                                    }
-                                }
-                                for (size_t ii = 0; ii < n_new_inc; ++ii) {
-                                    arr[n_existing + ii] = {
-                                            incoming[ii].second,
-                                            incoming[ii].first,
-                                            0};
-                                }
-                                std::sort(
-                                        arr.begin(),
-                                        arr.end(),
-                                        [](const BuildCand& a,
-                                           const BuildCand& c) {
-                                            if (a.dist != c.dist) {
-                                                return a.dist < c.dist;
-                                            }
-                                            return a.id < c.id;
-                                        });
-
-                                size_t pruned_size = static_cast<size_t>(
-                                        max_size -
-                                        max_size *
-                                                std::clamp(
-                                                        hnsw.prune_headroom,
-                                                        0.0f,
-                                                        0.5f));
-                                if (pruned_size < 1) {
-                                    pruned_size = 1;
-                                }
-                                shrink_neighbors_flat_l2(
-                                        xb,
-                                        sc,
-                                        d,
-                                        arr,
-                                        max_size,
-                                        pruned_size,
-                                        keep_max_size_level0 && (level == 0),
-                                        kept,
-                                        outsiders,
-                                        kept_new);
-                                size_t w = begin;
-                                for (const auto& kc : kept) {
-                                    hnsw.neighbors[w] = kc.id;
-                                    nb_slots[w] = {kc.dist, kc.pruned};
-                                    ++w;
-                                }
-                                while (w < end) {
-                                    hnsw.neighbors[w] = -1;
-                                    nb_slots[w] = {-1.0f, 0};
-                                    ++w;
-                                }
-                            }
-                            g = h;
+                        if (!bucket_edges.empty()) {
+                            merge_group(
+                                    bucket_edges.data(), bucket_edges.size());
                         }
                     }
                 }
 
+                if (raise_entry_point) {
 #pragma omp single
-                {
-                    if (!interrupt.load(std::memory_order_relaxed) &&
-                        InterruptCallback::is_interrupted()) {
-                        interrupt.store(true, std::memory_order_relaxed);
-                    }
-                    if (raise_entry_point) {
+                    {
                         hnsw.max_level = pt_level;
                         hnsw.entry_point = order[i0];
                         raise_entry_point = false;
@@ -3206,5 +3196,6 @@ void hnsw_flat_search_core(
 }
 
 } // namespace hnsw_flat_detail
+} // namespace
 
 } // namespace faiss
