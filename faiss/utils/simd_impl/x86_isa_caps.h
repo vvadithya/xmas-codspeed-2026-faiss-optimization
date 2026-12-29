@@ -19,6 +19,7 @@ namespace x86_isa_caps {
 struct Caps {
     bool avx512_vnni = false;
     bool avx512_bf16 = false;
+    bool avx512_vbmi = false;
 };
 
 inline const Caps& detect() {
@@ -59,6 +60,7 @@ inline const Caps& detect() {
             return c;
         }
         c.avx512_vnni = (ecx & (1u << 11)) != 0;
+        c.avx512_vbmi = (ecx & (1u << 1)) != 0;
 
         if (subleaf_max >= 1) {
             asm volatile("cpuid"
@@ -87,6 +89,14 @@ inline bool has_avx512_bf16() {
 #endif
 }
 
+inline bool has_avx512_vbmi() {
+#if defined(__AVX512VBMI__)
+    return true;
+#else
+    return detect().avx512_vbmi;
+#endif
+}
+
 #else
 
 inline bool has_avx512_vnni() {
@@ -94,6 +104,10 @@ inline bool has_avx512_vnni() {
 }
 
 inline bool has_avx512_bf16() {
+    return false;
+}
+
+inline bool has_avx512_vbmi() {
     return false;
 }
 

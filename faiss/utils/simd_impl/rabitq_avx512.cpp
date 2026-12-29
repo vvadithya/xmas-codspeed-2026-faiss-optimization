@@ -1838,3 +1838,103 @@ size_t scan_stage1_strided_q4<SIMDLevel::AVX512>(
 }
 
 } // namespace faiss::rabitq
+
+namespace faiss::rabitq::multibit {
+
+#if (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+template <>
+__attribute__((target("avx512vbmi,avx512vnni,avx512bw,avx512vl,avx512f"))) void
+dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d,
+        int32_t out[4]) {
+    // Map 12 bytes (32 x 3-bit codes) -> 32 uint16 byte-pairs for vpsrlvw.
+    alignas(64) static constexpr uint8_t kIdx64[64] = {
+            0, 1, 0, 1, 0, 1, 1, 2, 1, 2, 1, 2, 2, 3, 2, 3,
+            3, 4, 3, 4, 3, 4, 4, 5, 4, 5, 4, 5, 5, 6, 5, 6,
+            6, 7, 6, 7, 6, 7, 7, 8, 7, 8, 7, 8, 8, 9, 8, 9,
+            9, 10, 9, 10, 9, 10, 10, 11, 10, 11, 10, 11, 11, 12, 11, 12};
+    alignas(64) static constexpr uint16_t kShifts32[32] = {
+            0, 3, 6, 1, 4, 7, 2, 5, 0, 3, 6, 1, 4, 7, 2, 5,
+            0, 3, 6, 1, 4, 7, 2, 5, 0, 3, 6, 1, 4, 7, 2, 5};
+    const __m512i idx64 =
+            _mm512_load_si512(reinterpret_cast<const __m512i*>(kIdx64));
+    const __m512i shifts32 =
+            _mm512_load_si512(reinterpret_cast<const __m512i*>(kShifts32));
+    const __m512i mask7 = _mm512_set1_epi16(7);
+    const __m512i eight = _mm512_set1_epi8(8);
+
+    const uint8_t* sptrs_loc[4] = {
+            sign_ptrs[0], sign_ptrs[1], sign_ptrs[2], sign_ptrs[3]};
+    const uint8_t* eptrs_loc[4] = {
+            ex_ptrs[0], ex_ptrs[1], ex_ptrs[2], ex_ptrs[3]};
+    __m512i accs[4] = {
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512()};
+
+    size_t i = 0;
+    for (; i + 64 <= d; i += 64) {
+        const __m512i q64 =
+                _mm512_loadu_si512(reinterpret_cast<const __m512i*>(q_i8 + i));
+        const size_t boff = i >> 3;
+        const size_t eoff = boff * 3;
+        for (int u = 0; u < 4; ++u) {
+            const uint8_t* ep = eptrs_loc[u] + eoff;
+            const __m512i rlo = _mm512_castsi128_si512(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(ep)));
+            const __m512i rhi = _mm512_castsi128_si512(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(ep + 12)));
+            const __m256i ex_lo = _mm512_cvtepi16_epi8(_mm512_and_si512(
+                    _mm512_srlv_epi16(
+                            _mm512_permutexvar_epi8(idx64, rlo), shifts32),
+                    mask7));
+            const __m256i ex_hi = _mm512_cvtepi16_epi8(_mm512_and_si512(
+                    _mm512_srlv_epi16(
+                            _mm512_permutexvar_epi8(idx64, rhi), shifts32),
+                    mask7));
+            const __m512i ex64 =
+                    _mm512_inserti64x4(_mm512_castsi256_si512(ex_lo), ex_hi, 1);
+            uint64_t sb64;
+            std::memcpy(&sb64, sptrs_loc[u] + boff, sizeof(sb64));
+            const __m512i code64 = _mm512_or_si512(
+                    ex64,
+                    _mm512_maskz_mov_epi8(static_cast<__mmask64>(sb64), eight));
+            accs[u] = _mm512_dpbusd_epi32(accs[u], code64, q64);
+        }
+    }
+
+    int32_t r0 = _mm512_reduce_add_epi32(accs[0]);
+    int32_t r1 = _mm512_reduce_add_epi32(accs[1]);
+    int32_t r2 = _mm512_reduce_add_epi32(accs[2]);
+    int32_t r3 = _mm512_reduce_add_epi32(accs[3]);
+
+    if (i < d) {
+        int32_t* rs[4] = {&r0, &r1, &r2, &r3};
+        for (int u = 0; u < 4; ++u) {
+            for (size_t k = i; k < d; ++k) {
+                const size_t bp = k * 3;
+                const size_t bi = bp >> 3;
+                const size_t bo = bp & 7;
+                unsigned raw = ex_ptrs[u][bi];
+                if (bo + 3 > 8) {
+                    raw |= static_cast<unsigned>(ex_ptrs[u][bi + 1]) << 8;
+                }
+                const int ex_v = static_cast<int>((raw >> bo) & 7u);
+                const int sb = (sign_ptrs[u][k >> 3] >> (k & 7)) & 1;
+                *rs[u] += ((sb << 3) | ex_v) * static_cast<int>(q_i8[k]);
+            }
+        }
+    }
+    out[0] = r0;
+    out[1] = r1;
+    out[2] = r2;
+    out[3] = r3;
+}
+#endif
+
+} // namespace faiss::rabitq::multibit

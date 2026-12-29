@@ -1174,6 +1174,35 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX512_VPOPCNT>(
         float cb,
         float* out);
 
+/// Zen 5 AVX-512 VBMI (vpermb) + VNNI (vpdpbusd) 64-dim-per-iter integer
+/// Stage-2 screener for 4-bit RaBitQ (sign + 3 ex-bits). Caller must verify
+/// x86_isa_caps::has_avx512_vbmi() && x86_isa_caps::has_avx512_vnni().
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void dot_3exbit_u8i8_vbmi_vnni_4(
+        const uint8_t* const*,
+        const uint8_t* const*,
+        const int8_t*,
+        size_t,
+        int32_t out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+}
+
+template <>
+void dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d,
+        int32_t out[4]);
+
+template <>
+void dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d,
+        int32_t out[4]);
+
 /**
  * compute_inner_product with the sign term supplied by the caller:
  *

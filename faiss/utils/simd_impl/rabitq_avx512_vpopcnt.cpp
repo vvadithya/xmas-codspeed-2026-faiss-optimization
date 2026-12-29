@@ -934,4 +934,23 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX512_VPOPCNT>(
             sign_ptrs, ex_ptrs, rotated_q, d, cb, out);
 }
 
+template <>
+void dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d,
+        int32_t out[4]);
+
+template <>
+void dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const int8_t* __restrict q_i8,
+        size_t d,
+        int32_t out[4]) {
+    dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512>(
+            sign_ptrs, ex_ptrs, q_i8, d, out);
+}
+
 } // namespace faiss::rabitq::multibit

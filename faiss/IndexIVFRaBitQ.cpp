@@ -30,6 +30,7 @@
 #include <faiss/utils/Heap.h>
 #include <faiss/utils/distances.h>
 #include <faiss/utils/rabitq_simd.h>
+#include <faiss/utils/simd_impl/x86_isa_caps.h>
 
 namespace faiss {
 
@@ -348,6 +349,9 @@ void IndexIVFRaBitQ::search_preassigned(
     const float neutral_f = is_l2 ? CMax<float, idx_t>::neutral()
                                   : CMin<float, idx_t>::neutral();
     const bool use_omp = (omp_get_max_threads() > 1 && n > 1);
+    const bool use_vbmi_vnni_s2 = x86_isa_caps::has_avx512_vbmi() &&
+            x86_isa_caps::has_avx512_vnni() && d_sz >= 64 && (d_sz % 64) == 0;
+    const float s2_err_scale = 7.5f * std::sqrt(static_cast<float>(d_sz));
 
     size_t ndis = 0;
     size_t nlist_visited = 0;
@@ -361,6 +365,11 @@ void IndexIVFRaBitQ::search_preassigned(
         std::vector<uint8_t> tls_rearranged_raw(code_size_base * 4);
         std::vector<uint32_t> tls_ref_list;
         tls_ref_list.reserve(1024);
+        std::vector<int8_t> tls_q_i8(use_vbmi_vnni_s2 ? d_sz : 0);
+        std::vector<uint32_t> tls_exact_ids;
+        if (use_vbmi_vnni_s2) {
+            tls_exact_ids.reserve(1024);
+        }
         std::vector<float> loc_dis(k_sz);
         std::vector<idx_t> loc_ids(k_sz);
 
@@ -464,13 +473,151 @@ void IndexIVFRaBitQ::search_preassigned(
                             nlist_visited++;
                             ndis += nref;
 
+                            const uint32_t* eval_ids = tls_ref_list.data();
+                            size_t n_eval = nref;
+
+                            if constexpr (
+                                    SL == SIMDLevel::AVX512 ||
+                                    SL == SIMDLevel::AVX512_VPOPCNT) {
+                                if (use_vbmi_vnni_s2 && nref >= 8) {
+                                    const float* rq = tls_rotated_q.data();
+                                    float max_abs = 0.0f;
+                                    for (size_t i = 0; i < d_sz; ++i) {
+                                        max_abs = std::max(
+                                                max_abs, std::fabs(rq[i]));
+                                    }
+                                    if (max_abs > 0.0f &&
+                                        std::isfinite(max_abs)) {
+                                        const float scale = max_abs / 127.0f;
+                                        const float inv_scale =
+                                                127.0f / max_abs;
+                                        int8_t* qi8 = tls_q_i8.data();
+                                        int32_t sum_qi = 0;
+                                        float err2 = 0.0f;
+                                        for (size_t i = 0; i < d_sz; ++i) {
+                                            int qv = static_cast<int>(
+                                                    std::lrintf(
+                                                            rq[i] * inv_scale));
+                                            qv = std::max(
+                                                    -127, std::min(127, qv));
+                                            qi8[i] = static_cast<int8_t>(qv);
+                                            sum_qi += qv;
+                                            const float df = rq[i] -
+                                                    scale *
+                                                            static_cast<float>(
+                                                                    qv);
+                                            err2 += df * df;
+                                        }
+                                        const float ip_err =
+                                                std::sqrt(err2) * s2_err_scale;
+                                        const float bias_q = -7.5f *
+                                                static_cast<float>(sum_qi);
+                                        const float thr = g_dis[0];
+                                        if (tls_exact_ids.size() < nref) {
+                                            tls_exact_ids.resize(nref);
+                                        }
+                                        size_t ne = 0;
+                                        size_t si_pos = 0;
+                                        for (; si_pos + 4 <= nref;
+                                             si_pos += 4) {
+                                            if (si_pos + 8 <= nref) {
+                                                for (int u = 4; u < 8; ++u) {
+                                                    const uint8_t* ep = codes +
+                                                            tls_ref_list
+                                                                    [si_pos +
+                                                                     u] *
+                                                                    code_size +
+                                                            ex_offset;
+                                                    __builtin_prefetch(
+                                                            ep, 0, 3);
+                                                    __builtin_prefetch(
+                                                            ep + 64, 0, 3);
+                                                }
+                                            }
+                                            const uint8_t* sptrs[4];
+                                            const uint8_t* eptrs[4];
+                                            for (int u = 0; u < 4; ++u) {
+                                                const uint8_t* c = codes +
+                                                        tls_ref_list
+                                                                [si_pos + u] *
+                                                                code_size;
+                                                sptrs[u] = c;
+                                                eptrs[u] = c + ex_offset;
+                                            }
+                                            int32_t dots[4];
+                                            rabitq::multibit::
+                                                    dot_3exbit_u8i8_vbmi_vnni_4<
+                                                            SL>(
+                                                            sptrs,
+                                                            eptrs,
+                                                            qi8,
+                                                            d_sz,
+                                                            dots);
+                                            for (int u = 0; u < 4; ++u) {
+                                                const uint32_t jj =
+                                                        tls_ref_list
+                                                                [si_pos + u];
+                                                const auto* ex_fac = reinterpret_cast<
+                                                        const rabitq_utils::
+                                                                ExtraBitsFactors*>(
+                                                        codes + jj * code_size +
+                                                        ex_fac_offset);
+                                                const float ip_approx = scale *
+                                                        (static_cast<float>(
+                                                                 dots[u]) +
+                                                         bias_q);
+                                                const float term =
+                                                        ex_fac->f_rescale_ex *
+                                                        ip_approx;
+                                                const float margin =
+                                                        std::fabs(
+                                                                ex_fac->f_rescale_ex) *
+                                                                ip_err +
+                                                        1e-4f *
+                                                                (std::fabs(
+                                                                         qr_base) +
+                                                                 std::fabs(
+                                                                         ex_fac->f_add_ex) +
+                                                                 std::fabs(
+                                                                         term));
+                                                if (is_l2) {
+                                                    const float lb = std::max(
+                                                            0.0f,
+                                                            qr_base +
+                                                                    ex_fac->f_add_ex +
+                                                                    term -
+                                                                    margin);
+                                                    if (!(lb >= thr)) {
+                                                        tls_exact_ids[ne++] =
+                                                                jj;
+                                                    }
+                                                } else {
+                                                    const float ub = qr_base +
+                                                            ex_fac->f_add_ex +
+                                                            term + margin;
+                                                    if (!(ub <= thr)) {
+                                                        tls_exact_ids[ne++] =
+                                                                jj;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for (; si_pos < nref; ++si_pos) {
+                                            tls_exact_ids[ne++] =
+                                                    tls_ref_list[si_pos];
+                                        }
+                                        eval_ids = tls_exact_ids.data();
+                                        n_eval = ne;
+                                    }
+                                }
+                            }
+
                             size_t ri = 0;
-                            for (; ri + 4 <= nref; ri += 4) {
-                                if (ri + 8 <= nref) {
+                            for (; ri + 4 <= n_eval; ri += 4) {
+                                if (ri + 8 <= n_eval) {
                                     for (int u = 4; u < 8; ++u) {
                                         const uint8_t* ep = codes +
-                                                tls_ref_list[ri + u] *
-                                                        code_size +
+                                                eval_ids[ri + u] * code_size +
                                                 ex_offset;
                                         __builtin_prefetch(ep, 0, 3);
                                         __builtin_prefetch(ep + 64, 0, 3);
@@ -480,7 +627,7 @@ void IndexIVFRaBitQ::search_preassigned(
                                 const uint8_t* eptrs[4];
                                 for (int u = 0; u < 4; ++u) {
                                     const uint8_t* c = codes +
-                                            tls_ref_list[ri + u] * code_size;
+                                            eval_ids[ri + u] * code_size;
                                     sptrs[u] = c;
                                     eptrs[u] = c + ex_offset;
                                 }
@@ -493,7 +640,7 @@ void IndexIVFRaBitQ::search_preassigned(
                                         kCb3,
                                         ips);
                                 for (int u = 0; u < 4; ++u) {
-                                    const size_t jj = tls_ref_list[ri + u];
+                                    const size_t jj = eval_ids[ri + u];
                                     const auto* ex_fac = reinterpret_cast<
                                             const rabitq_utils::
                                                     ExtraBitsFactors*>(
@@ -524,8 +671,8 @@ void IndexIVFRaBitQ::search_preassigned(
                                     }
                                 }
                             }
-                            for (; ri < nref; ++ri) {
-                                const size_t jj = tls_ref_list[ri];
+                            for (; ri < n_eval; ++ri) {
+                                const size_t jj = eval_ids[ri];
                                 const uint8_t* c = codes + jj * code_size;
                                 const auto* ex_fac = reinterpret_cast<
                                         const rabitq_utils::ExtraBitsFactors*>(
