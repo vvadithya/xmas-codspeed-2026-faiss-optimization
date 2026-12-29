@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <faiss/IndexFlat.h>
 #include <faiss/impl/scalar_quantizer/codecs.h>
 #include <faiss/impl/scalar_quantizer/distance_computers.h>
 #include <faiss/impl/scalar_quantizer/quantizers.h>
@@ -1021,6 +1022,44 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
         return _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
     }
 
+    static FAISS_ALWAYS_INLINE void exact_sq8_l2_batch_4_avx512(
+            const float* __restrict qx,
+            const float* __restrict eff_ptr,
+            const float* __restrict a_ptr,
+            const uint8_t* __restrict c0,
+            const uint8_t* __restrict c1,
+            const uint8_t* __restrict c2,
+            const uint8_t* __restrict c3,
+            size_t d,
+            float out[4]) {
+        const __m512 c128 = _mm512_set1_ps(128.0f);
+        __m512 s0 = _mm512_setzero_ps();
+        __m512 s1 = _mm512_setzero_ps();
+        __m512 s2 = _mm512_setzero_ps();
+        __m512 s3 = _mm512_setzero_ps();
+        for (size_t i = 0; i < d; i += 16) {
+            const __m512 eq = _mm512_sub_ps(
+                    _mm512_loadu_ps(qx + i), _mm512_loadu_ps(eff_ptr + i));
+            const __m512 av = _mm512_loadu_ps(a_ptr + i);
+            const __m512 d0 = _mm512_fnmadd_ps(
+                    _mm512_sub_ps(load_code_16(c0 + i), c128), av, eq);
+            const __m512 d1 = _mm512_fnmadd_ps(
+                    _mm512_sub_ps(load_code_16(c1 + i), c128), av, eq);
+            const __m512 d2 = _mm512_fnmadd_ps(
+                    _mm512_sub_ps(load_code_16(c2 + i), c128), av, eq);
+            const __m512 d3 = _mm512_fnmadd_ps(
+                    _mm512_sub_ps(load_code_16(c3 + i), c128), av, eq);
+            s0 = _mm512_fmadd_ps(d0, d0, s0);
+            s1 = _mm512_fmadd_ps(d1, d1, s1);
+            s2 = _mm512_fmadd_ps(d2, d2, s2);
+            s3 = _mm512_fmadd_ps(d3, d3, s3);
+        }
+        out[0] = _mm512_reduce_add_ps(s0);
+        out[1] = _mm512_reduce_add_ps(s1);
+        out[2] = _mm512_reduce_add_ps(s2);
+        out[3] = _mm512_reduce_add_ps(s3);
+    }
+
     size_t scan_list_fp32_fallback(
             const float* eff_rmin_ptr,
             size_t nq,
@@ -1182,10 +1221,17 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
 
         const float* eff_ptr = rmid.data();
         if (by_residual) {
-            quantizer->reconstruct(list_no, centroid.data());
+            const auto* flat_q = dynamic_cast<const IndexFlat*>(quantizer);
+            const float* c_ptr = nullptr;
+            if (flat_q) {
+                c_ptr = flat_q->get_xb() + static_cast<size_t>(list_no) * d;
+            } else {
+                quantizer->reconstruct(list_no, centroid.data());
+                c_ptr = centroid.data();
+            }
             for (size_t i = 0; i < d; i += 16) {
                 __m512 v = _mm512_add_ps(
-                        _mm512_loadu_ps(centroid.data() + i),
+                        _mm512_loadu_ps(c_ptr + i),
                         _mm512_loadu_ps(rmid.data() + i));
                 _mm512_storeu_ps(eff_mid.data() + i, v);
             }
@@ -1199,7 +1245,27 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
                 float local_thr = hq.threshold;
                 bool hb = false;
                 const float* qx = queries[q];
-                for (size_t j = 0; j < list_size; ++j) {
+                size_t j = 0;
+                for (; j + 4 <= list_size; j += 4) {
+                    float ds[4];
+                    exact_sq8_l2_batch_4_avx512(
+                            qx,
+                            eff_ptr,
+                            a_ptr,
+                            codes + (j + 0) * d,
+                            codes + (j + 1) * d,
+                            codes + (j + 2) * d,
+                            codes + (j + 3) * d,
+                            d,
+                            ds);
+                    for (size_t u = 0; u < 4; ++u) {
+                        if (ds[u] < local_thr) {
+                            gemm_vnni_detail::push_ivf_hit_bounded_dir<false>(
+                                    hq, ds[u], ids[j + u], hb, local_thr);
+                        }
+                    }
+                }
+                for (; j < list_size; ++j) {
                     const float exact = exact_sq8_l2_avx512(
                             qx, eff_ptr, a_ptr, codes + j * d, d);
                     if (exact < local_thr) {
@@ -1399,6 +1465,8 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
                 const __m512 v_m2err = _mm512_set1_ps(m2_err);
                 const __m512 v_eps = _mm512_set1_ps(eps_margin);
                 __m512 v_tq = _mm512_set1_ps(local_thr);
+                uint32_t pass[kNR];
+                int np = 0;
                 size_t jj = 0;
                 for (; jj + 16 <= nr; jj += 16) {
                     const __m512 yn = _mm512_load_ps(y_norms + jj);
@@ -1414,19 +1482,9 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
                     uint32_t mask = static_cast<uint32_t>(
                             _mm512_cmp_ps_mask(lb, v_tq, _CMP_NGE_UQ));
                     while (mask) {
-                        const size_t idx_j = jj + __builtin_ctz(mask);
+                        pass[np++] =
+                                static_cast<uint32_t>(jj + __builtin_ctz(mask));
                         mask &= mask - 1;
-                        const float exact = exact_sq8_l2_avx512(
-                                qx,
-                                eff_ptr,
-                                a_ptr,
-                                tile_codes + idx_j * d,
-                                d);
-                        if (exact < local_thr) {
-                            gemm_vnni_detail::push_ivf_hit_bounded_dir<false>(
-                                    hq, exact, ids[j0 + idx_j], hb, local_thr);
-                            v_tq = _mm512_set1_ps(local_thr);
-                        }
                     }
                 }
                 for (; jj < nr; ++jj) {
@@ -1435,12 +1493,40 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
                             m2_sc * static_cast<float>(dq[jj]) -
                             m2_err * s_norms[jj] - nsum * eps_margin;
                     if (!(lb >= local_thr)) {
-                        const float exact = exact_sq8_l2_avx512(
-                                qx, eff_ptr, a_ptr, tile_codes + jj * d, d);
-                        if (exact < local_thr) {
+                        pass[np++] = static_cast<uint32_t>(jj);
+                    }
+                }
+                int pi = 0;
+                for (; pi + 4 <= np; pi += 4) {
+                    float ds[4];
+                    exact_sq8_l2_batch_4_avx512(
+                            qx,
+                            eff_ptr,
+                            a_ptr,
+                            tile_codes + pass[pi + 0] * d,
+                            tile_codes + pass[pi + 1] * d,
+                            tile_codes + pass[pi + 2] * d,
+                            tile_codes + pass[pi + 3] * d,
+                            d,
+                            ds);
+                    for (int u = 0; u < 4; ++u) {
+                        if (ds[u] < local_thr) {
                             gemm_vnni_detail::push_ivf_hit_bounded_dir<false>(
-                                    hq, exact, ids[j0 + jj], hb, local_thr);
+                                    hq,
+                                    ds[u],
+                                    ids[j0 + pass[pi + u]],
+                                    hb,
+                                    local_thr);
                         }
+                    }
+                }
+                for (; pi < np; ++pi) {
+                    const uint32_t idx_j = pass[pi];
+                    const float exact = exact_sq8_l2_avx512(
+                            qx, eff_ptr, a_ptr, tile_codes + idx_j * d, d);
+                    if (exact < local_thr) {
+                        gemm_vnni_detail::push_ivf_hit_bounded_dir<false>(
+                                hq, exact, ids[j0 + idx_j], hb, local_thr);
                     }
                 }
                 l_thr[q] = local_thr;
