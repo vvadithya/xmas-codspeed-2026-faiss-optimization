@@ -656,7 +656,9 @@ void IndexIVFFastScan::search_dispatch_implem(
             }
         }
 
-        // Build active list schedule (LPT-sorted by work = q_cnt * list_size)
+        // Build active list schedule (LPT-sorted by work = q_cnt * list_size
+        // when multi-threaded; single-threaded keeps unsplit sequential list
+        // order for hardware prefetcher locality and zero redundant reads).
         struct ActiveList {
             size_t list_no;
             size_t list_size;
@@ -664,6 +666,7 @@ void IndexIVFFastScan::search_dispatch_implem(
             uint32_t end;
             uint64_t work;
         };
+        const bool can_omp = (omp_get_max_threads() > 1);
         std::vector<ActiveList> active_lists;
         active_lists.reserve(nlist);
         constexpr uint32_t kMaxQueriesPerTask = 24;
@@ -673,33 +676,38 @@ void IndexIVFFastScan::search_dispatch_implem(
             if (s < e) {
                 const size_t ls = invlists->list_size(l);
                 if (ls > 0) {
-                    for (uint32_t p = s; p < e; p += kMaxQueriesPerTask) {
-                        const uint32_t pe =
-                                std::min(e, p + kMaxQueriesPerTask);
-                        active_lists.push_back(
-                                {l,
-                                 ls,
-                                 p,
-                                 pe,
-                                 static_cast<uint64_t>(pe - p) * ls});
+                    if (can_omp) {
+                        for (uint32_t p = s; p < e; p += kMaxQueriesPerTask) {
+                            const uint32_t pe =
+                                    std::min(e, p + kMaxQueriesPerTask);
+                            active_lists.push_back(
+                                    {l,
+                                     ls,
+                                     p,
+                                     pe,
+                                     static_cast<uint64_t>(pe - p) * ls});
+                        }
+                    } else {
+                        active_lists.push_back({l, ls, s, e, 0});
                     }
                 }
             }
         }
-        std::sort(
-                active_lists.begin(),
-                active_lists.end(),
-                [](const ActiveList& a, const ActiveList& b) {
-                    return a.work > b.work;
-                });
+        const bool use_omp = can_omp && (active_lists.size() > 1);
+        if (use_omp) {
+            std::sort(
+                    active_lists.begin(),
+                    active_lists.end(),
+                    [](const ActiveList& a, const ActiveList& b) {
+                        return a.work > b.work;
+                    });
+        }
 
         const uint16_t neutral_u16 = is_max ? CMax<uint16_t, idx_t>::neutral()
                                             : CMin<uint16_t, idx_t>::neutral();
         std::vector<uint16_t> global_u16(n_sz * k_sz, neutral_u16);
         std::fill(labels, labels + n_sz * k_sz, idx_t(-1));
 
-        const bool use_omp =
-                (omp_get_max_threads() > 1) && (active_lists.size() > 1);
         struct alignas(64) QuerySync {
             std::atomic<uint8_t> lock{0};
             std::atomic<uint16_t> thr{0};

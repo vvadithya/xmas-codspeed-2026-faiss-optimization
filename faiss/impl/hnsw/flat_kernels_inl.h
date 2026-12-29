@@ -795,6 +795,27 @@ FAISS_ALWAYS_INLINE int32_t simd_dot_u8_i8_1_fallback(
 #endif
 
 // Temporary build-only int8 screening tables (freed before add() returns).
+FAISS_ALWAYS_INLINE bool simd_l2_1_lt(
+        const float* __restrict a,
+        const float* __restrict b,
+        size_t d,
+        float thr) {
+    if (d >= 128) {
+        const size_t d1 = (d / 4) & ~size_t(15);
+        float acc = simd_l2_1(a, b, d1);
+        if (acc >= thr) {
+            return false;
+        }
+        const size_t d2 = (d / 2) & ~size_t(15);
+        acc += simd_l2_1(a + d1, b + d1, d2 - d1);
+        if (acc >= thr) {
+            return false;
+        }
+        acc += simd_l2_1(a + d2, b + d2, d - d2);
+        return acc < thr;
+    }
+    return simd_l2_1(a, b, d) < thr;
+}
 // Each vector v is quantized symmetrically:
 //   x_v[i] = scale_v * (u8_v[i] - 128) + r_v[i],  ||r_v||_2 = err_v
 // And query q is quantized to i8 in [-qmax, qmax]:
@@ -892,9 +913,37 @@ struct BuildInt8Scratch {
         const float qmax_i8_f = use_vnni ? 127.0f : 63.0f;
         const int qmax_i8_i = use_vnni ? 127 : 63;
 
+        // Compute sample mean mu[d] so int8 quantization centers around the
+        // data cloud (L2 is translation-invariant: ||x-y||^2 = ||(x-mu)-(y-mu)||^2).
+        std::vector<float> mu(d, 0.0f);
+        const size_t ns_mu = std::min<size_t>(ntotal, 256);
+        if (ns_mu >= 16) {
+            for (size_t s = 0; s < ns_mu; ++s) {
+                const float* xs = xb + s * d;
+                for (size_t i = 0; i < d; ++i) {
+                    mu[i] += xs[i];
+                }
+            }
+            const float inv_ns = 1.0f / static_cast<float>(ns_mu);
+            for (size_t i = 0; i < d; ++i) {
+                mu[i] *= inv_ns;
+            }
+        }
+
 #pragma omp parallel for schedule(static) if (ntotal >= 256)
         for (int64_t idx = 0; idx < static_cast<int64_t>(ntotal); ++idx) {
-            const float* x = xb + static_cast<size_t>(idx) * d;
+            const float* x_raw = xb + static_cast<size_t>(idx) * d;
+            static thread_local std::vector<float> tls_xc;
+            if (tls_xc.size() < d) {
+                tls_xc.resize(d);
+            }
+            const float* x = x_raw;
+            if (ns_mu >= 16) {
+                for (size_t i = 0; i < d; ++i) {
+                    tls_xc[i] = x_raw[i] - mu[i];
+                }
+                x = tls_xc.data();
+            }
             float n2 = 0.0f;
             float max_abs = 0.0f;
             size_t i = 0;
@@ -1450,10 +1499,11 @@ static void shrink_neighbors_flat_l2(
                             break;
                         }
                         if (lb < dist_v1_q) {
-                            if (simd_l2_1(
+                            if (simd_l2_1_lt(
                                         x_cand,
                                         xb + static_cast<size_t>(batch[b]) * d,
-                                        d) < dist_v1_q) {
+                                        d,
+                                        dist_v1_q)) {
                                 good = false;
                                 break;
                             }
@@ -1470,10 +1520,11 @@ static void shrink_neighbors_flat_l2(
                             break;
                         }
                         if (lb < dist_v1_q) {
-                            if (simd_l2_1(
+                            if (simd_l2_1_lt(
                                         x_cand,
                                         xb + static_cast<size_t>(batch[b]) * d,
-                                        d) < dist_v1_q) {
+                                        d,
+                                        dist_v1_q)) {
                                 good = false;
                                 break;
                             }
@@ -1528,10 +1579,11 @@ static void shrink_neighbors_flat_l2(
                         continue;
                     }
                 }
-                if (simd_l2_1(
+                if (simd_l2_1_lt(
                             x_cand,
                             xb + static_cast<size_t>(batch[b]) * d,
-                            d) < dist_v1_q) {
+                            d,
+                            dist_v1_q)) {
                     good = false;
                     break;
                 }
