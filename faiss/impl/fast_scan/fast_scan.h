@@ -503,7 +503,8 @@ void pq4_scan_list_major_rabitq1_l2_ptrs_impl(
         int k,
         float* local_heap_dis,
         uint32_t* local_heap_pos,
-        uint32_t* local_n_pushed);
+        uint32_t* local_n_pushed,
+        const float* flat_aux = nullptr);
 
 void pq4_scan_list_major_rabitq1_l2_ptrs(
         int nq,
@@ -520,6 +521,24 @@ void pq4_scan_list_major_rabitq1_l2_ptrs(
         int k,
         float* local_heap_dis,
         uint32_t* local_heap_pos,
-        uint32_t* local_n_pushed);
+        uint32_t* local_n_pushed,
+        const float* flat_aux = nullptr);
+
+template <SIMDLevel SL>
+void pq4_scan_1q_u16_list_impl(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* lut,
+        size_t block_stride,
+        uint16_t* u16_out);
+
+void pq4_scan_1q_u16_list(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* lut,
+        size_t block_stride,
+        uint16_t* u16_out);
 
 } // namespace faiss

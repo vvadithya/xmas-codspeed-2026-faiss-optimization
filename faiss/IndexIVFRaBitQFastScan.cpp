@@ -545,6 +545,7 @@ void IndexIVFRaBitQFastScan::search_preassigned(
         std::vector<idx_t> assign_buf;
         std::vector<float> cdis_buf;
         const idx_t* assign_ptr = assign;
+        const float* cdis_ptr = centroid_dis;
         if (assign_ptr == nullptr) {
             assign_buf.resize(n_sz * nprobe_sz);
             cdis_buf.resize(n_sz * nprobe_sz);
@@ -556,9 +557,14 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                     assign_buf.data(),
                     params ? params->quantizer_params : nullptr);
             assign_ptr = assign_buf.data();
+            cdis_ptr = cdis_buf.data();
         }
 
-        // Counting-sort (list_no -> qno) into CSR in O(n*nprobe + nlist)
+        // Counting-sort (list_no -> (qno, cdis)) into CSR in O(n*nprobe + nlist)
+        struct CsEntry {
+            int qno;
+            float cdis;
+        };
         std::vector<uint32_t> list_counts(nlist, 0);
         size_t total_valid = 0;
         for (size_t q = 0; q < n_sz; ++q) {
@@ -575,15 +581,16 @@ void IndexIVFRaBitQFastScan::search_preassigned(
         for (size_t l = 0; l < nlist; ++l) {
             list_offsets[l + 1] = list_offsets[l] + list_counts[l];
         }
-        std::vector<int> csr_qnos(total_valid);
+        std::vector<CsEntry> csr_entries(total_valid);
         std::vector<uint32_t> write_pos = list_offsets;
         for (size_t q = 0; q < n_sz; ++q) {
             const idx_t* q_ids = assign_ptr + q * nprobe_sz;
+            const float* q_cd = cdis_ptr ? (cdis_ptr + q * nprobe_sz) : nullptr;
             for (size_t r = 0; r < nprobe_sz; ++r) {
                 const idx_t lno = q_ids[r];
                 if (lno >= 0 && static_cast<size_t>(lno) < nlist) {
-                    csr_qnos[write_pos[static_cast<size_t>(lno)]++] =
-                            static_cast<int>(q);
+                    csr_entries[write_pos[static_cast<size_t>(lno)]++] = {
+                            static_cast<int>(q), q_cd ? q_cd[r] : -1.0f};
                 }
             }
         }
@@ -597,16 +604,23 @@ void IndexIVFRaBitQFastScan::search_preassigned(
         };
         std::vector<ActiveList> active_lists;
         active_lists.reserve(nlist);
-        constexpr uint32_t kMaxQueriesPerTask = 24;
+        const uint32_t kMaxQueriesPerTask = (omp_get_max_threads() > 1)
+                ? 24u
+                : std::numeric_limits<uint32_t>::max();
         for (size_t l = 0; l < nlist; ++l) {
             const uint32_t s = list_offsets[l];
             const uint32_t e = list_offsets[l + 1];
             if (s < e) {
                 const size_t ls = invlists->list_size(l);
                 if (ls > 0) {
-                    for (uint32_t p = s; p < e; p += kMaxQueriesPerTask) {
+                    for (uint32_t p = s; p < e;
+                         p = (e - p <= kMaxQueriesPerTask)
+                                 ? e
+                                 : (p + kMaxQueriesPerTask)) {
                         const uint32_t pe =
-                                std::min(e, p + kMaxQueriesPerTask);
+                                (e - p <= kMaxQueriesPerTask)
+                                ? e
+                                : (p + kMaxQueriesPerTask);
                         active_lists.push_back(
                                 {l,
                                  ls,
@@ -645,6 +659,24 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                 (this->qbs2 > 0 && this->qbs2 <= 12)
                 ? static_cast<int>(this->qbs2)
                 : 12;
+        // Algebraic decomposition: dot(q - c_l, x_b) = dot(q, x_b) - dot(c_l, x_b)
+        // Builds n query LUTs once instead of n * nprobe (32x fewer LUT builds!)
+        // and folds dot(c_l, x_b) once per active list into temporary adj_aux.
+        const bool use_algebraic_decomp =
+                (n_sz * nprobe_sz >= 4 * nlist) && (used_qb >= 8) &&
+                (d_sz >= 16);
+
+        AlignedTable<uint8_t> all_q_luts;
+        std::vector<float> all_q_one_a;
+        std::vector<float> all_q_bias;
+        std::vector<float> all_q_c34;
+        if (use_algebraic_decomp) {
+            all_q_luts.resize(n_sz * dim12_2);
+            all_q_one_a.resize(n_sz);
+            all_q_bias.resize(n_sz);
+            all_q_c34.resize(n_sz);
+        }
+
         size_t ndis = 0;
         size_t nlist_visited = 0;
 
@@ -654,6 +686,9 @@ void IndexIVFRaBitQFastScan::search_preassigned(
             static thread_local std::vector<float> tls_centroid;
             static thread_local std::vector<uint8_t> tls_rqq;
             static thread_local AlignedTable<uint8_t> tls_unpacked_lut;
+            static thread_local AlignedTable<uint8_t> tls_c_lut;
+            static thread_local std::vector<uint16_t> tls_c_u16;
+            static thread_local std::vector<float> tls_adj_aux;
 
             if (tls_rotated_q.size() < d_sz) {
                 tls_rotated_q.resize(d_sz);
@@ -665,8 +700,13 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                 tls_rqq.resize(d_sz);
             }
             tls_unpacked_lut.keep_capacity = true;
-            tls_unpacked_lut.resize(
-                    static_cast<size_t>(max_qbs_batch) * dim12_2);
+            if (!use_algebraic_decomp) {
+                tls_unpacked_lut.resize(
+                        static_cast<size_t>(max_qbs_batch) * dim12_2);
+            } else {
+                tls_c_lut.keep_capacity = true;
+                tls_c_lut.resize(dim12_2);
+            }
 
             std::vector<float> local_h_dis(
                     static_cast<size_t>(max_qbs_batch) * k_sz);
@@ -682,6 +722,88 @@ void IndexIVFRaBitQFastScan::search_preassigned(
 
             with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
                     [&]<SIMDLevel SL>() {
+                        auto build_vec_lut = [&](const float* vec,
+                                                 uint8_t max_c,
+                                                 uint8_t* rqq_buf,
+                                                 uint8_t* lut_dst,
+                                                 float& one_a_out,
+                                                 float& bias_out,
+                                                 float& c34_out) {
+                            float v_min = vec[0];
+                            float v_max = vec[0];
+                            for (size_t i = 1; i < d_sz; ++i) {
+                                const float v = vec[i];
+                                if (v < v_min) {
+                                    v_min = v;
+                                }
+                                if (v > v_max) {
+                                    v_max = v;
+                                }
+                            }
+                            const float delta = (v_max - v_min) / max_c;
+                            const float c1 = 2.0f * delta * inv_d_sqrt;
+                            const float c2 = 2.0f * v_min * inv_d_sqrt;
+                            size_t sum_qq = 0;
+                            float b_j = 0.0f;
+                            float span_j = 0.0f;
+                            float max_sp_j = -HUGE_VAL;
+                            if (delta <= 0.0f) {
+                                std::memset(rqq_buf, 0, d_sz);
+                                rabitq::rabitq_fs_minmax_span<SL>(
+                                        rqq_buf,
+                                        d_sz,
+                                        M,
+                                        c1,
+                                        c2,
+                                        b_j,
+                                        span_j,
+                                        max_sp_j);
+                            } else {
+                                rabitq::quantize_and_minmax_span_fs<SL>(
+                                        vec,
+                                        d_sz,
+                                        M,
+                                        v_min,
+                                        1.0f / delta,
+                                        max_c,
+                                        c1,
+                                        c2,
+                                        rqq_buf,
+                                        sum_qq,
+                                        b_j,
+                                        span_j,
+                                        max_sp_j);
+                            }
+                            const float a_j = quantize_lut::fastscan_lut_scale(
+                                    max_sp_j, span_j, M);
+                            rabitq::rabitq_fs_build_lut_u8<SL>(
+                                    rqq_buf, d_sz, M, c1, c2, a_j, lut_dst);
+                            if (M2 > M) {
+                                std::memset(
+                                        lut_dst + M * 16, 0, (M2 - M) * 16);
+                            }
+                            one_a_out = 1.0f / a_j;
+                            bias_out = b_j;
+                            c34_out = inv_d_sqrt *
+                                    (delta * sum_qq + d_sz * v_min);
+                        };
+
+                        if (use_algebraic_decomp) {
+#pragma omp for schedule(static)
+                            for (int64_t q = 0; q < n; ++q) {
+                                build_vec_lut(
+                                        x + static_cast<size_t>(q) * d_sz,
+                                        max_code,
+                                        tls_rqq.data(),
+                                        all_q_luts.get() +
+                                                static_cast<size_t>(q) *
+                                                        dim12_2,
+                                        all_q_one_a[q],
+                                        all_q_bias[q],
+                                        all_q_c34[q]);
+                            }
+                        }
+
 #pragma omp for schedule(dynamic, 1)
                         for (int64_t ai = 0;
                              ai < static_cast<int64_t>(active_lists.size());
@@ -707,6 +829,57 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                             nlist_visited++;
                             ndis += static_cast<size_t>(al.end - al.start) * ls;
 
+                            const float* flat_aux_ptr = nullptr;
+                            if (use_algebraic_decomp) {
+                                float c_one_a = 0.0f, c_bias = 0.0f,
+                                      c_c34 = 0.0f;
+                                build_vec_lut(
+                                        c_ptr,
+                                        255,
+                                        tls_rqq.data(),
+                                        tls_c_lut.get(),
+                                        c_one_a,
+                                        c_bias,
+                                        c_c34);
+                                if (tls_c_u16.size() < ls) {
+                                    tls_c_u16.resize(ls);
+                                }
+                                if (tls_adj_aux.size() < 2 * ls) {
+                                    tls_adj_aux.resize(2 * ls);
+                                }
+                                pq4_scan_1q_u16_list(
+                                        ls,
+                                        static_cast<int>(M2),
+                                        codes_ptr,
+                                        tls_c_lut.get(),
+                                        block_stride,
+                                        tls_c_u16.data());
+                                const size_t nblk = (ls + 31) / 32;
+                                for (size_t blk = 0; blk < nblk; ++blk) {
+                                    const size_t j0 = blk * 32;
+                                    const size_t nr =
+                                            std::min<size_t>(32, ls - j0);
+                                    const float* facs =
+                                            reinterpret_cast<const float*>(
+                                                    codes_ptr +
+                                                    blk * block_stride +
+                                                    packed_block_size);
+                                    for (size_t jj = 0; jj < nr; ++jj) {
+                                        const float c_dot =
+                                                static_cast<float>(
+                                                        tls_c_u16[j0 + jj]) *
+                                                        c_one_a +
+                                                c_bias - c_c34;
+                                        tls_adj_aux[2 * (j0 + jj) + 0] =
+                                                facs[2 * jj + 0] +
+                                                2.0f * facs[2 * jj + 1] * c_dot;
+                                        tls_adj_aux[2 * (j0 + jj) + 1] =
+                                                facs[2 * jj + 1];
+                                    }
+                                }
+                                flat_aux_ptr = tls_adj_aux.data();
+                            }
+
                             for (uint32_t p0 = al.start; p0 < al.end;
                                  p0 += static_cast<uint32_t>(max_qbs_batch)) {
                                 const uint32_t p1 = std::min(
@@ -717,85 +890,106 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                 const int nc = static_cast<int>(p1 - p0);
 
                                 for (int lq = 0; lq < nc; ++lq) {
-                                    const int qno = csr_qnos[p0 + lq];
+                                    const CsEntry& ce = csr_entries[p0 + lq];
+                                    const int qno = ce.qno;
                                     const float* xi =
                                             x + static_cast<size_t>(qno) * d_sz;
 
-                                    float qr_l2 = 0.0f;
-                                    float v_min = 0.0f;
-                                    float v_max = 0.0f;
-                                    rabitq::subtract_centroid_l2_minmax<SL>(
-                                            xi,
-                                            c_ptr,
-                                            d_sz,
-                                            tls_rotated_q.data(),
-                                            true,
-                                            qr_l2,
-                                            v_min,
-                                            v_max);
-
-                                    const float delta =
-                                            (v_max - v_min) / max_code;
-                                    const float c1 = 2.0f * delta * inv_d_sqrt;
-                                    const float c2 = 2.0f * v_min * inv_d_sqrt;
-                                    size_t sum_qq = 0;
-                                    float b_j = 0.0f;
-                                    float span_j = 0.0f;
-                                    float max_sp_j = -HUGE_VAL;
-                                    if (delta <= 0.0f) {
-                                        std::memset(tls_rqq.data(), 0, d_sz);
-                                        rabitq::rabitq_fs_minmax_span<SL>(
-                                                tls_rqq.data(),
-                                                d_sz,
-                                                M,
-                                                c1,
-                                                c2,
-                                                b_j,
-                                                span_j,
-                                                max_sp_j);
+                                    if (use_algebraic_decomp) {
+                                        batch_luts[lq] = all_q_luts.get() +
+                                                static_cast<size_t>(qno) *
+                                                        dim12_2;
+                                        batch_one_a[lq] = all_q_one_a[qno];
+                                        batch_bias[lq] = all_q_bias[qno];
+                                        batch_c34[lq] = all_q_c34[qno];
+                                        batch_qr_l2[lq] = (ce.cdis >= 0.0f)
+                                                ? ce.cdis
+                                                : fvec_L2sqr(xi, c_ptr, d_sz);
                                     } else {
-                                        rabitq::quantize_and_minmax_span_fs<SL>(
+                                        float qr_l2 = 0.0f;
+                                        float v_min = 0.0f;
+                                        float v_max = 0.0f;
+                                        rabitq::subtract_centroid_l2_minmax<SL>(
+                                                xi,
+                                                c_ptr,
+                                                d_sz,
                                                 tls_rotated_q.data(),
+                                                true,
+                                                qr_l2,
+                                                v_min,
+                                                v_max);
+
+                                        const float delta =
+                                                (v_max - v_min) / max_code;
+                                        const float c1 =
+                                                2.0f * delta * inv_d_sqrt;
+                                        const float c2 =
+                                                2.0f * v_min * inv_d_sqrt;
+                                        size_t sum_qq = 0;
+                                        float b_j = 0.0f;
+                                        float span_j = 0.0f;
+                                        float max_sp_j = -HUGE_VAL;
+                                        if (delta <= 0.0f) {
+                                            std::memset(
+                                                    tls_rqq.data(), 0, d_sz);
+                                            rabitq::rabitq_fs_minmax_span<SL>(
+                                                    tls_rqq.data(),
+                                                    d_sz,
+                                                    M,
+                                                    c1,
+                                                    c2,
+                                                    b_j,
+                                                    span_j,
+                                                    max_sp_j);
+                                        } else {
+                                            rabitq::quantize_and_minmax_span_fs<
+                                                    SL>(
+                                                    tls_rotated_q.data(),
+                                                    d_sz,
+                                                    M,
+                                                    v_min,
+                                                    1.0f / delta,
+                                                    max_code,
+                                                    c1,
+                                                    c2,
+                                                    tls_rqq.data(),
+                                                    sum_qq,
+                                                    b_j,
+                                                    span_j,
+                                                    max_sp_j);
+                                        }
+                                        const float a_j =
+                                                quantize_lut::
+                                                        fastscan_lut_scale(
+                                                                max_sp_j,
+                                                                span_j,
+                                                                M);
+                                        uint8_t* lut_dst =
+                                                tls_unpacked_lut.get() +
+                                                static_cast<size_t>(lq) *
+                                                        dim12_2;
+                                        batch_luts[lq] = lut_dst;
+                                        rabitq::rabitq_fs_build_lut_u8<SL>(
+                                                tls_rqq.data(),
                                                 d_sz,
                                                 M,
-                                                v_min,
-                                                1.0f / delta,
-                                                max_code,
                                                 c1,
                                                 c2,
-                                                tls_rqq.data(),
-                                                sum_qq,
-                                                b_j,
-                                                span_j,
-                                                max_sp_j);
-                                    }
-                                    const float a_j =
-                                            quantize_lut::fastscan_lut_scale(
-                                                    max_sp_j, span_j, M);
-                                    uint8_t* lut_dst =
-                                            tls_unpacked_lut.get() +
-                                            static_cast<size_t>(lq) * dim12_2;
-                                    batch_luts[lq] = lut_dst;
-                                    rabitq::rabitq_fs_build_lut_u8<SL>(
-                                            tls_rqq.data(),
-                                            d_sz,
-                                            M,
-                                            c1,
-                                            c2,
-                                            a_j,
-                                            lut_dst);
-                                    if (M2 > M) {
-                                        std::memset(
-                                                lut_dst + M * 16,
-                                                0,
-                                                (M2 - M) * 16);
-                                    }
+                                                a_j,
+                                                lut_dst);
+                                        if (M2 > M) {
+                                            std::memset(
+                                                    lut_dst + M * 16,
+                                                    0,
+                                                    (M2 - M) * 16);
+                                        }
 
-                                    batch_one_a[lq] = 1.0f / a_j;
-                                    batch_bias[lq] = b_j;
-                                    batch_c34[lq] = inv_d_sqrt *
-                                            (delta * sum_qq + d_sz * v_min);
-                                    batch_qr_l2[lq] = qr_l2;
+                                        batch_one_a[lq] = 1.0f / a_j;
+                                        batch_bias[lq] = b_j;
+                                        batch_c34[lq] = inv_d_sqrt *
+                                                (delta * sum_qq + d_sz * v_min);
+                                        batch_qr_l2[lq] = qr_l2;
+                                    }
 
                                     const float thr = use_omp
                                             ? qsync[qno].thr.load(
@@ -821,7 +1015,8 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                         static_cast<int>(k),
                                         local_h_dis.data(),
                                         local_h_pos.data(),
-                                        local_n_pushed.data());
+                                        local_n_pushed.data(),
+                                        flat_aux_ptr);
 
                                 for (int lq = 0; lq < nc; ++lq) {
                                     if (local_n_pushed[lq] == 0) {
@@ -846,7 +1041,7 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                     if (nreal == 0) {
                                         continue;
                                     }
-                                    const int qno = csr_qnos[p0 + lq];
+                                    const int qno = csr_entries[p0 + lq].qno;
                                     float* g_dis = distances + qno * k_sz;
                                     idx_t* g_ids = labels + qno * k_sz;
                                     if (use_omp) {

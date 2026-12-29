@@ -752,7 +752,8 @@ void pq4_scan_list_major_rabitq1_l2_ptrs(
         int k,
         float* local_heap_dis,
         uint32_t* local_heap_pos,
-        uint32_t* local_n_pushed) {
+        uint32_t* local_n_pushed,
+        const float* flat_aux) {
     with_simd_level([&]<SIMDLevel SL>() {
         pq4_scan_list_major_rabitq1_l2_ptrs_impl<SL>(
                 nq,
@@ -769,7 +770,21 @@ void pq4_scan_list_major_rabitq1_l2_ptrs(
                 k,
                 local_heap_dis,
                 local_heap_pos,
-                local_n_pushed);
+                local_n_pushed,
+                flat_aux);
+    });
+}
+
+void pq4_scan_1q_u16_list(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* lut,
+        size_t block_stride,
+        uint16_t* u16_out) {
+    with_simd_level([&]<SIMDLevel SL>() {
+        pq4_scan_1q_u16_list_impl<SL>(
+                nb, nsq, codes, lut, block_stride, u16_out);
     });
 }
 

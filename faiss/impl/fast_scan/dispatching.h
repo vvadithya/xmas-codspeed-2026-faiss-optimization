@@ -419,6 +419,7 @@ struct ListMajorRaBitQ1L2Handler {
     float* local_heap_dis = nullptr;
     uint32_t* local_heap_pos = nullptr;
     uint32_t* local_n_pushed = nullptr;
+    const float* flat_aux = nullptr;
 
     void set_block_origin(size_t /*i0*/, size_t j0_in) {
         j0 = j0_in;
@@ -435,8 +436,10 @@ struct ListMajorRaBitQ1L2Handler {
         d0.store(d32tab);
         d1.store(d32tab + 16);
 
-        const uint8_t* aux_base = list_codes_ptr +
-                (idx_base / 32) * full_block_size + packed_block_size;
+        const uint8_t* aux_base = flat_aux
+                ? reinterpret_cast<const uint8_t*>(flat_aux + 2 * idx_base)
+                : (list_codes_ptr + (idx_base / 32) * full_block_size +
+                   packed_block_size);
         float* const h_dis = local_heap_dis + q * static_cast<size_t>(k);
         float hit_dis[32];
         uint8_t hit_idx[32];
@@ -988,7 +991,8 @@ void pq4_scan_list_major_rabitq1_l2_ptrs_impl<THE_LEVEL_TO_DISPATCH>(
         int k,
         float* local_heap_dis,
         uint32_t* local_heap_pos,
-        uint32_t* local_n_pushed) {
+        uint32_t* local_n_pushed,
+        const float* flat_aux) {
     constexpr SIMDLevel eval_sl =
             (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512 ||
              THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512_SPR)
@@ -1008,9 +1012,45 @@ void pq4_scan_list_major_rabitq1_l2_ptrs_impl<THE_LEVEL_TO_DISPATCH>(
             k,
             local_heap_dis,
             local_heap_pos,
-            local_n_pushed};
+            local_n_pushed,
+            flat_aux};
     run_ptrs_list_major(
             nq, nb, nsq, codes, q_luts, 0, block_stride, handler);
+}
+
+struct FlatU16OutHandler {
+    size_t ntotal = 0;
+    size_t j0 = 0;
+    uint16_t* out = nullptr;
+
+    void set_block_origin(size_t /*i0*/, size_t j0_in) {
+        j0 = j0_in;
+    }
+
+    template <typename Simd16>
+    void handle(size_t /*q*/, size_t b, Simd16 d0, Simd16 d1) {
+        const uint64_t idx = j0 + b * 32;
+        if (idx >= ntotal) {
+            return;
+        }
+        ALIGNED(32) uint16_t tmp[32];
+        d0.store(tmp);
+        d1.store(tmp + 16);
+        const size_t cnt = std::min<size_t>(32, ntotal - idx);
+        std::memcpy(out + idx, tmp, cnt * sizeof(uint16_t));
+    }
+};
+
+template <>
+void pq4_scan_1q_u16_list_impl<THE_LEVEL_TO_DISPATCH>(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* lut,
+        size_t block_stride,
+        uint16_t* u16_out) {
+    FlatU16OutHandler handler{nb, 0, u16_out};
+    run_ptrs_list_major(1, nb, nsq, codes, &lut, 0, block_stride, handler);
 }
 
 } // namespace faiss
