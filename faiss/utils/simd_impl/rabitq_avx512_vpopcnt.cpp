@@ -953,4 +953,27 @@ void dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512_VPOPCNT>(
             sign_ptrs, ex_ptrs, q_i8, d, out);
 }
 
+template <>
+bool quantize_rotated_q_i8<SIMDLevel::AVX512>(
+        const float* __restrict rq,
+        size_t d,
+        float s2_err_scale,
+        int8_t* __restrict qi8,
+        float& scale_out,
+        float& ip_err_out,
+        float& bias_out);
+
+template <>
+bool quantize_rotated_q_i8<SIMDLevel::AVX512_VPOPCNT>(
+        const float* __restrict rq,
+        size_t d,
+        float s2_err_scale,
+        int8_t* __restrict qi8,
+        float& scale_out,
+        float& ip_err_out,
+        float& bias_out) {
+    return quantize_rotated_q_i8<SIMDLevel::AVX512>(
+            rq, d, s2_err_scale, qi8, scale_out, ip_err_out, bias_out);
+}
+
 } // namespace faiss::rabitq::multibit

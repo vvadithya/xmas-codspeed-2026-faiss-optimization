@@ -534,52 +534,18 @@ void IndexIVFRaBitQ::search_preassigned(
                                 if constexpr (
                                         SL == SIMDLevel::AVX512 ||
                                         SL == SIMDLevel::AVX512_VPOPCNT) {
-                                    if (use_vbmi_vnni_s2 && nref >= 4) {
+                                    if (use_vbmi_vnni_s2 && nref >= 2) {
                                         if (!q_i8_ready) {
                                             q_i8_ready = true;
-                                            const float* rq =
-                                                    tls_rotated_q.data();
-                                            float max_abs = 0.0f;
-                                            for (size_t i = 0; i < d_sz; ++i) {
-                                                max_abs = std::max(
-                                                        max_abs,
-                                                        std::fabs(rq[i]));
-                                            }
-                                            if (max_abs > 0.0f &&
-                                                std::isfinite(max_abs)) {
-                                                q_i8_valid = true;
-                                                q_i8_scale = max_abs / 127.0f;
-                                                const float inv_scale =
-                                                        127.0f / max_abs;
-                                                int8_t* qi8 = tls_q_i8.data();
-                                                int32_t sum_qi = 0;
-                                                float err2 = 0.0f;
-                                                for (size_t i = 0; i < d_sz;
-                                                     ++i) {
-                                                    int qv = static_cast<int>(
-                                                            std::lrintf(
-                                                                    rq[i] *
-                                                                    inv_scale));
-                                                    qv = std::max(
-                                                            -127,
-                                                            std::min(127, qv));
-                                                    qi8[i] =
-                                                            static_cast<int8_t>(
-                                                                    qv);
-                                                    sum_qi += qv;
-                                                    const float df = rq[i] -
-                                                            q_i8_scale *
-                                                                    static_cast<
-                                                                            float>(
-                                                                            qv);
-                                                    err2 += df * df;
-                                                }
-                                                q_i8_ip_err = std::sqrt(err2) *
-                                                        s2_err_scale;
-                                                q_i8_bias = -7.5f *
-                                                        static_cast<float>(
-                                                                sum_qi);
-                                            }
+                                            q_i8_valid = rabitq::multibit::
+                                                    quantize_rotated_q_i8<SL>(
+                                                            tls_rotated_q.data(),
+                                                            d_sz,
+                                                            s2_err_scale,
+                                                            tls_q_i8.data(),
+                                                            q_i8_scale,
+                                                            q_i8_ip_err,
+                                                            q_i8_bias);
                                         }
                                         if (q_i8_valid) {
                                             const float scale = q_i8_scale;
@@ -589,9 +555,12 @@ void IndexIVFRaBitQ::search_preassigned(
                                             const float thr = g_dis[0];
                                             size_t ne = 0;
                                             size_t si_pos = 0;
-                                            for (; si_pos + 4 <= nref;
-                                                 si_pos += 4) {
-                                                if (si_pos + 8 <= nref) {
+                                            for (; si_pos < nref; si_pos += 4) {
+                                                const size_t rem = std::min<
+                                                        size_t>(
+                                                        4, nref - si_pos);
+                                                if (rem == 4 &&
+                                                    si_pos + 8 <= nref) {
                                                     for (int u = 4; u < 8;
                                                          ++u) {
                                                         const uint8_t* ep =
@@ -609,7 +578,8 @@ void IndexIVFRaBitQ::search_preassigned(
                                                 }
                                                 const uint8_t* sptrs[4];
                                                 const uint8_t* eptrs[4];
-                                                for (int u = 0; u < 4; ++u) {
+                                                for (size_t u = 0; u < rem;
+                                                     ++u) {
                                                     const uint8_t* c = t_codes +
                                                             tls_ref_list
                                                                     [si_pos +
@@ -617,6 +587,11 @@ void IndexIVFRaBitQ::search_preassigned(
                                                                     code_size;
                                                     sptrs[u] = c;
                                                     eptrs[u] = c + ex_offset;
+                                                }
+                                                for (size_t u = rem; u < 4;
+                                                     ++u) {
+                                                    sptrs[u] = sptrs[0];
+                                                    eptrs[u] = eptrs[0];
                                                 }
                                                 int32_t dots[4];
                                                 rabitq::multibit::
@@ -627,7 +602,8 @@ void IndexIVFRaBitQ::search_preassigned(
                                                                 qi8,
                                                                 d_sz,
                                                                 dots);
-                                                for (int u = 0; u < 4; ++u) {
+                                                for (size_t u = 0; u < rem;
+                                                     ++u) {
                                                     const uint32_t jj =
                                                             tls_ref_list
                                                                     [si_pos +
@@ -678,10 +654,6 @@ void IndexIVFRaBitQ::search_preassigned(
                                                         }
                                                     }
                                                 }
-                                            }
-                                            for (; si_pos < nref; ++si_pos) {
-                                                tls_exact_ids[ne++] =
-                                                        tls_ref_list[si_pos];
                                             }
                                             eval_ids = tls_exact_ids.data();
                                             n_eval = ne;

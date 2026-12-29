@@ -8,6 +8,8 @@
 #include <faiss/utils/distances.h>
 #include <faiss/utils/rabitq_simd.h>
 #include <immintrin.h>
+#include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace faiss::rabitq {
@@ -1962,6 +1964,80 @@ dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512>(
     out[1] = r1;
     out[2] = r2;
     out[3] = r3;
+}
+
+template <>
+__attribute__((target("avx512bw,avx512vl,avx512f"))) bool
+quantize_rotated_q_i8<SIMDLevel::AVX512>(
+        const float* __restrict rq,
+        size_t d,
+        float s2_err_scale,
+        int8_t* __restrict qi8,
+        float& scale_out,
+        float& ip_err_out,
+        float& bias_out) {
+    const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+    __m512 vmax = _mm512_setzero_ps();
+    size_t i = 0;
+    for (; i + 16 <= d; i += 16) {
+        const __m512 v = _mm512_loadu_ps(rq + i);
+        vmax = _mm512_max_ps(vmax, _mm512_andnot_ps(sign_mask, v));
+    }
+    if (i < d) {
+        const __mmask16 m = static_cast<__mmask16>((1u << (d - i)) - 1u);
+        const __m512 v = _mm512_maskz_loadu_ps(m, rq + i);
+        vmax = _mm512_max_ps(vmax, _mm512_andnot_ps(sign_mask, v));
+    }
+    const float max_abs = _mm512_reduce_max_ps(vmax);
+    if (!(max_abs > 0.0f && std::isfinite(max_abs))) {
+        return false;
+    }
+
+    const float scale = max_abs / 127.0f;
+    const float inv_scale = 127.0f / max_abs;
+    const __m512 vscale = _mm512_set1_ps(scale);
+    const __m512 vinv = _mm512_set1_ps(inv_scale);
+    const __m512i vneg127 = _mm512_set1_epi32(-127);
+    const __m512i vpos127 = _mm512_set1_epi32(127);
+    __m512i vsum = _mm512_setzero_si512();
+    __m512 verr2 = _mm512_setzero_ps();
+
+    i = 0;
+    for (; i + 16 <= d; i += 16) {
+        const __m512 v = _mm512_loadu_ps(rq + i);
+        __m512i qv = _mm512_cvtps_epi32(_mm512_mul_ps(v, vinv));
+        qv = _mm512_max_epi32(vneg127, _mm512_min_epi32(vpos127, qv));
+        vsum = _mm512_add_epi32(vsum, qv);
+        const __m512 df = _mm512_fnmadd_ps(vscale, _mm512_cvtepi32_ps(qv), v);
+        verr2 = _mm512_fmadd_ps(df, df, verr2);
+        const __m128i packed = _mm512_cvtsepi32_epi8(qv);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(qi8 + i), packed);
+    }
+    if (i < d) {
+        const size_t rem = d - i;
+        const __mmask16 m = static_cast<__mmask16>((1u << rem) - 1u);
+        const __m512 v = _mm512_maskz_loadu_ps(m, rq + i);
+        __m512i qv = _mm512_cvtps_epi32(_mm512_mul_ps(v, vinv));
+        qv = _mm512_max_epi32(vneg127, _mm512_min_epi32(vpos127, qv));
+        qv = _mm512_maskz_mov_epi32(m, qv);
+        vsum = _mm512_add_epi32(vsum, qv);
+        const __m512 df = _mm512_maskz_fnmadd_ps(
+                m, vscale, _mm512_cvtepi32_ps(qv), v);
+        verr2 = _mm512_fmadd_ps(df, df, verr2);
+        alignas(16) int8_t tmp[16];
+        _mm_store_si128(
+                reinterpret_cast<__m128i*>(tmp), _mm512_cvtsepi32_epi8(qv));
+        for (size_t u = 0; u < rem; ++u) {
+            qi8[i + u] = tmp[u];
+        }
+    }
+
+    const int32_t sum_qi = _mm512_reduce_add_epi32(vsum);
+    const float err2 = _mm512_reduce_add_ps(verr2);
+    scale_out = scale;
+    ip_err_out = std::sqrt(std::max(0.0f, err2)) * s2_err_scale;
+    bias_out = -7.5f * static_cast<float>(sum_qi);
+    return true;
 }
 #endif
 

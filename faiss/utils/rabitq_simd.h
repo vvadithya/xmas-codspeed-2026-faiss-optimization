@@ -1203,6 +1203,40 @@ void dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512_VPOPCNT>(
         size_t d,
         int32_t out[4]);
 
+/// SIMD quantization of rotated query vector to int8 for 4-bit RaBitQ
+/// Stage-2 VBMI+VNNI screening. Returns true if quantization is valid.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline bool quantize_rotated_q_i8(
+        const float*,
+        size_t,
+        float,
+        int8_t*,
+        float&,
+        float&,
+        float&) {
+    return false;
+}
+
+template <>
+bool quantize_rotated_q_i8<SIMDLevel::AVX512>(
+        const float* __restrict rq,
+        size_t d,
+        float s2_err_scale,
+        int8_t* __restrict qi8,
+        float& scale_out,
+        float& ip_err_out,
+        float& bias_out);
+
+template <>
+bool quantize_rotated_q_i8<SIMDLevel::AVX512_VPOPCNT>(
+        const float* __restrict rq,
+        size_t d,
+        float s2_err_scale,
+        int8_t* __restrict qi8,
+        float& scale_out,
+        float& ip_err_out,
+        float& bias_out);
+
 /**
  * compute_inner_product with the sign term supplied by the caller:
  *
