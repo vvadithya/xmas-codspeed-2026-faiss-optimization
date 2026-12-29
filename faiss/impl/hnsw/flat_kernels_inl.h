@@ -832,7 +832,9 @@ struct BuildInt8Scratch {
         eps_margin = std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
-        if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
+        // Prefer 1-byte AVX512_VNNI int8 (384B/vec, 64 MACs/inst) over BF16
+        // (768B/vec, 32 FMAs/inst) on Zen 5 alongside nb_slots + incremental shrink.
+        if (false && x86_isa_caps::has_avx512_bf16() && d >= 32) {
             use_bf16 = true;
             use_int8 = false;
             use_vnni = false;
@@ -2689,7 +2691,7 @@ void hnsw_flat_search_core(
             hnsw.max_level * static_cast<int>(d) * efSearch);
     check_period *= omp_get_max_threads();
 
-    constexpr int Q = 8;
+    constexpr int Q = 4;
 
     enum class SlotState : uint8_t {
         SCAN_VT,

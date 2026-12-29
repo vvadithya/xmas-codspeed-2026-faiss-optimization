@@ -1321,18 +1321,10 @@ void knn_L2sqr_packed_core(
         return;
     }
 
-    // Single-threaded large-nx fast path (non-BF16 CPUs): tiled BLAS sgemm
-    // (zero OMP spinlock clash when nt == 1) + single-pass SIMD top-k.
-    // On Zen 5 (AVX512_BF16), skip FP32 BLAS sgemm and run 12x32 vdpbf16ps
-    // below (128 FLOP/cycle = 2x FP32 with 1-pass vcvtne2ps2bf16 even at nt==1!).
-#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
-        (defined(__x86_64__) || defined(_M_X64))
-    const bool use_bf16_large =
-            x86_isa_caps::has_avx512_bf16() && d >= 32 && nx > 24;
-#else
-    const bool use_bf16_large = false;
-#endif
-    if (!use_bf16_large && nt == 1 && nx >= 64 && ny >= 64) {
+    // Single-threaded fast path: OpenBLAS tiled sgemm (zero OMP spinlock
+    // clash when nt == 1; outperforms custom BF16/INT8 GEMMs on Zen 5!)
+    // + single-pass SIMD top-k extraction + exact rescore.
+    if (nt == 1 && nx >= 8 && ny >= 64) {
         static thread_local std::vector<float> s_xn;
         static thread_local std::vector<float> s_yn;
         static thread_local std::vector<float> s_ip;
@@ -1569,65 +1561,38 @@ void knn_L2sqr_packed_core(
                 constexpr size_t kBlk = 48; // 16 x 3 vectors (multiple of 16)
                 alignas(64) float yn_buf[kBlk];
                 alignas(64) float ip_buf[24][kBlk];
-                const bool use_16x1 = (nx > 8 && nx <= 16);
-                const uint32_t* qs16[16];
-                if (use_16x1) {
-                    for (size_t u = 0; u < nx; ++u) {
-                        qs16[u] = q_bf16 + u * k2_pad;
-                    }
-                    for (size_t u = nx; u < 16; ++u) {
-                        qs16[u] = qs16[0];
-                    }
-                }
 
                 for (size_t j0 = j_begin; j0 < j_end; j0 += kBlk) {
                     const size_t nr = std::min<size_t>(kBlk, j_end - j0);
                     const float* yn_ptr = y_norm2 ? (y_norm2 + j0) : yn_buf;
                     size_t b = 0;
-                    if (use_16x1) {
-                        for (; b < nr; ++b) {
-                            float ip16[16];
-                            gemm_bf16_detail::direct_16x1_bf16_avx512(
-                                    qs16,
-                                    y + (j0 + b) * d,
-                                    d,
-                                    !y_norm2,
-                                    yn_buf[b],
-                                    ip16);
-                            for (size_t u = 0; u < nx; ++u) {
-                                ip_buf[u][b] = ip16[u];
+                    for (; b + 3 <= nr; b += 3) {
+                        const float* y0 = y + (j0 + b + 0) * d;
+                        const float* y1 = y + (j0 + b + 1) * d;
+                        const float* y2 = y + (j0 + b + 2) * d;
+                        for (size_t q0 = 0; q0 < nx; q0 += 8) {
+                            const size_t qcnt = std::min<size_t>(8, nx - q0);
+                            const uint32_t* qs[8];
+                            for (size_t u = 0; u < qcnt; ++u) {
+                                qs[u] = q_bf16 + (q0 + u) * k2_pad;
                             }
-                        }
-                    } else {
-                        for (; b + 3 <= nr; b += 3) {
-                            const float* y0 = y + (j0 + b + 0) * d;
-                            const float* y1 = y + (j0 + b + 1) * d;
-                            const float* y2 = y + (j0 + b + 2) * d;
-                            for (size_t q0 = 0; q0 < nx; q0 += 8) {
-                                const size_t qcnt =
-                                        std::min<size_t>(8, nx - q0);
-                                const uint32_t* qs[8];
-                                for (size_t u = 0; u < qcnt; ++u) {
-                                    qs[u] = q_bf16 + (q0 + u) * k2_pad;
-                                }
-                                for (size_t u = qcnt; u < 8; ++u) {
-                                    qs[u] = qs[0];
-                                }
-                                float ip3[8][3];
-                                gemm_bf16_detail::direct_8x3_bf16_avx512(
-                                        qs,
-                                        y0,
-                                        y1,
-                                        y2,
-                                        d,
-                                        (!y_norm2 && q0 == 0),
-                                        yn_buf + b,
-                                        ip3);
-                                for (size_t u = 0; u < qcnt; ++u) {
-                                    ip_buf[q0 + u][b + 0] = ip3[u][0];
-                                    ip_buf[q0 + u][b + 1] = ip3[u][1];
-                                    ip_buf[q0 + u][b + 2] = ip3[u][2];
-                                }
+                            for (size_t u = qcnt; u < 8; ++u) {
+                                qs[u] = qs[0];
+                            }
+                            float ip3[8][3];
+                            gemm_bf16_detail::direct_8x3_bf16_avx512(
+                                    qs,
+                                    y0,
+                                    y1,
+                                    y2,
+                                    d,
+                                    (!y_norm2 && q0 == 0),
+                                    yn_buf + b,
+                                    ip3);
+                            for (size_t u = 0; u < qcnt; ++u) {
+                                ip_buf[q0 + u][b + 0] = ip3[u][0];
+                                ip_buf[q0 + u][b + 1] = ip3[u][1];
+                                ip_buf[q0 + u][b + 2] = ip3[u][2];
                             }
                         }
                     }
@@ -2239,6 +2204,162 @@ size_t ivf_flat_scan_packed_l2_core(
 
     const float eps_margin =
             std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
+
+    // Single-threaded OpenBLAS sgemm fast path for IVF-Flat L2:
+    // leverages runner's optimized sgemm_ across all queries probing a list.
+    if (!omp_in_parallel() && omp_get_max_threads() == 1 && nq >= 8 &&
+        list_size >= 32) {
+        static thread_local std::vector<float> s_qmat;
+        static thread_local std::vector<float> s_yn;
+        static thread_local std::vector<float> s_qn;
+        static thread_local std::vector<float> s_ip;
+
+        if (s_qmat.size() < nq * d) {
+            s_qmat.resize(nq * d);
+        }
+        if (s_qn.size() < nq) {
+            s_qn.resize(nq);
+        }
+        if (s_yn.size() < list_size) {
+            s_yn.resize(list_size);
+        }
+        if (s_ip.size() < nq * list_size + 16) {
+            s_ip.resize(nq * list_size + 16);
+        }
+        float* ip_buf = reinterpret_cast<float*>(
+                (reinterpret_cast<uintptr_t>(s_ip.data()) + 63) &
+                ~uintptr_t(63));
+
+        for (size_t q = 0; q < nq; ++q) {
+            std::memcpy(s_qmat.data() + q * d, queries[q], d * sizeof(float));
+            s_qn[q] = fvec_norm_L2sqr<SL>(queries[q], d);
+        }
+        for (size_t j = 0; j < list_size; ++j) {
+            s_yn[j] = fvec_norm_L2sqr<SL>(y + j * d, d);
+        }
+
+        FINTEGER m = static_cast<FINTEGER>(list_size);
+        FINTEGER n = static_cast<FINTEGER>(nq);
+        FINTEGER kk = static_cast<FINTEGER>(d);
+        float alpha = 1.0f;
+        float beta = 0.0f;
+        sgemm_("T",
+               "N",
+               &m,
+               &n,
+               &kk,
+               &alpha,
+               y,
+               &kk,
+               s_qmat.data(),
+               &kk,
+               &beta,
+               ip_buf,
+               &m);
+
+        const float two_eps = 2.0f * eps_margin;
+        for (size_t q = 0; q < nq; ++q) {
+            const float* xq = queries[q];
+            const float xnq = s_qn[q];
+            const float* ip_row = ip_buf + q * list_size;
+            InvertedListScanner::MultiQueryHits& hq = hits[q];
+            bool heap_built = false;
+            float local_thr = hq.threshold;
+            size_t j = 0;
+#if defined(__AVX512F__)
+            const __m512 vxnq = _mm512_set1_ps(xnq);
+            const __m512 vneg2 = _mm512_set1_ps(-2.0f);
+            const __m512 v2eps = _mm512_set1_ps(two_eps);
+            __m512 vtq = _mm512_set1_ps(local_thr);
+            for (; j + 16 <= list_size; j += 16) {
+                const __m512 vnsum =
+                        _mm512_add_ps(vxnq, _mm512_loadu_ps(s_yn.data() + j));
+                const __m512 vraw = _mm512_fmadd_ps(
+                        vneg2, _mm512_loadu_ps(ip_row + j), vnsum);
+                const __m512 vlb = _mm512_fnmadd_ps(v2eps, vnsum, vraw);
+                uint32_t mask = static_cast<uint32_t>(
+                        _mm512_cmp_ps_mask(vlb, vtq, _CMP_NGE_UQ));
+                while (mask) {
+                    const int b = __builtin_ctz(mask);
+                    mask &= mask - 1;
+                    const size_t jj = j + static_cast<size_t>(b);
+                    const float nsum = xnq + s_yn[jj];
+                    const float raw = nsum - 2.0f * ip_row[jj];
+                    const float err = nsum * eps_margin;
+                    if (!(raw - 2.0f * err >= local_thr)) {
+                        const bool exact_needed =
+                                (raw <= nsum * 1e-2f ||
+                                 raw + 2.0f * err >= local_thr ||
+                                 std::isinf(local_thr) || !(raw >= 0.0f));
+                        const float cand_d = exact_needed
+                                ? fvec_L2sqr<SL>(xq, y + jj * d, d)
+                                : raw;
+                        if (cand_d < local_thr) {
+                            push_ivf_hit_bounded(
+                                    hq, cand_d, ids[jj], heap_built, local_thr);
+                            vtq = _mm512_set1_ps(local_thr);
+                        }
+                    }
+                }
+            }
+#elif defined(__AVX2__)
+            const __m256 vxnq = _mm256_set1_ps(xnq);
+            const __m256 vneg2 = _mm256_set1_ps(-2.0f);
+            const __m256 v2eps = _mm256_set1_ps(two_eps);
+            __m256 vtq = _mm256_set1_ps(local_thr);
+            for (; j + 8 <= list_size; j += 8) {
+                const __m256 vnsum =
+                        _mm256_add_ps(vxnq, _mm256_loadu_ps(s_yn.data() + j));
+                const __m256 vraw = _mm256_fmadd_ps(
+                        vneg2, _mm256_loadu_ps(ip_row + j), vnsum);
+                const __m256 vlb = _mm256_fnmadd_ps(v2eps, vnsum, vraw);
+                int mask = _mm256_movemask_ps(
+                        _mm256_cmp_ps(vlb, vtq, _CMP_NGE_UQ));
+                while (mask) {
+                    const int b = __builtin_ctz(mask);
+                    mask &= mask - 1;
+                    const size_t jj = j + static_cast<size_t>(b);
+                    const float nsum = xnq + s_yn[jj];
+                    const float raw = nsum - 2.0f * ip_row[jj];
+                    const float err = nsum * eps_margin;
+                    if (!(raw - 2.0f * err >= local_thr)) {
+                        const bool exact_needed =
+                                (raw <= nsum * 1e-2f ||
+                                 raw + 2.0f * err >= local_thr ||
+                                 std::isinf(local_thr) || !(raw >= 0.0f));
+                        const float cand_d = exact_needed
+                                ? fvec_L2sqr<SL>(xq, y + jj * d, d)
+                                : raw;
+                        if (cand_d < local_thr) {
+                            push_ivf_hit_bounded(
+                                    hq, cand_d, ids[jj], heap_built, local_thr);
+                            vtq = _mm256_set1_ps(local_thr);
+                        }
+                    }
+                }
+            }
+#endif
+            for (; j < list_size; ++j) {
+                const float nsum = xnq + s_yn[j];
+                const float raw = nsum - 2.0f * ip_row[j];
+                const float err = nsum * eps_margin;
+                if (!(raw - 2.0f * err >= local_thr)) {
+                    const bool exact_needed = (raw <= nsum * 1e-2f ||
+                                               raw + 2.0f * err >= local_thr ||
+                                               std::isinf(local_thr) ||
+                                               !(raw >= 0.0f));
+                    const float cand_d = exact_needed
+                            ? fvec_L2sqr<SL>(xq, y + j * d, d)
+                            : raw;
+                    if (cand_d < local_thr) {
+                        push_ivf_hit_bounded(
+                                hq, cand_d, ids[j], heap_built, local_thr);
+                    }
+                }
+            }
+        }
+        return nq * list_size;
+    }
 
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
