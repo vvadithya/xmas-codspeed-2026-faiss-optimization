@@ -1908,6 +1908,34 @@ dot_3exbit_u8i8_vbmi_vnni_4<SIMDLevel::AVX512>(
         }
     }
 
+    if (i + 32 <= d) {
+        const __m256i q32 =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_i8 + i));
+        const size_t boff = i >> 3;
+        const size_t eoff = boff * 3;
+        for (int u = 0; u < 4; ++u) {
+            const uint8_t* ep = eptrs_loc[u] + eoff;
+            const __m512i rlo = _mm512_castsi128_si512(
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(ep)));
+            const __m256i ex_lo = _mm512_cvtepi16_epi8(_mm512_and_si512(
+                    _mm512_srlv_epi16(
+                            _mm512_permutexvar_epi8(idx64, rlo), shifts32),
+                    mask7));
+            uint32_t sb32;
+            std::memcpy(&sb32, sptrs_loc[u] + boff, sizeof(sb32));
+            const __m256i code32 = _mm256_or_si256(
+                    ex_lo,
+                    _mm256_maskz_mov_epi8(
+                            static_cast<__mmask32>(sb32),
+                            _mm256_set1_epi8(8)));
+            accs[u] = _mm512_add_epi32(
+                    accs[u],
+                    _mm512_castsi256_si512(_mm256_dpbusd_epi32(
+                            _mm256_setzero_si256(), code32, q32)));
+        }
+        i += 32;
+    }
+
     int32_t r0 = _mm512_reduce_add_epi32(accs[0]);
     int32_t r1 = _mm512_reduce_add_epi32(accs[1]);
     int32_t r2 = _mm512_reduce_add_epi32(accs[2]);
