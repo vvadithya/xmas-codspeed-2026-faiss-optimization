@@ -2038,6 +2038,174 @@ size_t scan_stage1_nibble_lut<SIMDLevel::AVX2>(
     return nref;
 }
 
+template <>
+void scan_stage1_nibble_lut_4q<SIMDLevel::AVX2>(
+        const uint8_t* const lut[4],
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        const float qr_l2[4],
+        const float c1[4],
+        const float c2[4],
+        const float c34[4],
+        const float g_error[4],
+        const float qr_norm_ip[4],
+        const float thresh[4],
+        uint32_t* ref_out[4],
+        size_t nref_out[4]) {
+    constexpr size_t kBlk = 32;
+    const __m256 vneg2 = _mm256_set1_ps(-2.0f);
+    const __m256 vzero = _mm256_setzero_ps();
+    const __m256 vnhalf = _mm256_set1_ps(-0.5f);
+    __m256 vc1[4], vc2[4], vc34[4], vqrl2[4], vgerr[4], vthr[4], vqrnip[4];
+    for (int u = 0; u < 4; ++u) {
+        vc1[u] = _mm256_set1_ps(c1[u]);
+        vc2[u] = _mm256_set1_ps(c2[u]);
+        vc34[u] = _mm256_set1_ps(c34[u]);
+        vqrl2[u] = _mm256_set1_ps(qr_l2[u]);
+        vgerr[u] = _mm256_set1_ps(g_error[u]);
+        vthr[u] = _mm256_set1_ps(thresh[u]);
+        vqrnip[u] = _mm256_set1_ps(qr_norm_ip[u]);
+        nref_out[u] = 0;
+    }
+
+    const size_t blk_bytes = m_nib * kBlk;
+    for (size_t j0 = 0; j0 < list_size; j0 += kBlk) {
+        const uint8_t* bp = nib_pack + (j0 / kBlk) * blk_bytes;
+        __m256i acc_lo[4] = {
+                _mm256_setzero_si256(),
+                _mm256_setzero_si256(),
+                _mm256_setzero_si256(),
+                _mm256_setzero_si256()};
+        __m256i acc_hi[4] = {
+                _mm256_setzero_si256(),
+                _mm256_setzero_si256(),
+                _mm256_setzero_si256(),
+                _mm256_setzero_si256()};
+
+        size_t g = 0;
+        for (; g + 4 <= m_nib; g += 4) {
+            const __m256i n0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(bp + (g + 0) * kBlk));
+            const __m256i n1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(bp + (g + 1) * kBlk));
+            const __m256i n2 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(bp + (g + 2) * kBlk));
+            const __m256i n3 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(bp + (g + 3) * kBlk));
+            for (int u = 0; u < 4; ++u) {
+                const uint8_t* lu = lut[u] + g * 16;
+                const __m256i l0 = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(lu + 0)));
+                const __m256i l1 = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(lu + 16)));
+                const __m256i l2 = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(lu + 32)));
+                const __m256i l3 = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(lu + 48)));
+                const __m256i s8 = _mm256_add_epi8(
+                        _mm256_add_epi8(
+                                _mm256_shuffle_epi8(l0, n0),
+                                _mm256_shuffle_epi8(l1, n1)),
+                        _mm256_add_epi8(
+                                _mm256_shuffle_epi8(l2, n2),
+                                _mm256_shuffle_epi8(l3, n3)));
+                acc_lo[u] = _mm256_add_epi16(
+                        acc_lo[u],
+                        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(s8)));
+                acc_hi[u] = _mm256_add_epi16(
+                        acc_hi[u],
+                        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(s8, 1)));
+            }
+        }
+        if (g < m_nib) {
+            __m256i s8[4] = {
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256(),
+                    _mm256_setzero_si256()};
+            for (; g < m_nib; ++g) {
+                const __m256i ng = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(bp + g * kBlk));
+                for (int u = 0; u < 4; ++u) {
+                    const __m256i lg = _mm256_broadcastsi128_si256(
+                            _mm_loadu_si128(reinterpret_cast<const __m128i*>(
+                                    lut[u] + g * 16)));
+                    s8[u] = _mm256_add_epi8(
+                            s8[u], _mm256_shuffle_epi8(lg, ng));
+                }
+            }
+            for (int u = 0; u < 4; ++u) {
+                acc_lo[u] = _mm256_add_epi16(
+                        acc_lo[u],
+                        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(s8[u])));
+                acc_hi[u] = _mm256_add_epi16(
+                        acc_hi[u],
+                        _mm256_cvtepu8_epi16(
+                                _mm256_extracti128_si256(s8[u], 1)));
+            }
+        }
+
+        const size_t valid_blk = std::min<size_t>(kBlk, list_size - j0);
+        for (size_t c = 0; c < 4; ++c) {
+            const size_t base = j0 + c * 8;
+            if (base >= list_size) {
+                break;
+            }
+            const __m256 vpop = _mm256_loadu_ps(pop + base);
+            const __m256 fl2 = _mm256_loadu_ps(fac0 + base);
+            const __m256 fdp = _mm256_loadu_ps(fac1 + base);
+            const __m256 ferr = _mm256_loadu_ps(fac2 + base);
+            const __m256 vneg2_fdp = _mm256_mul_ps(vneg2, fdp);
+            const size_t rem = std::min<size_t>(8, valid_blk - c * 8);
+            const int rem_mask = (rem < 8) ? ((1 << rem) - 1) : 0xff;
+            for (int u = 0; u < 4; ++u) {
+                const __m128i part = (c < 2)
+                        ? ((c == 0) ? _mm256_castsi256_si128(acc_lo[u])
+                                    : _mm256_extracti128_si256(acc_lo[u], 1))
+                        : ((c == 2) ? _mm256_castsi256_si128(acc_hi[u])
+                                    : _mm256_extracti128_si256(acc_hi[u], 1));
+                const __m256 vdot =
+                        _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(part));
+                const __m256 fdot = _mm256_sub_ps(
+                        _mm256_fmadd_ps(
+                                vc1[u], vdot, _mm256_mul_ps(vc2[u], vpop)),
+                        vc34[u]);
+                const __m256 pre = _mm256_fmadd_ps(
+                        vneg2_fdp, fdot, _mm256_add_ps(fl2, vqrl2[u]));
+                int m;
+                if (is_l2) {
+                    const __m256 est = _mm256_max_ps(vzero, pre);
+                    const __m256 lb = _mm256_max_ps(
+                            vzero, _mm256_fnmadd_ps(ferr, vgerr[u], est));
+                    m = _mm256_movemask_ps(
+                            _mm256_cmp_ps(lb, vthr[u], _CMP_LT_OQ));
+                } else {
+                    const __m256 est = _mm256_mul_ps(
+                            vnhalf, _mm256_sub_ps(pre, vqrnip[u]));
+                    const __m256 ub = _mm256_fmadd_ps(ferr, vgerr[u], est);
+                    m = _mm256_movemask_ps(
+                            _mm256_cmp_ps(ub, vthr[u], _CMP_GT_OQ));
+                }
+                m &= rem_mask;
+                uint32_t* ro = ref_out[u];
+                size_t nr = nref_out[u];
+                while (m) {
+                    int b = __builtin_ctz(m);
+                    m &= m - 1;
+                    ro[nr++] = static_cast<uint32_t>(base + b);
+                }
+                nref_out[u] = nr;
+            }
+        }
+    }
+}
+
 } // namespace faiss::rabitq
 
 namespace faiss::rabitq::multibit {

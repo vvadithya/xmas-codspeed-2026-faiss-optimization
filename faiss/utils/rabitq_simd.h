@@ -1548,6 +1548,113 @@ size_t scan_stage1_nibble_lut<SIMDLevel::AVX512_VPOPCNT>(
         float thresh,
         uint32_t* __restrict ref_out);
 
+/// 4-query batched nibble-LUT Stage-1 scan: loads nib_pack and SoA factors
+/// ONCE for 4 queries simultaneously (4x less memory traffic on Stage-1!).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void scan_stage1_nibble_lut_4q(
+        const uint8_t* const lut[4],
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        const float qr_l2[4],
+        const float c1[4],
+        const float c2[4],
+        const float c34[4],
+        const float g_error[4],
+        const float qr_norm_ip[4],
+        const float thresh[4],
+        uint32_t* ref_out[4],
+        size_t nref_out[4]) {
+    for (int u = 0; u < 4; ++u) {
+        nref_out[u] = scan_stage1_nibble_lut<SL>(
+                lut[u],
+                nib_pack,
+                pop,
+                fac0,
+                fac1,
+                fac2,
+                m_nib,
+                list_size,
+                is_l2,
+                qr_l2[u],
+                c1[u],
+                c2[u],
+                c34[u],
+                g_error[u],
+                qr_norm_ip[u],
+                thresh[u],
+                ref_out[u]);
+    }
+}
+
+template <>
+void scan_stage1_nibble_lut_4q<SIMDLevel::AVX2>(
+        const uint8_t* const lut[4],
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        const float qr_l2[4],
+        const float c1[4],
+        const float c2[4],
+        const float c34[4],
+        const float g_error[4],
+        const float qr_norm_ip[4],
+        const float thresh[4],
+        uint32_t* ref_out[4],
+        size_t nref_out[4]);
+
+template <>
+void scan_stage1_nibble_lut_4q<SIMDLevel::AVX512>(
+        const uint8_t* const lut[4],
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        const float qr_l2[4],
+        const float c1[4],
+        const float c2[4],
+        const float c34[4],
+        const float g_error[4],
+        const float qr_norm_ip[4],
+        const float thresh[4],
+        uint32_t* ref_out[4],
+        size_t nref_out[4]);
+
+template <>
+void scan_stage1_nibble_lut_4q<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const lut[4],
+        const uint8_t* __restrict nib_pack,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t m_nib,
+        size_t list_size,
+        bool is_l2,
+        const float qr_l2[4],
+        const float c1[4],
+        const float c2[4],
+        const float c34[4],
+        const float g_error[4],
+        const float qr_norm_ip[4],
+        const float thresh[4],
+        uint32_t* ref_out[4],
+        size_t nref_out[4]);
+
 } // namespace faiss::rabitq
 
 namespace faiss::rabitq::multibit {
