@@ -747,28 +747,36 @@ void IndexIVF::search(
                 }
             }
 
-            struct alignas(64) PaddedLock {
+            struct alignas(64) QuerySlotSync {
                 std::atomic_flag flag = ATOMIC_FLAG_INIT;
+                std::atomic<float> thr{0.0f};
             };
-            std::unique_ptr<PaddedLock[]> q_locks(
-                    nt > 1 ? new PaddedLock[n] : nullptr);
+            std::unique_ptr<QuerySlotSync[]> q_locks(
+                    nt > 1 ? new QuerySlotSync[n] : nullptr);
 
 #pragma omp parallel num_threads(nt) if (nt > 1) \
         reduction(+ : nlistv, ndis, nheap)
             {
-                if (do_heap_init) {
+                if (do_heap_init || q_locks) {
 #pragma omp for schedule(static)
                     for (idx_t i = 0; i < n; ++i) {
-                        if (is_sim) {
-                            heap_heapify<HeapForIP>(
-                                    k,
-                                    work_dis + size_t(i) * stride,
-                                    work_ids + size_t(i) * stride);
-                        } else {
-                            heap_heapify<HeapForL2>(
-                                    k,
-                                    work_dis + size_t(i) * stride,
-                                    work_ids + size_t(i) * stride);
+                        if (do_heap_init) {
+                            if (is_sim) {
+                                heap_heapify<HeapForIP>(
+                                        k,
+                                        work_dis + size_t(i) * stride,
+                                        work_ids + size_t(i) * stride);
+                            } else {
+                                heap_heapify<HeapForL2>(
+                                        k,
+                                        work_dis + size_t(i) * stride,
+                                        work_ids + size_t(i) * stride);
+                            }
+                        }
+                        if (q_locks) {
+                            q_locks[i].thr.store(
+                                    work_dis[size_t(i) * stride],
+                                    std::memory_order_relaxed);
                         }
                     }
                 }
@@ -776,11 +784,18 @@ void IndexIVF::search(
                     std::unique_ptr<InvertedListScanner> scanner(
                             get_InvertedListScanner(false, nullptr, params));
                     constexpr size_t kQueryChunk = 64;
-                    std::vector<const float*> q_ptrs(kQueryChunk);
-                    std::vector<float> q_cdis(kQueryChunk);
-                    std::vector<uint32_t> q_indices(kQueryChunk);
-                    std::vector<InvertedListScanner::MultiQueryHits> hits(
-                            kQueryChunk);
+                    static thread_local std::vector<const float*> q_ptrs;
+                    static thread_local std::vector<float> q_cdis;
+                    static thread_local std::vector<uint32_t> q_indices;
+                    static thread_local std::vector<
+                            InvertedListScanner::MultiQueryHits>
+                            hits;
+                    if (q_ptrs.size() < kQueryChunk) {
+                        q_ptrs.resize(kQueryChunk);
+                        q_cdis.resize(kQueryChunk);
+                        q_indices.resize(kQueryChunk);
+                        hits.resize(kQueryChunk);
+                    }
 
                     auto process_list =
                             [&](idx_t list_no,
@@ -810,8 +825,13 @@ void IndexIVF::search(
                                         q_indices[qi] = lq.q;
                                         q_ptrs[qi] = x + size_t(lq.q) * d;
                                         q_cdis[qi] = lq.cdis;
+                                        const float init_thr = q_locks
+                                                ? q_locks[lq.q].thr.load(
+                                                          std::memory_order_relaxed)
+                                                : work_dis[size_t(lq.q) *
+                                                           stride];
                                         hits[qi].reset(
-                                                work_dis[size_t(lq.q) * stride],
+                                                init_thr,
                                                 static_cast<size_t>(k));
                                     }
 
@@ -833,6 +853,32 @@ void IndexIVF::search(
                                         const uint32_t q = q_indices[qi];
                                         const float* hd = hits[qi].dis.data();
                                         const idx_t* hi = hits[qi].ids.data();
+                                        if (q_locks) {
+                                            const float cur_thr =
+                                                    q_locks[q].thr.load(
+                                                            std::memory_order_relaxed);
+                                            bool any_hit = false;
+                                            if (is_sim) {
+                                                for (size_t r = 0; r < nh;
+                                                     ++r) {
+                                                    if (hd[r] > cur_thr) {
+                                                        any_hit = true;
+                                                        break;
+                                                    }
+                                                }
+                                            } else {
+                                                for (size_t r = 0; r < nh;
+                                                     ++r) {
+                                                    if (hd[r] < cur_thr) {
+                                                        any_hit = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (!any_hit) {
+                                                continue;
+                                            }
+                                        }
                                         float* simi =
                                                 work_dis + size_t(q) * stride;
                                         idx_t* idxi =
@@ -874,6 +920,9 @@ void IndexIVF::search(
                                             }
                                         }
                                         if (q_locks) {
+                                            q_locks[q].thr.store(
+                                                    simi[0],
+                                                    std::memory_order_relaxed);
                                             q_locks[q].flag.clear(
                                                     std::memory_order_release);
                                         }
@@ -882,7 +931,7 @@ void IndexIVF::search(
                             };
 
                     if (use_two_phase && !p1_lists.empty()) {
-#pragma omp for schedule(static, 1)
+#pragma omp for schedule(dynamic, 1)
                         for (int64_t ai = 0;
                              ai < static_cast<int64_t>(p1_lists.size());
                              ++ai) {
@@ -901,7 +950,7 @@ void IndexIVF::search(
                         }
                     }
 
-#pragma omp for schedule(static, 1)
+#pragma omp for schedule(dynamic, 1)
                     for (int64_t ai = 0;
                          ai < static_cast<int64_t>(p2_lists.size());
                          ++ai) {

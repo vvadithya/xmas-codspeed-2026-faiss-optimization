@@ -143,6 +143,114 @@ convert_vec_f32_to_bf16_norm2(
     return _mm512_reduce_add_ps(_mm512_add_ps(n0, n1));
 }
 
+// Convert a single FP32 vector of length d into K2 = (d + 1) / 2 uint32_t pairs
+// of BF16 values (zero-padding an odd tail element), simultaneously returning
+// exact FP32 ||v||^2 and exact L2 rounding error ||v - bf16(v)||_2.
+__attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static float
+convert_vec_f32_to_bf16_norm2_err(
+        const float* __restrict src,
+        size_t d,
+        uint32_t* __restrict dst_u32,
+        float& err_out) {
+    __m512 n0 = _mm512_setzero_ps();
+    __m512 n1 = _mm512_setzero_ps();
+    __m512 e0 = _mm512_setzero_ps();
+    __m512 e1 = _mm512_setzero_ps();
+    size_t i = 0;
+    for (; i + 32 <= d; i += 32) {
+        const __m512 v0 = _mm512_loadu_ps(src + i);
+        const __m512 v1 = _mm512_loadu_ps(src + i + 16);
+        n0 = _mm512_fmadd_ps(v0, v0, n0);
+        n1 = _mm512_fmadd_ps(v1, v1, n1);
+        const __m512bh bh = _mm512_cvtne2ps_pbh(v1, v0);
+        const __m512i bhi = reinterpret_cast<__m512i>(bh);
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst_u32 + (i >> 1)), bhi);
+        const __m512 r0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm512_castsi512_si256(bhi)), 16));
+        const __m512 r1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(bhi, 1)), 16));
+        const __m512 d0 = _mm512_sub_ps(v0, r0);
+        const __m512 d1 = _mm512_sub_ps(v1, r1);
+        e0 = _mm512_fmadd_ps(d0, d0, e0);
+        e1 = _mm512_fmadd_ps(d1, d1, e1);
+    }
+    if (i + 16 <= d) {
+        const __m512 v0 = _mm512_loadu_ps(src + i);
+        n0 = _mm512_fmadd_ps(v0, v0, n0);
+        const __m256bh bh = _mm512_cvtneps_pbh(v0);
+        const __m256i bhi = reinterpret_cast<__m256i>(bh);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_u32 + (i >> 1)), bhi);
+        const __m512 r0 = _mm512_castsi512_ps(
+                _mm512_slli_epi32(_mm512_cvtepu16_epi32(bhi), 16));
+        const __m512 d0 = _mm512_sub_ps(v0, r0);
+        e0 = _mm512_fmadd_ps(d0, d0, e0);
+        i += 16;
+    }
+    if (i < d) {
+        const size_t rem = d - i;
+        const __mmask16 m = static_cast<__mmask16>((1u << rem) - 1u);
+        const __m512 v0 = _mm512_maskz_loadu_ps(m, src + i);
+        n0 = _mm512_fmadd_ps(v0, v0, n0);
+        const __m256bh bh = _mm512_cvtneps_pbh(v0);
+        const __m256i bhi = reinterpret_cast<__m256i>(bh);
+        alignas(32) uint32_t tmp[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), bhi);
+        const size_t rem_u32 = (rem + 1) >> 1;
+        std::memcpy(dst_u32 + (i >> 1), tmp, rem_u32 * sizeof(uint32_t));
+        const __m512 r0 = _mm512_castsi512_ps(
+                _mm512_slli_epi32(_mm512_cvtepu16_epi32(bhi), 16));
+        const __m512 d0 = _mm512_sub_ps(v0, r0);
+        e0 = _mm512_fmadd_ps(d0, d0, e0);
+    }
+    const float n2 = _mm512_reduce_add_ps(_mm512_add_ps(n0, n1));
+    const float err2 = _mm512_reduce_add_ps(_mm512_add_ps(e0, e1));
+    err_out = (std::isfinite(n2) && std::isfinite(err2))
+            ? std::sqrt(std::max(0.0f, err2))
+            : std::numeric_limits<float>::infinity();
+    return n2;
+}
+
+// Pack nr <= 32 FP32 DB vectors (length d) into K2-interleaved BF16 panel
+// b_pack[k2][32] (uint32_t), computing exact FP32 y_norms^2, ||y||_2, and
+// ||y - bf16(y)||_2 in the same register pass.
+__attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static void
+pack_b_panel_bf16_32_err(
+        const float* __restrict y,
+        size_t d,
+        size_t nr,
+        uint32_t* __restrict b_pack,
+        float* __restrict yn2_out,
+        float* __restrict ynorm_out,
+        float* __restrict yerr_out,
+        uint32_t* __restrict tmp_rows /* 32 * k2 scratch */) {
+    const size_t k2 = (d + 1) >> 1;
+    for (size_t r = 0; r < nr; ++r) {
+        float err = 0.0f;
+        float n2 = convert_vec_f32_to_bf16_norm2_err(
+                y + r * d, d, tmp_rows + r * k2, err);
+        yn2_out[r] = n2;
+        ynorm_out[r] = std::sqrt(std::max(0.0f, n2));
+        yerr_out[r] = err;
+    }
+    for (size_t r = nr; r < 32; ++r) {
+        std::memset(tmp_rows + r * k2, 0, k2 * sizeof(uint32_t));
+    }
+
+    size_t k = 0;
+    for (; k + 8 <= k2; k += 8) {
+        for (size_t r = 0; r < 32; r += 8) {
+            transpose_8x8_u32_strided(
+                    tmp_rows + r * k2, k2, k, b_pack + k * 32, 32, r);
+        }
+    }
+    for (; k < k2; ++k) {
+        uint32_t* dst = b_pack + k * 32;
+        for (size_t r = 0; r < 32; ++r) {
+            dst[r] = tmp_rows[r * k2 + k];
+        }
+    }
+}
+
 // Pack nr <= 32 FP32 DB vectors (length d) into K2-interleaved BF16 panel
 // b_pack[k2][32] (uint32_t), computing exact FP32 y_norms[0..nr-1] if requested.
 __attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static void
@@ -550,6 +658,88 @@ direct_16x1_bf16_avx512(
     _mm_storeu_ps(ip_out + 12, reduce_4x16_ps(a12, a13, a14, a15));
     if (compute_yn) {
         yn_out = _mm512_reduce_add_ps(ny0);
+    }
+}
+
+// Exact per-vector Cauchy-Schwarz BF16 lower-bound screening for knn (16-wide).
+// Guarantee: 2*|<q,y> - <bf16(q),bf16(y)>| <= 2*(eq*||y|| + (||q||+eq)*ey)
+// ~3-4x tighter than the worst-case 0.0082*(||q||^2+||y||^2) bound!
+// Uses _CMP_NGE_UQ so NaN/Inf/subnormal always rescore exactly.
+FAISS_ALWAYS_INLINE void filter_panel_knn_bf16_cs_avx512(
+        const float* xq,
+        const float* y,
+        const float* yn2_panel,
+        const float* ynorm_panel,
+        const float* yerr_panel,
+        const float* ip_row,
+        size_t d,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float xnq2,
+        float xnorm_q,
+        float xerr_q,
+        float eps_margin,
+        float* hd,
+        int64_t* hi) {
+    float tq = hd[0];
+    const __m512 vxnq = _mm512_set1_ps(xnq2);
+    const __m512 vneg2 = _mm512_set1_ps(-2.0f);
+    const __m512 veq2 = _mm512_set1_ps(2.0f * xerr_q);
+    const __m512 vqpe2 = _mm512_set1_ps(2.0f * (xnorm_q + xerr_q));
+    const __m512 veps = _mm512_set1_ps(eps_margin);
+    __m512 vtq = _mm512_set1_ps(tq);
+
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        const __m512 vnsum = _mm512_add_ps(vxnq, _mm512_loadu_ps(yn2_panel + c));
+        const __m512 vraw =
+                _mm512_fmadd_ps(vneg2, _mm512_load_ps(ip_row + c), vnsum);
+        const __m512 vcs = _mm512_fmadd_ps(
+                veq2,
+                _mm512_loadu_ps(ynorm_panel + c),
+                _mm512_mul_ps(vqpe2, _mm512_loadu_ps(yerr_panel + c)));
+        const __m512 vmarg = _mm512_fmadd_ps(veps, vnsum, vcs);
+        const __m512 vlb = _mm512_sub_ps(vraw, vmarg);
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vlb, vtq, _CMP_NGE_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float nsum = xnq2 + yn2_panel[cc];
+            const float marg = 2.0f *
+                            (xerr_q * ynorm_panel[cc] +
+                             (xnorm_q + xerr_q) * yerr_panel[cc]) +
+                    nsum * eps_margin;
+            const float lb = nsum - 2.0f * ip_row[cc] - marg;
+            if (!(lb >= tq) || nsum < 1e-30f) {
+                const float exact =
+                        fvec_L2sqr<SIMDLevel::AVX512>(xq, y + j * d, d);
+                if (exact < tq) {
+                    maxheap_replace_top(k, hd, hi, exact, int64_t(j));
+                    tq = hd[0];
+                    vtq = _mm512_set1_ps(tq);
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float nsum = xnq2 + yn2_panel[c];
+        const float marg = 2.0f *
+                        (xerr_q * ynorm_panel[c] +
+                         (xnorm_q + xerr_q) * yerr_panel[c]) +
+                nsum * eps_margin;
+        const float lb = nsum - 2.0f * ip_row[c] - marg;
+        if (!(lb >= tq) || nsum < 1e-30f) {
+            const float exact = fvec_L2sqr<SIMDLevel::AVX512>(xq, y + j * d, d);
+            if (exact < tq) {
+                maxheap_replace_top(k, hd, hi, exact, int64_t(j));
+                tq = hd[0];
+            }
+        }
     }
 }
 

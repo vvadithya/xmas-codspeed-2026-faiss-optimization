@@ -545,6 +545,83 @@ FAISS_ALWAYS_INLINE void filter_panel_ivf_avx512(
 
 #if (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
+// Exact per-vector Cauchy-Schwarz BF16 lower-bound screening for IVF-Flat.
+FAISS_ALWAYS_INLINE void filter_panel_ivf_bf16_cs_avx512(
+        const float* xq,
+        const float* y,
+        const idx_t* ids,
+        const float* yn2_panel,
+        const float* ynorm_panel,
+        const float* yerr_panel,
+        const float* ip_row,
+        size_t d,
+        size_t j0,
+        size_t nr,
+        float xnq2,
+        float xnorm_q,
+        float xerr_q,
+        float eps_margin,
+        InvertedListScanner::MultiQueryHits& hq,
+        bool& heap_built,
+        float& local_thr) {
+    const __m512 vxnq = _mm512_set1_ps(xnq2);
+    const __m512 vneg2 = _mm512_set1_ps(-2.0f);
+    const __m512 veq2 = _mm512_set1_ps(2.0f * xerr_q);
+    const __m512 vqpe2 = _mm512_set1_ps(2.0f * (xnorm_q + xerr_q));
+    const __m512 veps = _mm512_set1_ps(eps_margin);
+    __m512 vtq = _mm512_set1_ps(local_thr);
+
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        const __m512 vnsum = _mm512_add_ps(vxnq, _mm512_loadu_ps(yn2_panel + c));
+        const __m512 vraw =
+                _mm512_fmadd_ps(vneg2, _mm512_load_ps(ip_row + c), vnsum);
+        const __m512 vcs = _mm512_fmadd_ps(
+                veq2,
+                _mm512_loadu_ps(ynorm_panel + c),
+                _mm512_mul_ps(vqpe2, _mm512_loadu_ps(yerr_panel + c)));
+        const __m512 vmarg = _mm512_fmadd_ps(veps, vnsum, vcs);
+        const __m512 vlb = _mm512_sub_ps(vraw, vmarg);
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vlb, vtq, _CMP_NGE_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float nsum = xnq2 + yn2_panel[cc];
+            const float marg = 2.0f *
+                            (xerr_q * ynorm_panel[cc] +
+                             (xnorm_q + xerr_q) * yerr_panel[cc]) +
+                    nsum * eps_margin;
+            const float lb = nsum - 2.0f * ip_row[cc] - marg;
+            if (!(lb >= local_thr) || nsum < 1e-30f) {
+                const float exact =
+                        fvec_L2sqr<SIMDLevel::AVX512>(xq, y + j * d, d);
+                if (exact < local_thr) {
+                    push_ivf_hit_bounded(hq, exact, ids[j], heap_built, local_thr);
+                    vtq = _mm512_set1_ps(local_thr);
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float nsum = xnq2 + yn2_panel[c];
+        const float marg = 2.0f *
+                        (xerr_q * ynorm_panel[c] +
+                         (xnorm_q + xerr_q) * yerr_panel[c]) +
+                nsum * eps_margin;
+        const float lb = nsum - 2.0f * ip_row[c] - marg;
+        if (!(lb >= local_thr) || nsum < 1e-30f) {
+            const float exact = fvec_L2sqr<SIMDLevel::AVX512>(xq, y + j * d, d);
+            if (exact < local_thr) {
+                push_ivf_hit_bounded(hq, exact, ids[j], heap_built, local_thr);
+            }
+        }
+    }
+}
+
 FAISS_ALWAYS_INLINE void filter_panel_ivf_bf16_avx512(
         const float* xq,
         const float* y,
@@ -1866,10 +1943,15 @@ void knn_L2sqr_packed_core(
                           ((1536ULL * 1024) / std::max<size_t>(k2 * 4, 1)) &
                                   ~size_t(31));
         const size_t max_panels = (kYBlk + 31) >> 5;
-        const float bf16_margin = 0.0082f + eps_margin;
 
         static thread_local std::vector<uint32_t> s_bpack_bf16;
         static thread_local std::vector<uint32_t> s_qpack_bf16;
+        static thread_local std::vector<float> s_x_norms;
+        static thread_local std::vector<float> s_x_norm;
+        static thread_local std::vector<float> s_x_err;
+        static thread_local std::vector<float> s_y_norms_blk;
+        static thread_local std::vector<float> s_y_norm_blk;
+        static thread_local std::vector<float> s_y_err_blk;
         const size_t b_u32 = max_panels * k2 * 32 + 16;
         const size_t q_u32 = nx * k2 + 16;
         if (s_bpack_bf16.size() < b_u32) {
@@ -1878,20 +1960,28 @@ void knn_L2sqr_packed_core(
         if (s_qpack_bf16.size() < q_u32) {
             s_qpack_bf16.resize(q_u32);
         }
+        if (s_x_norms.size() < nx) {
+            s_x_norms.resize(nx);
+            s_x_norm.resize(nx);
+            s_x_err.resize(nx);
+        }
+        if (s_y_norms_blk.size() < kYBlk) {
+            s_y_norms_blk.resize(kYBlk);
+            s_y_norm_blk.resize(kYBlk);
+            s_y_err_blk.resize(kYBlk);
+        }
         uint32_t* b_base = reinterpret_cast<uint32_t*>(
                 (reinterpret_cast<uintptr_t>(s_bpack_bf16.data()) + 63) &
                 ~uintptr_t(63));
         uint32_t* q_base = reinterpret_cast<uint32_t*>(
                 (reinterpret_cast<uintptr_t>(s_qpack_bf16.data()) + 63) &
                 ~uintptr_t(63));
-
-        std::vector<float> x_norms(nx);
-        std::vector<float> y_norms_blk;
-        float* yn_blk_owned = nullptr;
-        if (!y_norm2) {
-            y_norms_blk.resize(kYBlk);
-            yn_blk_owned = y_norms_blk.data();
-        }
+        float* x_norms = s_x_norms.data();
+        float* x_norm = s_x_norm.data();
+        float* x_err = s_x_err.data();
+        float* yn_blk = s_y_norms_blk.data();
+        float* ynorm_blk = s_y_norm_blk.data();
+        float* yerr_blk = s_y_err_blk.data();
 
         const size_t n_mrgroups = (nx + 11) / 12;
         const size_t groups_per_blk = std::clamp<size_t>(
@@ -1905,10 +1995,16 @@ void knn_L2sqr_packed_core(
         {
 #pragma omp for schedule(static) nowait
             for (int64_t i = 0; i < static_cast<int64_t>(nx); ++i) {
-                x_norms[i] = gemm_bf16_detail::convert_vec_f32_to_bf16_norm2(
-                        x + static_cast<size_t>(i) * d,
-                        d,
-                        q_base + static_cast<size_t>(i) * k2);
+                float eq = 0.0f;
+                const float n2 =
+                        gemm_bf16_detail::convert_vec_f32_to_bf16_norm2_err(
+                                x + static_cast<size_t>(i) * d,
+                                d,
+                                q_base + static_cast<size_t>(i) * k2,
+                                eq);
+                x_norms[i] = n2;
+                x_norm[i] = std::sqrt(std::max(0.0f, n2));
+                x_err[i] = eq;
             }
             if (multi_ytile) {
 #pragma omp for schedule(static)
@@ -1920,28 +2016,35 @@ void knn_L2sqr_packed_core(
                 }
             }
 
-            std::vector<uint32_t> tmp_rows(32 * k2);
+            static thread_local std::vector<uint32_t> tmp_rows;
+            static thread_local std::vector<float> loc_d;
+            static thread_local std::vector<int64_t> loc_i;
+            if (tmp_rows.size() < 32 * k2) {
+                tmp_rows.resize(32 * k2);
+            }
+            if (loc_d.size() < kQBlk * k) {
+                loc_d.resize(kQBlk * k);
+                loc_i.resize(kQBlk * k);
+            }
             alignas(64) float out[12][32];
-            std::vector<float> loc_d(kQBlk * k);
-            std::vector<int64_t> loc_i(kQBlk * k);
 
             for (size_t yb0 = 0; yb0 < ny; yb0 += kYBlk) {
                 const size_t yb1 = std::min(ny, yb0 + kYBlk);
                 const size_t blk_ny = yb1 - yb0;
                 const size_t blk_panels = (blk_ny + 31) >> 5;
-                const float* yn_tile =
-                        y_norm2 ? (y_norm2 + yb0) : yn_blk_owned;
 
 #pragma omp for schedule(static)
                 for (int64_t p = 0; p < static_cast<int64_t>(blk_panels); ++p) {
                     const size_t local_j0 = static_cast<size_t>(p) * 32;
                     const size_t nr = std::min<size_t>(32, blk_ny - local_j0);
-                    gemm_bf16_detail::pack_b_panel_bf16_32(
+                    gemm_bf16_detail::pack_b_panel_bf16_32_err(
                             y + (yb0 + local_j0) * d,
                             d,
                             nr,
                             b_base + static_cast<size_t>(p) * k2 * 32,
-                            yn_blk_owned ? (yn_blk_owned + local_j0) : nullptr,
+                            yn_blk + local_j0,
+                            ynorm_blk + local_j0,
+                            yerr_blk + local_j0,
                             tmp_rows.data());
                 }
 
@@ -1972,7 +2075,9 @@ void knn_L2sqr_packed_core(
                         const size_t j0 = yb0 + local_j0;
                         const size_t nr = std::min<size_t>(32, blk_ny - local_j0);
                         const uint32_t* b_panel = b_base + p * k2 * 32;
-                        const float* yn_panel = yn_tile + local_j0;
+                        const float* yn_panel = yn_blk + local_j0;
+                        const float* ynorm_panel = ynorm_blk + local_j0;
+                        const float* yerr_panel = yerr_blk + local_j0;
 
                         for (size_t q_off = 0; q_off < q_cnt; q_off += 12) {
                             const size_t m_cnt =
@@ -1988,17 +2093,22 @@ void knn_L2sqr_packed_core(
                                     qs, b_panel, k2, out);
                             for (size_t u = 0; u < m_cnt; ++u) {
                                 const size_t lq = q_off + u;
-                                gemm_bf16_detail::filter_panel_knn_bf16_avx512(
-                                        x + (q_start + lq) * d,
+                                const size_t qi = q_start + lq;
+                                gemm_bf16_detail::filter_panel_knn_bf16_cs_avx512(
+                                        x + qi * d,
                                         y,
                                         yn_panel,
+                                        ynorm_panel,
+                                        yerr_panel,
                                         out[u],
                                         d,
                                         j0,
                                         nr,
                                         k,
-                                        x_norms[q_start + lq],
-                                        bf16_margin,
+                                        x_norms[qi],
+                                        x_norm[qi],
+                                        x_err[qi],
+                                        eps_margin,
                                         loc_d.data() + lq * k,
                                         loc_i.data() + lq * k);
                             }
@@ -2044,12 +2154,18 @@ void knn_L2sqr_packed_core(
     float* b_base = reinterpret_cast<float*>(
             (reinterpret_cast<uintptr_t>(s_bpack.data()) + 63) & ~uintptr_t(63));
 
-    std::vector<float> x_norms(nx);
-    std::vector<float> y_norms_blk;
+    static thread_local std::vector<float> s_fp32_x_norms;
+    static thread_local std::vector<float> s_fp32_y_norms_blk;
+    if (s_fp32_x_norms.size() < nx) {
+        s_fp32_x_norms.resize(nx);
+    }
+    float* x_norms = s_fp32_x_norms.data();
     float* yn_blk_owned = nullptr;
     if (!y_norm2) {
-        y_norms_blk.resize(kYBlk);
-        yn_blk_owned = y_norms_blk.data();
+        if (s_fp32_y_norms_blk.size() < kYBlk) {
+            s_fp32_y_norms_blk.resize(kYBlk);
+        }
+        yn_blk_owned = s_fp32_y_norms_blk.data();
     }
 
     const size_t n_mrgroups = (nx + kMR - 1) / kMR;
@@ -2077,8 +2193,12 @@ void knn_L2sqr_packed_core(
         }
 
         alignas(64) float out[kMR][kNR];
-        std::vector<float> loc_d(kQBlk * k);
-        std::vector<int64_t> loc_i(kQBlk * k);
+        static thread_local std::vector<float> loc_d;
+        static thread_local std::vector<int64_t> loc_i;
+        if (loc_d.size() < kQBlk * k) {
+            loc_d.resize(kQBlk * k);
+            loc_i.resize(kQBlk * k);
+        }
 
         for (size_t yb0 = 0; yb0 < ny; yb0 += kYBlk) {
             const size_t yb1 = std::min(ny, yb0 + kYBlk);
@@ -2209,21 +2329,30 @@ size_t ivf_flat_scan_packed_l2_core(
         (defined(__x86_64__) || defined(_M_X64))
     if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
         const size_t k2 = (d + 1) >> 1;
-        const float bf16_margin = 0.0082f + eps_margin;
 
         static thread_local std::vector<float> s_ynorms_bf;
+        static thread_local std::vector<float> s_ynorm_panel_bf;
+        static thread_local std::vector<float> s_yerr_panel_bf;
         static thread_local std::vector<uint32_t> s_bpack_bf;
         static thread_local std::vector<uint32_t> s_tmp_bf;
         static thread_local std::vector<uint32_t> s_qpack_bf;
         static thread_local std::vector<float> s_qnorms_bf;
+        static thread_local std::vector<float> s_qnorm_bf;
+        static thread_local std::vector<float> s_qerr_bf;
         static thread_local std::vector<float> s_lthr_bf;
         static thread_local std::vector<uint8_t> s_hbuilt_bf;
 
         if (s_ynorms_bf.size() < list_size) {
             s_ynorms_bf.resize(list_size);
         }
+        if (s_ynorm_panel_bf.size() < 32) {
+            s_ynorm_panel_bf.resize(32);
+            s_yerr_panel_bf.resize(32);
+        }
         if (s_qnorms_bf.size() < nq) {
             s_qnorms_bf.resize(nq);
+            s_qnorm_bf.resize(nq);
+            s_qerr_bf.resize(nq);
             s_lthr_bf.resize(nq);
             s_hbuilt_bf.resize(nq);
         }
@@ -2245,8 +2374,13 @@ size_t ivf_flat_scan_packed_l2_core(
                 ~uintptr_t(63));
 
         for (size_t q = 0; q < nq; ++q) {
-            s_qnorms_bf[q] = gemm_bf16_detail::convert_vec_f32_to_bf16_norm2(
-                    queries[q], d, q_base + q * k2);
+            float eq = 0.0f;
+            const float n2 =
+                    gemm_bf16_detail::convert_vec_f32_to_bf16_norm2_err(
+                            queries[q], d, q_base + q * k2, eq);
+            s_qnorms_bf[q] = n2;
+            s_qnorm_bf[q] = std::sqrt(std::max(0.0f, n2));
+            s_qerr_bf[q] = eq;
             s_lthr_bf[q] = hits[q].threshold;
             s_hbuilt_bf[q] = 0;
         }
@@ -2258,8 +2392,15 @@ size_t ivf_flat_scan_packed_l2_core(
             const size_t j0 = p * 32;
             const size_t nr = std::min<size_t>(32, list_size - j0);
             float* yn_panel = s_ynorms_bf.data() + j0;
-            gemm_bf16_detail::pack_b_panel_bf16_32(
-                    y + j0 * d, d, nr, b_panel, yn_panel, s_tmp_bf.data());
+            gemm_bf16_detail::pack_b_panel_bf16_32_err(
+                    y + j0 * d,
+                    d,
+                    nr,
+                    b_panel,
+                    yn_panel,
+                    s_ynorm_panel_bf.data(),
+                    s_yerr_panel_bf.data(),
+                    s_tmp_bf.data());
 
             for (size_t qi = 0; qi < nq; qi += 12) {
                 const size_t m_cnt = std::min<size_t>(12, nq - qi);
@@ -2274,17 +2415,21 @@ size_t ivf_flat_scan_packed_l2_core(
                 for (size_t u = 0; u < m_cnt; ++u) {
                     const size_t q = qi + u;
                     bool hb = (s_hbuilt_bf[q] != 0);
-                    filter_panel_ivf_bf16_avx512(
+                    filter_panel_ivf_bf16_cs_avx512(
                             queries[q],
                             y,
                             ids,
                             yn_panel,
+                            s_ynorm_panel_bf.data(),
+                            s_yerr_panel_bf.data(),
                             out[u],
                             d,
                             j0,
                             nr,
                             s_qnorms_bf[q],
-                            bf16_margin,
+                            s_qnorm_bf[q],
+                            s_qerr_bf[q],
+                            eps_margin,
                             hits[q],
                             hb,
                             s_lthr_bf[q]);
