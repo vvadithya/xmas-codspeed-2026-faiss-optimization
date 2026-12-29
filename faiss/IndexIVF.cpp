@@ -783,7 +783,7 @@ void IndexIVF::search(
                 try {
                     std::unique_ptr<InvertedListScanner> scanner(
                             get_InvertedListScanner(false, nullptr, params));
-                    constexpr size_t kQueryChunk = 64;
+                    constexpr size_t kQueryChunk = 256;
                     static thread_local std::vector<const float*> q_ptrs;
                     static thread_local std::vector<float> q_cdis;
                     static thread_local std::vector<uint32_t> q_indices;

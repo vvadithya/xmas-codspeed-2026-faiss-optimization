@@ -1413,6 +1413,334 @@ FAISS_ALWAYS_INLINE void rescore_deferred_knn_batch4(
     heap_reorder<C>(k, hd, hi);
 }
 
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+// Deferred exact rescore collector for IVF-Flat BF16 CS (16-wide SIMD).
+// If ub_d != nullptr (initial threshold == +INF, 0 < k <= 256), maintains
+// an exact upper-bound max-heap ub_d[0..k-1] with ZERO fvec_L2sqr calls
+// inside the GEMM loop.
+FAISS_ALWAYS_INLINE void collect_panel_ivf_bf16_cs_avx512(
+        const float* yn2_panel,
+        const float* ynorm_panel,
+        const float* yerr_panel,
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float xnq2,
+        float xnorm_q,
+        float xerr_q,
+        float eps_margin,
+        float* ub_d,
+        float& ub_thr,
+        std::vector<gemm_bf16_detail::LbCand>& cands) {
+    float tq = ub_thr;
+    const __m512 vxnq = _mm512_set1_ps(xnq2);
+    const __m512 vneg2 = _mm512_set1_ps(-2.0f);
+    const __m512 veq2 = _mm512_set1_ps(2.0f * xerr_q);
+    const __m512 vqpe2 = _mm512_set1_ps(2.0f * (xnorm_q + xerr_q));
+    const __m512 veps = _mm512_set1_ps(eps_margin);
+    __m512 vtq = _mm512_set1_ps(tq);
+
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        const __m512 vnsum = _mm512_add_ps(vxnq, _mm512_loadu_ps(yn2_panel + c));
+        const __m512 vraw =
+                _mm512_fmadd_ps(vneg2, _mm512_load_ps(ip_row + c), vnsum);
+        const __m512 vcs = _mm512_fmadd_ps(
+                veq2,
+                _mm512_loadu_ps(ynorm_panel + c),
+                _mm512_mul_ps(vqpe2, _mm512_loadu_ps(yerr_panel + c)));
+        const __m512 vmarg = _mm512_fmadd_ps(veps, vnsum, vcs);
+        const __m512 vlb = _mm512_sub_ps(vraw, vmarg);
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vlb, vtq, _CMP_NGT_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float nsum = xnq2 + yn2_panel[cc];
+            const float raw = nsum - 2.0f * ip_row[cc];
+            const float marg = 2.0f *
+                            (xerr_q * ynorm_panel[cc] +
+                             (xnorm_q + xerr_q) * yerr_panel[cc]) +
+                    nsum * eps_margin;
+            const float lb = raw - marg;
+            if (!(lb > tq) || nsum < 1e-30f) {
+                cands.push_back({nsum < 1e-30f
+                                         ? -std::numeric_limits<float>::infinity()
+                                         : lb,
+                                 static_cast<uint32_t>(j)});
+                if (ub_d) {
+                    const float ub = raw + marg;
+                    if (nsum >= 1e-30f && std::isfinite(ub) && ub < tq) {
+                        gemm_bf16_detail::maxheap_replace_top_val(k, ub_d, ub);
+                        tq = ub_d[0];
+                        vtq = _mm512_set1_ps(tq);
+                    }
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float nsum = xnq2 + yn2_panel[c];
+        const float raw = nsum - 2.0f * ip_row[c];
+        const float marg = 2.0f *
+                        (xerr_q * ynorm_panel[c] +
+                         (xnorm_q + xerr_q) * yerr_panel[c]) +
+                nsum * eps_margin;
+        const float lb = raw - marg;
+        if (!(lb > tq) || nsum < 1e-30f) {
+            cands.push_back({nsum < 1e-30f
+                                     ? -std::numeric_limits<float>::infinity()
+                                     : lb,
+                             static_cast<uint32_t>(j)});
+            if (ub_d) {
+                const float ub = raw + marg;
+                if (nsum >= 1e-30f && std::isfinite(ub) && ub < tq) {
+                    gemm_bf16_detail::maxheap_replace_top_val(k, ub_d, ub);
+                    tq = ub_d[0];
+                }
+            }
+        }
+    }
+    ub_thr = tq;
+}
+#endif
+
+#if defined(__AVX512F__)
+FAISS_ALWAYS_INLINE void collect_panel_ivf_fp32_avx512(
+        const float* yn_panel,
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float xnq,
+        float eps_margin,
+        float* ub_d,
+        float& ub_thr,
+        std::vector<gemm_bf16_detail::LbCand>& cands) {
+    float tq = ub_thr;
+    const __m512 vxnq = _mm512_set1_ps(xnq);
+    const __m512 vneg2 = _mm512_set1_ps(-2.0f);
+    const __m512 veps = _mm512_set1_ps(eps_margin);
+    __m512 vtq = _mm512_set1_ps(tq);
+
+    size_t c = 0;
+    for (; c + 16 <= nr; c += 16) {
+        const __m512 vnsum = _mm512_add_ps(vxnq, _mm512_loadu_ps(yn_panel + c));
+        const __m512 vraw =
+                _mm512_fmadd_ps(vneg2, _mm512_load_ps(ip_row + c), vnsum);
+        const __m512 vlb = _mm512_fnmadd_ps(veps, vnsum, vraw);
+        uint32_t m = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(vlb, vtq, _CMP_NGT_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float nsum = xnq + yn_panel[cc];
+            const float raw = nsum - 2.0f * ip_row[cc];
+            const float marg = eps_margin * nsum;
+            const float lb = raw - marg;
+            if (!(lb > tq) || nsum < 1e-30f) {
+                cands.push_back({nsum < 1e-30f
+                                         ? -std::numeric_limits<float>::infinity()
+                                         : lb,
+                                 static_cast<uint32_t>(j)});
+                if (ub_d) {
+                    const float ub = raw + marg;
+                    if (nsum >= 1e-30f && raw > nsum * 1e-2f &&
+                        std::isfinite(ub) && ub < tq) {
+                        gemm_bf16_detail::maxheap_replace_top_val(k, ub_d, ub);
+                        tq = ub_d[0];
+                        vtq = _mm512_set1_ps(tq);
+                    }
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float nsum = xnq + yn_panel[c];
+        const float raw = nsum - 2.0f * ip_row[c];
+        const float marg = eps_margin * nsum;
+        const float lb = raw - marg;
+        if (!(lb > tq) || nsum < 1e-30f) {
+            cands.push_back({nsum < 1e-30f
+                                     ? -std::numeric_limits<float>::infinity()
+                                     : lb,
+                             static_cast<uint32_t>(j)});
+            if (ub_d) {
+                const float ub = raw + marg;
+                if (nsum >= 1e-30f && raw > nsum * 1e-2f &&
+                    std::isfinite(ub) && ub < tq) {
+                    gemm_bf16_detail::maxheap_replace_top_val(k, ub_d, ub);
+                    tq = ub_d[0];
+                }
+            }
+        }
+    }
+    ub_thr = tq;
+}
+#elif defined(__AVX2__)
+FAISS_ALWAYS_INLINE void collect_panel_ivf_fp32_avx2(
+        const float* yn_panel,
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float xnq,
+        float eps_margin,
+        float* ub_d,
+        float& ub_thr,
+        std::vector<gemm_bf16_detail::LbCand>& cands) {
+    float tq = ub_thr;
+    const __m256 vxnq = _mm256_set1_ps(xnq);
+    const __m256 vneg2 = _mm256_set1_ps(-2.0f);
+    const __m256 veps = _mm256_set1_ps(eps_margin);
+    __m256 vtq = _mm256_set1_ps(tq);
+
+    size_t c = 0;
+    for (; c + 8 <= nr; c += 8) {
+        const __m256 vnsum = _mm256_add_ps(vxnq, _mm256_loadu_ps(yn_panel + c));
+        const __m256 vraw =
+                _mm256_fmadd_ps(vneg2, _mm256_load_ps(ip_row + c), vnsum);
+        const __m256 vlb = _mm256_fnmadd_ps(veps, vnsum, vraw);
+        int m = _mm256_movemask_ps(_mm256_cmp_ps(vlb, vtq, _CMP_NGT_UQ));
+        while (m) {
+            int b = __builtin_ctz(m);
+            m &= m - 1;
+            const size_t cc = c + static_cast<size_t>(b);
+            const size_t j = j0 + cc;
+            const float nsum = xnq + yn_panel[cc];
+            const float raw = nsum - 2.0f * ip_row[cc];
+            const float marg = eps_margin * nsum;
+            const float lb = raw - marg;
+            if (!(lb > tq) || nsum < 1e-30f) {
+                cands.push_back({nsum < 1e-30f
+                                         ? -std::numeric_limits<float>::infinity()
+                                         : lb,
+                                 static_cast<uint32_t>(j)});
+                if (ub_d) {
+                    const float ub = raw + marg;
+                    if (nsum >= 1e-30f && raw > nsum * 1e-2f &&
+                        std::isfinite(ub) && ub < tq) {
+                        gemm_bf16_detail::maxheap_replace_top_val(k, ub_d, ub);
+                        tq = ub_d[0];
+                        vtq = _mm256_set1_ps(tq);
+                    }
+                }
+            }
+        }
+    }
+    for (; c < nr; ++c) {
+        const size_t j = j0 + c;
+        const float nsum = xnq + yn_panel[c];
+        const float raw = nsum - 2.0f * ip_row[c];
+        const float marg = eps_margin * nsum;
+        const float lb = raw - marg;
+        if (!(lb > tq) || nsum < 1e-30f) {
+            cands.push_back({nsum < 1e-30f
+                                     ? -std::numeric_limits<float>::infinity()
+                                     : lb,
+                             static_cast<uint32_t>(j)});
+            if (ub_d) {
+                const float ub = raw + marg;
+                if (nsum >= 1e-30f && raw > nsum * 1e-2f &&
+                    std::isfinite(ub) && ub < tq) {
+                    gemm_bf16_detail::maxheap_replace_top_val(k, ub_d, ub);
+                    tq = ub_d[0];
+                }
+            }
+        }
+    }
+    ub_thr = tq;
+}
+#endif
+
+template <SIMDLevel SL>
+FAISS_ALWAYS_INLINE void run_collect_ivf_fp32(
+        const float* yn_panel,
+        const float* ip_row,
+        size_t j0,
+        size_t nr,
+        size_t k,
+        float xnq,
+        float eps_margin,
+        float* ub_d,
+        float& ub_thr,
+        std::vector<gemm_bf16_detail::LbCand>& cands) {
+#if defined(__AVX512F__)
+    collect_panel_ivf_fp32_avx512(
+            yn_panel, ip_row, j0, nr, k, xnq, eps_margin, ub_d, ub_thr, cands);
+#elif defined(__AVX2__)
+    collect_panel_ivf_fp32_avx2(
+            yn_panel, ip_row, j0, nr, k, xnq, eps_margin, ub_d, ub_thr, cands);
+#endif
+}
+
+template <SIMDLevel SL>
+FAISS_ALWAYS_INLINE void rescore_deferred_ivf_batch4(
+        const float* xq,
+        const float* y,
+        const idx_t* ids,
+        size_t d,
+        float final_ub_thr,
+        const std::vector<gemm_bf16_detail::LbCand>& cands,
+        std::vector<uint32_t>& pass_ids,
+        InvertedListScanner::MultiQueryHits& hq) {
+    pass_ids.clear();
+    for (const auto& c : cands) {
+        if (!(c.lb > final_ub_thr)) {
+            pass_ids.push_back(c.j);
+        }
+    }
+    bool heap_built = false;
+    float local_thr = hq.threshold;
+    const size_t np = pass_ids.size();
+    size_t i = 0;
+    for (; i + 4 <= np; i += 4) {
+        float d0, d1, d2, d3;
+        fvec_L2sqr_batch_4<SL>(
+                xq,
+                y + static_cast<size_t>(pass_ids[i + 0]) * d,
+                y + static_cast<size_t>(pass_ids[i + 1]) * d,
+                y + static_cast<size_t>(pass_ids[i + 2]) * d,
+                y + static_cast<size_t>(pass_ids[i + 3]) * d,
+                d,
+                d0,
+                d1,
+                d2,
+                d3);
+        if (d0 < local_thr) {
+            push_ivf_hit_bounded(
+                    hq, d0, ids[pass_ids[i + 0]], heap_built, local_thr);
+        }
+        if (d1 < local_thr) {
+            push_ivf_hit_bounded(
+                    hq, d1, ids[pass_ids[i + 1]], heap_built, local_thr);
+        }
+        if (d2 < local_thr) {
+            push_ivf_hit_bounded(
+                    hq, d2, ids[pass_ids[i + 2]], heap_built, local_thr);
+        }
+        if (d3 < local_thr) {
+            push_ivf_hit_bounded(
+                    hq, d3, ids[pass_ids[i + 3]], heap_built, local_thr);
+        }
+    }
+    for (; i < np; ++i) {
+        const size_t j = pass_ids[i];
+        const float dj = fvec_L2sqr<SL>(xq, y + j * d, d);
+        if (dj < local_thr) {
+            push_ivf_hit_bounded(hq, dj, ids[j], heap_built, local_thr);
+        }
+    }
+}
+
 template <SIMDLevel SL>
 FAISS_ALWAYS_INLINE void run_filter_knn(
         const float* xq,
@@ -1791,30 +2119,184 @@ void knn_L2sqr_packed_core(
         constexpr size_t kMaxStackTiles = 8;
         constexpr size_t kMaxStackK = 64;
         const size_t min_per_thr = 1024;
-        const size_t max_tiles = (ny <= 4096) ? kMaxStackTiles : size_t(32);
+        const size_t max_tiles = std::min<size_t>(nt, size_t(32));
         const size_t n_tiles = std::min<size_t>(
-                std::min<size_t>(nt, max_tiles),
+                max_tiles,
                 std::max<size_t>(1, ny / min_per_thr));
         const size_t tile_stride = std::max<size_t>(k, 16);
 
         alignas(64) float stack_dis[kMaxStackTiles * 24 * kMaxStackK];
         alignas(64) int64_t stack_ids[kMaxStackTiles * 24 * kMaxStackK];
-        std::vector<float> heap_dis;
-        std::vector<int64_t> heap_ids;
+        static thread_local std::vector<float> s_heap_dis;
+        static thread_local std::vector<int64_t> s_heap_ids;
         float* tile_dis_ptr = stack_dis;
         int64_t* tile_ids_ptr = stack_ids;
         if (n_tiles > 1 &&
             (n_tiles > kMaxStackTiles || tile_stride > kMaxStackK)) {
-            heap_dis.resize(n_tiles * nx * tile_stride);
-            heap_ids.resize(n_tiles * nx * tile_stride);
-            tile_dis_ptr = heap_dis.data();
-            tile_ids_ptr = heap_ids.data();
+            const size_t need = n_tiles * nx * tile_stride;
+            if (s_heap_dis.size() < need) {
+                s_heap_dis.resize(need);
+                s_heap_ids.resize(need);
+            }
+            tile_dis_ptr = s_heap_dis.data();
+            tile_ids_ptr = s_heap_ids.data();
         }
 
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
         if (x86_isa_caps::has_avx512_bf16() && d >= 32) {
             const size_t k2 = (d + 1) >> 1;
+            if (nx >= 9 && k > 0 && k <= 256) {
+                // Single-pack BF16 CS path for nx=9..24 (e.g., flat_l2_k10
+                // nx=16, ny=4096): packs each DB panel of 32 ONCE instead of
+                // converting FP32->BF16 twice per vector, and uses deferred
+                // exact batch-4 rescore with all 16 cores on Zen 5.
+                alignas(64) float x_norms[24];
+                alignas(64) float x_norm[24];
+                alignas(64) float x_err[24];
+                static thread_local std::vector<uint32_t> s_qbf16_sp;
+                if (s_qbf16_sp.size() < 24 * k2 + 16) {
+                    s_qbf16_sp.resize(24 * k2 + 16);
+                }
+                uint32_t* q_bf16 = reinterpret_cast<uint32_t*>(
+                        (reinterpret_cast<uintptr_t>(s_qbf16_sp.data()) + 63) &
+                        ~uintptr_t(63));
+                for (size_t i = 0; i < nx; ++i) {
+                    float eq = 0.0f;
+                    const float n2 =
+                            gemm_bf16_detail::convert_vec_f32_to_bf16_norm2_err(
+                                    x + i * d, d, q_bf16 + i * k2, eq);
+                    x_norms[i] = n2;
+                    x_norm[i] = std::sqrt(std::max(0.0f, n2));
+                    x_err[i] = eq;
+                }
+
+#pragma omp parallel num_threads(static_cast<int>(n_tiles)) if (n_tiles > 1)
+                {
+                    const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                    const size_t j_begin = tid * ny / n_tiles;
+                    const size_t j_end = (tid + 1) * ny / n_tiles;
+
+                    float* my_dis = (n_tiles == 1)
+                            ? vals
+                            : (tile_dis_ptr + tid * nx * tile_stride);
+                    int64_t* my_ids = (n_tiles == 1)
+                            ? ids
+                            : (tile_ids_ptr + tid * nx * tile_stride);
+                    const size_t my_stride = (n_tiles == 1) ? k : tile_stride;
+
+                    static thread_local std::vector<uint32_t> s_bp;
+                    static thread_local std::vector<uint32_t> s_tmp;
+                    static thread_local std::vector<float> s_ub_d;
+                    static thread_local std::vector<
+                            std::vector<gemm_bf16_detail::LbCand>>
+                            s_q_cands;
+                    static thread_local std::vector<uint32_t> s_pass_ids;
+                    if (s_bp.size() < k2 * 32 + 16) {
+                        s_bp.resize(k2 * 32 + 16);
+                    }
+                    if (s_tmp.size() < 32 * k2) {
+                        s_tmp.resize(32 * k2);
+                    }
+                    if (s_ub_d.size() < nx * k) {
+                        s_ub_d.resize(nx * k);
+                    }
+                    if (s_q_cands.size() < nx) {
+                        s_q_cands.resize(nx);
+                    }
+                    const float inf_f =
+                            std::numeric_limits<float>::infinity();
+                    std::fill(s_ub_d.data(), s_ub_d.data() + nx * k, inf_f);
+                    for (size_t i = 0; i < nx; ++i) {
+                        s_q_cands[i].clear();
+                    }
+
+                    uint32_t* b_panel = reinterpret_cast<uint32_t*>(
+                            (reinterpret_cast<uintptr_t>(s_bp.data()) + 63) &
+                            ~uintptr_t(63));
+                    alignas(64) float yn_panel[32];
+                    alignas(64) float ynorm_panel[32];
+                    alignas(64) float yerr_panel[32];
+                    alignas(64) float out[12][32];
+
+                    for (size_t j0 = j_begin; j0 < j_end; j0 += 32) {
+                        const size_t nr = std::min<size_t>(32, j_end - j0);
+                        gemm_bf16_detail::pack_b_panel_bf16_32_err(
+                                y + j0 * d,
+                                d,
+                                nr,
+                                b_panel,
+                                yn_panel,
+                                ynorm_panel,
+                                yerr_panel,
+                                s_tmp.data());
+                        for (size_t q0 = 0; q0 < nx; q0 += 12) {
+                            const size_t m_cnt = std::min<size_t>(12, nx - q0);
+                            const uint32_t* qs[12];
+                            for (size_t u = 0; u < m_cnt; ++u) {
+                                qs[u] = q_bf16 + (q0 + u) * k2;
+                            }
+                            for (size_t u = m_cnt; u < 12; ++u) {
+                                qs[u] = qs[0];
+                            }
+                            gemm_bf16_detail::micro_12x32_bf16_avx512(
+                                    qs, b_panel, k2, out);
+                            for (size_t u = 0; u < m_cnt; ++u) {
+                                const size_t qi = q0 + u;
+                                gemm_bf16_detail::collect_panel_knn_bf16_cs_avx512(
+                                        yn_panel,
+                                        ynorm_panel,
+                                        yerr_panel,
+                                        out[u],
+                                        j0,
+                                        nr,
+                                        k,
+                                        x_norms[qi],
+                                        x_norm[qi],
+                                        x_err[qi],
+                                        eps_margin,
+                                        s_ub_d.data() + qi * k,
+                                        s_q_cands[qi]);
+                            }
+                        }
+                    }
+
+                    for (size_t i = 0; i < nx; ++i) {
+                        rescore_deferred_knn_batch4<SL>(
+                                x + i * d,
+                                y,
+                                d,
+                                k,
+                                s_ub_d[i * k],
+                                s_q_cands[i],
+                                s_pass_ids,
+                                my_dis + i * my_stride,
+                                my_ids + i * my_stride);
+                    }
+                }
+
+                if (n_tiles > 1) {
+                    for (size_t i = 0; i < nx; ++i) {
+                        float* out_d = vals + i * k;
+                        int64_t* out_i = ids + i * k;
+                        heap_heapify<C>(k, out_d, out_i);
+                        for (size_t t = 0; t < n_tiles; ++t) {
+                            const float* td =
+                                    tile_dis_ptr + (t * nx + i) * tile_stride;
+                            const int64_t* ti =
+                                    tile_ids_ptr + (t * nx + i) * tile_stride;
+                            for (size_t r = 0; r < k; ++r) {
+                                if (ti[r] >= 0 && td[r] < out_d[0]) {
+                                    maxheap_replace_top(
+                                            k, out_d, out_i, td[r], ti[r]);
+                                }
+                            }
+                        }
+                        heap_reorder<C>(k, out_d, out_i);
+                    }
+                }
+                return;
+            }
             const size_t k2_pad = (k2 + 15) & ~size_t(15);
             const float bf16_margin = 0.0082f + eps_margin;
             alignas(64) float x_norms[24];
@@ -2663,6 +3145,12 @@ size_t ivf_flat_scan_packed_l2_core(
         static thread_local std::vector<float> s_qerr_bf;
         static thread_local std::vector<float> s_lthr_bf;
         static thread_local std::vector<uint8_t> s_hbuilt_bf;
+        static thread_local std::vector<float> s_ub_d_bf;
+        static thread_local std::vector<uint8_t> s_use_ub_bf;
+        static thread_local std::vector<
+                std::vector<gemm_bf16_detail::LbCand>>
+                s_q_cands_bf;
+        static thread_local std::vector<uint32_t> s_pass_ids_bf;
 
         if (s_ynorms_bf.size() < list_size) {
             s_ynorms_bf.resize(list_size);
@@ -2677,6 +3165,10 @@ size_t ivf_flat_scan_packed_l2_core(
             s_qerr_bf.resize(nq);
             s_lthr_bf.resize(nq);
             s_hbuilt_bf.resize(nq);
+            s_use_ub_bf.resize(nq);
+        }
+        if (s_q_cands_bf.size() < nq) {
+            s_q_cands_bf.resize(nq);
         }
         if (s_qpack_bf.size() < nq * k2 + 16) {
             s_qpack_bf.resize(nq * k2 + 16);
@@ -2695,6 +3187,8 @@ size_t ivf_flat_scan_packed_l2_core(
                 (reinterpret_cast<uintptr_t>(s_bpack_bf.data()) + 63) &
                 ~uintptr_t(63));
 
+        size_t max_ub_k = 0;
+        bool any_fallback = false;
         for (size_t q = 0; q < nq; ++q) {
             float eq = 0.0f;
             const float n2 =
@@ -2705,6 +3199,34 @@ size_t ivf_flat_scan_packed_l2_core(
             s_qerr_bf[q] = eq;
             s_lthr_bf[q] = hits[q].threshold;
             s_hbuilt_bf[q] = 0;
+            const bool is_inf_k =
+                    std::isinf(hits[q].threshold) && hits[q].k > 0;
+            if (is_inf_k && hits[q].k <= 256) {
+                s_use_ub_bf[q] = 1;
+                max_ub_k = std::max(max_ub_k, hits[q].k);
+            } else if (is_inf_k) {
+                s_use_ub_bf[q] = 0;
+                any_fallback = true;
+            } else {
+                s_use_ub_bf[q] = 0;
+            }
+            s_q_cands_bf[q].clear();
+        }
+        const bool use_deferred_ivf = !any_fallback;
+        if (use_deferred_ivf && max_ub_k > 0) {
+            const size_t need = nq * max_ub_k;
+            if (s_ub_d_bf.size() < need) {
+                s_ub_d_bf.resize(need);
+            }
+            const float inf_f = std::numeric_limits<float>::infinity();
+            for (size_t q = 0; q < nq; ++q) {
+                if (s_use_ub_bf[q]) {
+                    std::fill(
+                            s_ub_d_bf.data() + q * max_ub_k,
+                            s_ub_d_bf.data() + q * max_ub_k + hits[q].k,
+                            inf_f);
+                }
+            }
         }
 
         const size_t npanels = (list_size + 31) >> 5;
@@ -2734,29 +3256,66 @@ size_t ivf_flat_scan_packed_l2_core(
                     qs[u] = qs[0];
                 }
                 gemm_bf16_detail::micro_12x32_bf16_avx512(qs, b_panel, k2, out);
-                for (size_t u = 0; u < m_cnt; ++u) {
-                    const size_t q = qi + u;
-                    bool hb = (s_hbuilt_bf[q] != 0);
-                    filter_panel_ivf_bf16_cs_avx512(
-                            queries[q],
-                            y,
-                            ids,
-                            yn_panel,
-                            s_ynorm_panel_bf.data(),
-                            s_yerr_panel_bf.data(),
-                            out[u],
-                            d,
-                            j0,
-                            nr,
-                            s_qnorms_bf[q],
-                            s_qnorm_bf[q],
-                            s_qerr_bf[q],
-                            eps_margin,
-                            hits[q],
-                            hb,
-                            s_lthr_bf[q]);
-                    s_hbuilt_bf[q] = hb ? 1 : 0;
+                if (use_deferred_ivf) {
+                    for (size_t u = 0; u < m_cnt; ++u) {
+                        const size_t q = qi + u;
+                        float* ub_ptr = s_use_ub_bf[q]
+                                ? (s_ub_d_bf.data() + q * max_ub_k)
+                                : nullptr;
+                        collect_panel_ivf_bf16_cs_avx512(
+                                yn_panel,
+                                s_ynorm_panel_bf.data(),
+                                s_yerr_panel_bf.data(),
+                                out[u],
+                                j0,
+                                nr,
+                                hits[q].k,
+                                s_qnorms_bf[q],
+                                s_qnorm_bf[q],
+                                s_qerr_bf[q],
+                                eps_margin,
+                                ub_ptr,
+                                s_lthr_bf[q],
+                                s_q_cands_bf[q]);
+                    }
+                } else {
+                    for (size_t u = 0; u < m_cnt; ++u) {
+                        const size_t q = qi + u;
+                        bool hb = (s_hbuilt_bf[q] != 0);
+                        filter_panel_ivf_bf16_cs_avx512(
+                                queries[q],
+                                y,
+                                ids,
+                                yn_panel,
+                                s_ynorm_panel_bf.data(),
+                                s_yerr_panel_bf.data(),
+                                out[u],
+                                d,
+                                j0,
+                                nr,
+                                s_qnorms_bf[q],
+                                s_qnorm_bf[q],
+                                s_qerr_bf[q],
+                                eps_margin,
+                                hits[q],
+                                hb,
+                                s_lthr_bf[q]);
+                        s_hbuilt_bf[q] = hb ? 1 : 0;
+                    }
                 }
+            }
+        }
+        if (use_deferred_ivf) {
+            for (size_t q = 0; q < nq; ++q) {
+                rescore_deferred_ivf_batch4<SL>(
+                        queries[q],
+                        y,
+                        ids,
+                        d,
+                        s_lthr_bf[q],
+                        s_q_cands_bf[q],
+                        s_pass_ids_bf,
+                        hits[q]);
             }
         }
         return nq * list_size;
@@ -2768,6 +3327,11 @@ size_t ivf_flat_scan_packed_l2_core(
     static thread_local std::vector<float> s_qnorms;
     static thread_local std::vector<float> s_lthr;
     static thread_local std::vector<uint8_t> s_hbuilt;
+    static thread_local std::vector<float> s_ub_d_fp;
+    static thread_local std::vector<uint8_t> s_use_ub_fp;
+    static thread_local std::vector<std::vector<gemm_bf16_detail::LbCand>>
+            s_q_cands_fp;
+    static thread_local std::vector<uint32_t> s_pass_ids_fp;
 
     if (s_ynorms.size() < list_size) {
         s_ynorms.resize(list_size);
@@ -2776,12 +3340,45 @@ size_t ivf_flat_scan_packed_l2_core(
         s_qnorms.resize(nq);
         s_lthr.resize(nq);
         s_hbuilt.resize(nq);
+        s_use_ub_fp.resize(nq);
+    }
+    if (s_q_cands_fp.size() < nq) {
+        s_q_cands_fp.resize(nq);
     }
 
+    size_t max_ub_k = 0;
+    bool any_fallback = false;
     for (size_t q = 0; q < nq; ++q) {
         s_qnorms[q] = fvec_norm_L2sqr<SL>(queries[q], d);
         s_lthr[q] = hits[q].threshold;
         s_hbuilt[q] = 0;
+        const bool is_inf_k = std::isinf(hits[q].threshold) && hits[q].k > 0;
+        if (is_inf_k && hits[q].k <= 256) {
+            s_use_ub_fp[q] = 1;
+            max_ub_k = std::max(max_ub_k, hits[q].k);
+        } else if (is_inf_k) {
+            s_use_ub_fp[q] = 0;
+            any_fallback = true;
+        } else {
+            s_use_ub_fp[q] = 0;
+        }
+        s_q_cands_fp[q].clear();
+    }
+    const bool use_deferred_ivf = !any_fallback;
+    if (use_deferred_ivf && max_ub_k > 0) {
+        const size_t need = nq * max_ub_k;
+        if (s_ub_d_fp.size() < need) {
+            s_ub_d_fp.resize(need);
+        }
+        const float inf_f = std::numeric_limits<float>::infinity();
+        for (size_t q = 0; q < nq; ++q) {
+            if (s_use_ub_fp[q]) {
+                std::fill(
+                        s_ub_d_fp.data() + q * max_ub_k,
+                        s_ub_d_fp.data() + q * max_ub_k + hits[q].k,
+                        inf_f);
+            }
+        }
     }
 
     const size_t npanels = (list_size + kNR - 1) / kNR;
@@ -2815,25 +3412,58 @@ size_t ivf_flat_scan_packed_l2_core(
                 qs[u] = qs[0];
             }
             run_micro_kernel<SL>(qs, b_panel, 0, d, out, false);
-            for (size_t u = 0; u < m_cnt; ++u) {
-                const size_t q = qi + u;
-                bool hb = (s_hbuilt[q] != 0);
-                run_filter_ivf<SL>(
-                        qs[u],
-                        y,
-                        ids,
-                        yn_panel,
-                        out[u],
-                        d,
-                        j0,
-                        nr,
-                        s_qnorms[q],
-                        eps_margin,
-                        hits[q],
-                        hb,
-                        s_lthr[q]);
-                s_hbuilt[q] = hb ? 1 : 0;
+            if (use_deferred_ivf) {
+                for (size_t u = 0; u < m_cnt; ++u) {
+                    const size_t q = qi + u;
+                    float* ub_ptr = s_use_ub_fp[q]
+                            ? (s_ub_d_fp.data() + q * max_ub_k)
+                            : nullptr;
+                    run_collect_ivf_fp32<SL>(
+                            yn_panel,
+                            out[u],
+                            j0,
+                            nr,
+                            hits[q].k,
+                            s_qnorms[q],
+                            eps_margin,
+                            ub_ptr,
+                            s_lthr[q],
+                            s_q_cands_fp[q]);
+                }
+            } else {
+                for (size_t u = 0; u < m_cnt; ++u) {
+                    const size_t q = qi + u;
+                    bool hb = (s_hbuilt[q] != 0);
+                    run_filter_ivf<SL>(
+                            qs[u],
+                            y,
+                            ids,
+                            yn_panel,
+                            out[u],
+                            d,
+                            j0,
+                            nr,
+                            s_qnorms[q],
+                            eps_margin,
+                            hits[q],
+                            hb,
+                            s_lthr[q]);
+                    s_hbuilt[q] = hb ? 1 : 0;
+                }
             }
+        }
+    }
+    if (use_deferred_ivf) {
+        for (size_t q = 0; q < nq; ++q) {
+            rescore_deferred_ivf_batch4<SL>(
+                    queries[q],
+                    y,
+                    ids,
+                    d,
+                    s_lthr[q],
+                    s_q_cands_fp[q],
+                    s_pass_ids_fp,
+                    hits[q]);
         }
     }
 
