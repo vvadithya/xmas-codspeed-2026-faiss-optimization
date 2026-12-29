@@ -659,6 +659,89 @@ size_t pq_scan_8bit_group_with_bias_impl<THE_SIMD_LEVEL>(
             const __mmask16 kmask = static_cast<__mmask16>(qmask);
             alignas(64) float dis_arr[16];
 
+            if (ncodes >= 16 && M >= 8) {
+                constexpr size_t kJBlk = 64;
+                alignas(64) float acc[kJBlk * 16];
+                const size_t m_end_mid = M - ((M & 1) ? 1 : 2);
+                for (size_t j0 = 0; j0 < ncodes; j0 += kJBlk) {
+                    const size_t nj = std::min(kJBlk, ncodes - j0);
+                    const uint8_t* cbase = codes + j0 * M;
+                    const float* bbase = code_bias + j0;
+
+                    // Tile 0: m = 0, 1 (32 KB T_lut, L1D-hot on Zen 5)
+                    {
+                        const float* Tm0 = T_lut;
+                        const float* Tm1 = T_lut + ksub * 16;
+                        for (size_t jj = 0; jj < nj; ++jj) {
+                            const uint8_t* c = cbase + jj * M;
+                            __m512 a = _mm512_add_ps(
+                                    _mm512_set1_ps(bbase[jj]), v_cdis);
+                            a = _mm512_add_ps(
+                                    a, _mm512_load_ps(Tm0 + size_t(c[0]) * 16));
+                            a = _mm512_add_ps(
+                                    a, _mm512_load_ps(Tm1 + size_t(c[1]) * 16));
+                            _mm512_store_ps(acc + jj * 16, a);
+                        }
+                    }
+
+                    // Middle tiles: m = 2 .. m_end_mid-1 (step 2)
+                    for (size_t m = 2; m < m_end_mid; m += 2) {
+                        const float* Tm0 = T_lut + m * ksub * 16;
+                        const float* Tm1 = Tm0 + ksub * 16;
+                        for (size_t jj = 0; jj < nj; ++jj) {
+                            const uint8_t* c = cbase + jj * M + m;
+                            __m512 a = _mm512_load_ps(acc + jj * 16);
+                            a = _mm512_add_ps(
+                                    a, _mm512_load_ps(Tm0 + size_t(c[0]) * 16));
+                            a = _mm512_add_ps(
+                                    a, _mm512_load_ps(Tm1 + size_t(c[1]) * 16));
+                            _mm512_store_ps(acc + jj * 16, a);
+                        }
+                    }
+
+                    // Final tile: remaining 1 or 2 subquantizers + heap update
+                    {
+                        const bool has_two = (M - m_end_mid) == 2;
+                        const float* Tm0 = T_lut + m_end_mid * ksub * 16;
+                        const float* Tm1 = Tm0 + ksub * 16;
+                        for (size_t jj = 0; jj < nj; ++jj) {
+                            const uint8_t* c = cbase + jj * M + m_end_mid;
+                            __m512 v_dis = _mm512_load_ps(acc + jj * 16);
+                            v_dis = _mm512_add_ps(
+                                    v_dis,
+                                    _mm512_load_ps(Tm0 + size_t(c[0]) * 16));
+                            if (has_two) {
+                                v_dis = _mm512_add_ps(
+                                        v_dis,
+                                        _mm512_load_ps(
+                                                Tm1 + size_t(c[1]) * 16));
+                            }
+                            uint32_t hit = static_cast<uint32_t>(
+                                    _mm512_mask_cmp_ps_mask(
+                                            kmask, v_dis, v_thr, _CMP_LT_OQ));
+                            if (hit) {
+                                _mm512_store_ps(dis_arr, v_dis);
+                                const int64_t idj = ids[j0 + jj];
+                                while (hit) {
+                                    const int u = __builtin_ctz(hit);
+                                    hit &= hit - 1;
+                                    maxheap_replace_top(
+                                            k,
+                                            heap_dis_ptrs[u],
+                                            heap_ids_ptrs[u],
+                                            dis_arr[u],
+                                            idj);
+                                    thr[u] = heap_dis_ptrs[u][0];
+                                    nheap++;
+                                }
+                                v_thr = _mm512_load_ps(thr);
+                            }
+                        }
+                    }
+                }
+                return nheap;
+            }
+
             for (size_t j = 0; j < ncodes; ++j) {
                 const uint8_t* c = codes + j * M;
                 __m512 a0 = _mm512_add_ps(_mm512_set1_ps(code_bias[j]), v_cdis);

@@ -859,6 +859,16 @@ void IndexIVFPQ::search(
                             list_to_slot[gl.l] = -1;
                         }
 
+                        // Scan primary shared lists first so all W query
+                        // thresholds tighten before sparse lists.
+                        std::sort(
+                                glists.begin(),
+                                glists.end(),
+                                [](const GroupList& a, const GroupList& b) {
+                                    return __builtin_popcount(a.qmask) >
+                                            __builtin_popcount(b.qmask);
+                                });
+
                         for (const auto& gl : glists) {
                             const size_t ls = invlists->list_size(gl.l);
                             if (ls == 0) {
