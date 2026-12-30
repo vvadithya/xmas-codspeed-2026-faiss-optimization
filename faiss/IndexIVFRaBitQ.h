@@ -69,6 +69,14 @@ struct IndexIVFRaBitQ : IndexIVF {
             const IDSelector* sel,
             const IVFSearchParameters* params) const override;
 
+    void search(
+            idx_t n,
+            const float* x,
+            idx_t k,
+            float* distances,
+            idx_t* labels,
+            const SearchParameters* params = nullptr) const override;
+
     void search_preassigned(
             idx_t n,
             const float* x,

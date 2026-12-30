@@ -28,6 +28,7 @@
 #include <faiss/impl/expanded_scanners.h>
 #include <faiss/impl/simd_dispatch.h>
 #include <faiss/invlists/InvertedLists.h>
+#include <faiss/utils/utils.h>
 #include <faiss/utils/Heap.h>
 #include <faiss/utils/distances.h>
 #include <faiss/utils/rabitq_simd.h>
@@ -285,6 +286,77 @@ InvertedListScanner* IndexIVFRaBitQ::get_InvertedListScanner(
             *this, store_pairs, sel, used_qb, centered);
 }
 
+void IndexIVFRaBitQ::search(
+        idx_t n,
+        const float* x,
+        idx_t k,
+        float* distances,
+        idx_t* labels,
+        const SearchParameters* params_in) const {
+    FAISS_THROW_IF_NOT(k > 0);
+    FAISS_THROW_IF_NOT_MSG(quantizer, "IVF quantizer must not be null");
+    FAISS_THROW_IF_NOT_MSG(is_trained, "IVF index is not trained");
+    FAISS_THROW_IF_NOT_MSG(invlists, "IVF index has no inverted lists");
+    const IVFSearchParameters* params = nullptr;
+    if (params_in) {
+        params = dynamic_cast<const IVFSearchParameters*>(params_in);
+        FAISS_THROW_IF_NOT_MSG(params, "IndexIVF params have incorrect type");
+    }
+    const size_t cur_nprobe =
+            std::min(nlist, params ? params->nprobe : this->nprobe);
+    FAISS_THROW_IF_NOT(cur_nprobe > 0);
+
+    const bool eligible = rabitq.nb_bits > 1 && rabitq.nb_bits <= 4 &&
+            (parallel_mode & ~PARALLEL_MODE_NO_HEAP_INIT) == 0 &&
+            !(parallel_mode & PARALLEL_MODE_NO_HEAP_INIT) && n >= 16 &&
+            cur_nprobe >= 3 && d >= 32 && d <= 4096 && (d % 8) == 0 &&
+            !invlists->use_iterator &&
+            (!params ||
+             (params->sel == nullptr && params->max_codes == 0 &&
+              !params->ensure_topk_full)) &&
+            static_cast<size_t>(n) * cur_nprobe >= 2 * nlist;
+    if (!eligible) {
+        IndexIVF::search(n, x, k, distances, labels, params_in);
+        return;
+    }
+
+    static thread_local std::vector<idx_t> assign_buf;
+    static thread_local std::vector<float> coarse_dis_buf;
+    const size_t need = static_cast<size_t>(n) * cur_nprobe;
+    if (assign_buf.size() < need) {
+        assign_buf.resize(need);
+        coarse_dis_buf.resize(need);
+    }
+
+    const double t0 = getmillisecs();
+    quantizer->search(
+            n,
+            x,
+            cur_nprobe,
+            coarse_dis_buf.data(),
+            assign_buf.data(),
+            params ? params->quantizer_params : nullptr);
+    const double t1 = getmillisecs();
+
+    IndexIVFStats search_stats;
+    search_preassigned(
+            n,
+            x,
+            k,
+            assign_buf.data(),
+            coarse_dis_buf.data(),
+            distances,
+            labels,
+            false,
+            params,
+            &search_stats);
+    const double t2 = getmillisecs();
+    search_stats.nq = n;
+    search_stats.quantization_time += t1 - t0;
+    search_stats.search_time += t2 - t0;
+    indexIVF_stats.add(search_stats);
+}
+
 void IndexIVFRaBitQ::search_preassigned(
         idx_t n,
         const float* x,
@@ -349,7 +421,8 @@ void IndexIVFRaBitQ::search_preassigned(
     const IndexFlat* flat_q = dynamic_cast<const IndexFlat*>(quantizer);
     const float neutral_f = is_l2 ? CMax<float, idx_t>::neutral()
                                   : CMin<float, idx_t>::neutral();
-    const bool use_omp = (omp_get_max_threads() > 1 && n > 1);
+    const bool use_omp =
+            (!omp_in_parallel() && omp_get_max_threads() > 1 && n > 1);
     const bool use_vbmi_vnni_s2 = x86_isa_caps::has_avx512_vbmi() &&
             x86_isa_caps::has_avx512_vnni() && d_sz >= 32 && (d_sz % 32) == 0;
     const float s2_err_scale = 7.5f * std::sqrt(static_cast<float>(d_sz));
