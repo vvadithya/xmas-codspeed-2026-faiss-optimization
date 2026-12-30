@@ -1378,6 +1378,18 @@ FAISS_ALWAYS_INLINE void rescore_deferred_knn_batch4(
     const size_t np = pass_ids.size();
     size_t i = 0;
     for (; i + 4 <= np; i += 4) {
+        if (i + 8 <= np) {
+            const size_t pbytes = std::min<size_t>(d * sizeof(float), 512);
+            for (int u = 4; u < 8; ++u) {
+                const char* pp = reinterpret_cast<const char*>(
+                        y + static_cast<size_t>(pass_ids[i + u]) * d);
+                for (size_t off = 0; off < pbytes; off += 64) {
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(pp + off, 0, 1);
+#endif
+                }
+            }
+        }
         float d0, d1, d2, d3;
         fvec_L2sqr_batch_4<SL>(
                 xq,
@@ -1703,6 +1715,18 @@ FAISS_ALWAYS_INLINE void rescore_deferred_ivf_batch4(
     const size_t np = pass_ids.size();
     size_t i = 0;
     for (; i + 4 <= np; i += 4) {
+        if (i + 8 <= np) {
+            const size_t pbytes = std::min<size_t>(d * sizeof(float), 512);
+            for (int u = 4; u < 8; ++u) {
+                const char* pp = reinterpret_cast<const char*>(
+                        y + static_cast<size_t>(pass_ids[i + u]) * d);
+                for (size_t off = 0; off < pbytes; off += 64) {
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(pp + off, 0, 1);
+#endif
+                }
+            }
+        }
         float d0, d1, d2, d3;
         fvec_L2sqr_batch_4<SL>(
                 xq,
@@ -2239,8 +2263,8 @@ void knn_L2sqr_packed_core(
                             for (size_t u = m_cnt; u < 12; ++u) {
                                 qs[u] = qs[0];
                             }
-                            gemm_bf16_detail::micro_12x32_bf16_avx512(
-                                    qs, b_panel, k2, out);
+                            gemm_bf16_detail::micro_mx32_bf16_avx512(
+                                    m_cnt, qs, b_panel, k2, out);
                             for (size_t u = 0; u < m_cnt; ++u) {
                                 const size_t qi = q0 + u;
                                 gemm_bf16_detail::collect_panel_knn_bf16_cs_avx512(
@@ -2684,8 +2708,10 @@ void knn_L2sqr_packed_core(
         float* yerr_blk = s_y_err_blk.data();
 
         const size_t n_mrgroups = (nx + 11) / 12;
-        const size_t groups_per_blk = std::clamp<size_t>(
-                n_mrgroups / std::max<size_t>(nt * 2, 1), 1, 4);
+        const size_t groups_per_blk = (ny <= 4096)
+                ? size_t(1)
+                : std::clamp<size_t>(
+                          n_mrgroups / std::max<size_t>(nt * 2, 1), 1, 4);
         const size_t kQBlk = groups_per_blk * 12;
         const size_t n_qblks = (nx + kQBlk - 1) / kQBlk;
         const size_t use_nt = std::min(nt, std::max(n_qblks, size_t(1)));
@@ -2809,8 +2835,8 @@ void knn_L2sqr_packed_core(
                             for (size_t u = m_cnt; u < 12; ++u) {
                                 qs[u] = qs[0];
                             }
-                            gemm_bf16_detail::micro_12x32_bf16_avx512(
-                                    qs, b_panel, k2, out);
+                            gemm_bf16_detail::micro_mx32_bf16_avx512(
+                                    m_cnt, qs, b_panel, k2, out);
                             if (use_deferred) {
                                 for (size_t u = 0; u < m_cnt; ++u) {
                                     const size_t lq = q_off + u;
@@ -3255,7 +3281,8 @@ size_t ivf_flat_scan_packed_l2_core(
                 for (size_t u = m_cnt; u < 12; ++u) {
                     qs[u] = qs[0];
                 }
-                gemm_bf16_detail::micro_12x32_bf16_avx512(qs, b_panel, k2, out);
+                gemm_bf16_detail::micro_mx32_bf16_avx512(
+                        m_cnt, qs, b_panel, k2, out);
                 if (use_deferred_ivf) {
                     for (size_t u = 0; u < m_cnt; ++u) {
                         const size_t q = qi + u;
@@ -4043,8 +4070,10 @@ void knn_inner_product_packed_core(
         std::vector<float> y_norms_blk(kYBlk);
 
         const size_t n_mrgroups = (nx + 11) / 12;
-        const size_t groups_per_blk = std::clamp<size_t>(
-                n_mrgroups / std::max<size_t>(nt * 2, 1), 1, 4);
+        const size_t groups_per_blk = (ny <= 4096)
+                ? size_t(1)
+                : std::clamp<size_t>(
+                          n_mrgroups / std::max<size_t>(nt * 2, 1), 1, 4);
         const size_t kQBlk = groups_per_blk * 12;
         const size_t n_qblks = (nx + kQBlk - 1) / kQBlk;
         const size_t use_nt = std::min(nt, std::max(n_qblks, size_t(1)));
@@ -4136,8 +4165,8 @@ void knn_inner_product_packed_core(
                             for (size_t u = m_cnt; u < 12; ++u) {
                                 qs[u] = qs[0];
                             }
-                            gemm_bf16_detail::micro_12x32_bf16_avx512(
-                                    qs, b_panel, k2, out);
+                            gemm_bf16_detail::micro_mx32_bf16_avx512(
+                                    m_cnt, qs, b_panel, k2, out);
                             for (size_t u = 0; u < m_cnt; ++u) {
                                 const size_t lq = q_off + u;
                                 gemm_bf16_detail::filter_panel_knn_ip_bf16_avx512(
@@ -4395,7 +4424,8 @@ size_t ivf_flat_scan_packed_ip_core(
                 for (size_t u = m_cnt; u < 12; ++u) {
                     qs[u] = qs[0];
                 }
-                gemm_bf16_detail::micro_12x32_bf16_avx512(qs, b_panel, k2, out);
+                gemm_bf16_detail::micro_mx32_bf16_avx512(
+                        m_cnt, qs, b_panel, k2, out);
                 for (size_t u = 0; u < m_cnt; ++u) {
                     const size_t q = qi + u;
                     bool hb = (s_hbuilt_bf[q] != 0);

@@ -395,6 +395,193 @@ micro_12x32_bf16_avx512(
     _mm512_store_ps(out[11] + 0, cB0); _mm512_store_ps(out[11] + 16, cB1);
 }
 
+__attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static void
+micro_4x32_bf16_avx512(
+        const uint32_t* const qs[4],
+        const uint32_t* __restrict b_pack,
+        size_t k2,
+        float out[4][32]) {
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps();
+    __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps();
+    __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps();
+    __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps();
+
+    const uint32_t* q0 = qs[0];
+    const uint32_t* q1 = qs[1];
+    const uint32_t* q2 = qs[2];
+    const uint32_t* q3 = qs[3];
+
+    size_t k = 0;
+    for (; k + 2 <= k2; k += 2) {
+        const uint32_t* bp0 = b_pack + k * 32;
+        const __m512bh b00 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp0 + 0)));
+        const __m512bh b01 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp0 + 16)));
+        __m512bh a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q0[k]));
+        c00 = _mm512_dpbf16_ps(c00, a, b00); c01 = _mm512_dpbf16_ps(c01, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q1[k]));
+        c10 = _mm512_dpbf16_ps(c10, a, b00); c11 = _mm512_dpbf16_ps(c11, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q2[k]));
+        c20 = _mm512_dpbf16_ps(c20, a, b00); c21 = _mm512_dpbf16_ps(c21, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q3[k]));
+        c30 = _mm512_dpbf16_ps(c30, a, b00); c31 = _mm512_dpbf16_ps(c31, a, b01);
+
+        const uint32_t* bp1 = bp0 + 32;
+        const __m512bh b10 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp1 + 0)));
+        const __m512bh b11 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp1 + 16)));
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q0[k + 1]));
+        c00 = _mm512_dpbf16_ps(c00, a, b10); c01 = _mm512_dpbf16_ps(c01, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q1[k + 1]));
+        c10 = _mm512_dpbf16_ps(c10, a, b10); c11 = _mm512_dpbf16_ps(c11, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q2[k + 1]));
+        c20 = _mm512_dpbf16_ps(c20, a, b10); c21 = _mm512_dpbf16_ps(c21, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q3[k + 1]));
+        c30 = _mm512_dpbf16_ps(c30, a, b10); c31 = _mm512_dpbf16_ps(c31, a, b11);
+    }
+    if (k < k2) {
+        const uint32_t* bp = b_pack + k * 32;
+        const __m512bh b0 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp + 0)));
+        const __m512bh b1 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp + 16)));
+        __m512bh a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q0[k]));
+        c00 = _mm512_dpbf16_ps(c00, a, b0); c01 = _mm512_dpbf16_ps(c01, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q1[k]));
+        c10 = _mm512_dpbf16_ps(c10, a, b0); c11 = _mm512_dpbf16_ps(c11, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q2[k]));
+        c20 = _mm512_dpbf16_ps(c20, a, b0); c21 = _mm512_dpbf16_ps(c21, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q3[k]));
+        c30 = _mm512_dpbf16_ps(c30, a, b0); c31 = _mm512_dpbf16_ps(c31, a, b1);
+    }
+
+    _mm512_store_ps(out[0] + 0, c00); _mm512_store_ps(out[0] + 16, c01);
+    _mm512_store_ps(out[1] + 0, c10); _mm512_store_ps(out[1] + 16, c11);
+    _mm512_store_ps(out[2] + 0, c20); _mm512_store_ps(out[2] + 16, c21);
+    _mm512_store_ps(out[3] + 0, c30); _mm512_store_ps(out[3] + 16, c31);
+}
+
+__attribute__((target("avx512bf16,avx512vl,avx512bw,avx512f"))) static void
+micro_8x32_bf16_avx512(
+        const uint32_t* const qs[8],
+        const uint32_t* __restrict b_pack,
+        size_t k2,
+        float out[8][32]) {
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps();
+    __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps();
+    __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps();
+    __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps();
+    __m512 c40 = _mm512_setzero_ps(), c41 = _mm512_setzero_ps();
+    __m512 c50 = _mm512_setzero_ps(), c51 = _mm512_setzero_ps();
+    __m512 c60 = _mm512_setzero_ps(), c61 = _mm512_setzero_ps();
+    __m512 c70 = _mm512_setzero_ps(), c71 = _mm512_setzero_ps();
+
+    const uint32_t* q0 = qs[0];
+    const uint32_t* q1 = qs[1];
+    const uint32_t* q2 = qs[2];
+    const uint32_t* q3 = qs[3];
+    const uint32_t* q4 = qs[4];
+    const uint32_t* q5 = qs[5];
+    const uint32_t* q6 = qs[6];
+    const uint32_t* q7 = qs[7];
+
+    size_t k = 0;
+    for (; k + 2 <= k2; k += 2) {
+        const uint32_t* bp0 = b_pack + k * 32;
+        const __m512bh b00 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp0 + 0)));
+        const __m512bh b01 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp0 + 16)));
+        __m512bh a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q0[k]));
+        c00 = _mm512_dpbf16_ps(c00, a, b00); c01 = _mm512_dpbf16_ps(c01, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q1[k]));
+        c10 = _mm512_dpbf16_ps(c10, a, b00); c11 = _mm512_dpbf16_ps(c11, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q2[k]));
+        c20 = _mm512_dpbf16_ps(c20, a, b00); c21 = _mm512_dpbf16_ps(c21, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q3[k]));
+        c30 = _mm512_dpbf16_ps(c30, a, b00); c31 = _mm512_dpbf16_ps(c31, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q4[k]));
+        c40 = _mm512_dpbf16_ps(c40, a, b00); c41 = _mm512_dpbf16_ps(c41, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q5[k]));
+        c50 = _mm512_dpbf16_ps(c50, a, b00); c51 = _mm512_dpbf16_ps(c51, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q6[k]));
+        c60 = _mm512_dpbf16_ps(c60, a, b00); c61 = _mm512_dpbf16_ps(c61, a, b01);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q7[k]));
+        c70 = _mm512_dpbf16_ps(c70, a, b00); c71 = _mm512_dpbf16_ps(c71, a, b01);
+
+        const uint32_t* bp1 = bp0 + 32;
+        const __m512bh b10 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp1 + 0)));
+        const __m512bh b11 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp1 + 16)));
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q0[k + 1]));
+        c00 = _mm512_dpbf16_ps(c00, a, b10); c01 = _mm512_dpbf16_ps(c01, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q1[k + 1]));
+        c10 = _mm512_dpbf16_ps(c10, a, b10); c11 = _mm512_dpbf16_ps(c11, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q2[k + 1]));
+        c20 = _mm512_dpbf16_ps(c20, a, b10); c21 = _mm512_dpbf16_ps(c21, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q3[k + 1]));
+        c30 = _mm512_dpbf16_ps(c30, a, b10); c31 = _mm512_dpbf16_ps(c31, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q4[k + 1]));
+        c40 = _mm512_dpbf16_ps(c40, a, b10); c41 = _mm512_dpbf16_ps(c41, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q5[k + 1]));
+        c50 = _mm512_dpbf16_ps(c50, a, b10); c51 = _mm512_dpbf16_ps(c51, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q6[k + 1]));
+        c60 = _mm512_dpbf16_ps(c60, a, b10); c61 = _mm512_dpbf16_ps(c61, a, b11);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q7[k + 1]));
+        c70 = _mm512_dpbf16_ps(c70, a, b10); c71 = _mm512_dpbf16_ps(c71, a, b11);
+    }
+    if (k < k2) {
+        const uint32_t* bp = b_pack + k * 32;
+        const __m512bh b0 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp + 0)));
+        const __m512bh b1 = reinterpret_cast<__m512bh>(
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp + 16)));
+        __m512bh a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q0[k]));
+        c00 = _mm512_dpbf16_ps(c00, a, b0); c01 = _mm512_dpbf16_ps(c01, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q1[k]));
+        c10 = _mm512_dpbf16_ps(c10, a, b0); c11 = _mm512_dpbf16_ps(c11, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q2[k]));
+        c20 = _mm512_dpbf16_ps(c20, a, b0); c21 = _mm512_dpbf16_ps(c21, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q3[k]));
+        c30 = _mm512_dpbf16_ps(c30, a, b0); c31 = _mm512_dpbf16_ps(c31, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q4[k]));
+        c40 = _mm512_dpbf16_ps(c40, a, b0); c41 = _mm512_dpbf16_ps(c41, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q5[k]));
+        c50 = _mm512_dpbf16_ps(c50, a, b0); c51 = _mm512_dpbf16_ps(c51, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q6[k]));
+        c60 = _mm512_dpbf16_ps(c60, a, b0); c61 = _mm512_dpbf16_ps(c61, a, b1);
+        a = reinterpret_cast<__m512bh>(_mm512_set1_epi32(q7[k]));
+        c70 = _mm512_dpbf16_ps(c70, a, b0); c71 = _mm512_dpbf16_ps(c71, a, b1);
+    }
+
+    _mm512_store_ps(out[0] + 0, c00); _mm512_store_ps(out[0] + 16, c01);
+    _mm512_store_ps(out[1] + 0, c10); _mm512_store_ps(out[1] + 16, c11);
+    _mm512_store_ps(out[2] + 0, c20); _mm512_store_ps(out[2] + 16, c21);
+    _mm512_store_ps(out[3] + 0, c30); _mm512_store_ps(out[3] + 16, c31);
+    _mm512_store_ps(out[4] + 0, c40); _mm512_store_ps(out[4] + 16, c41);
+    _mm512_store_ps(out[5] + 0, c50); _mm512_store_ps(out[5] + 16, c51);
+    _mm512_store_ps(out[6] + 0, c60); _mm512_store_ps(out[6] + 16, c61);
+    _mm512_store_ps(out[7] + 0, c70); _mm512_store_ps(out[7] + 16, c71);
+}
+
+inline void micro_mx32_bf16_avx512(
+        size_t m_cnt,
+        const uint32_t* const qs[12],
+        const uint32_t* __restrict b_pack,
+        size_t k2,
+        float out[12][32]) {
+    if (m_cnt <= 4) {
+        micro_4x32_bf16_avx512(qs, b_pack, k2, out);
+    } else if (m_cnt <= 8) {
+        micro_8x32_bf16_avx512(qs, b_pack, k2, out);
+    } else {
+        micro_12x32_bf16_avx512(qs, b_pack, k2, out);
+    }
+}
+
 // Fast 4-way horizontal sum of 4 __m512 accumulators (avoids 4 separate reduces).
 FAISS_ALWAYS_INLINE __m128 reduce_4x16_ps(
         __m512 a0,
