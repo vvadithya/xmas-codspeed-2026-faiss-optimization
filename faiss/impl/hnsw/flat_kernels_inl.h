@@ -2726,6 +2726,7 @@ void hnsw_flat_search_core(
     const size_t d1 = use_prog3 ? ((d / 3) & ~size_t(31)) : d;
     const size_t d2 = use_prog3 ? (((2 * d) / 3) & ~size_t(31)) : d;
     const size_t pref_bytes = use_prog3 ? (d1 * sizeof(float)) : size_t(512);
+    const size_t full_pref_bytes = std::min<size_t>(d * sizeof(float), size_t(2048));
 
     size_t n1 = 0, n2 = 0, ndis_tot = 0, nhops_tot = 0;
 
@@ -2751,6 +2752,9 @@ void hnsw_flat_search_core(
         int n_unvis = 0;
         int u_pos = 0;
         int nstep = 0;
+        uint16_t prog_tested = 0;
+        uint16_t prog_pruned = 0;
+        uint8_t prog_active = 0;
         SlotState state = SlotState::DONE;
     };
 
@@ -2947,7 +2951,7 @@ void hnsw_flat_search_core(
                 }
             };
 
-#pragma omp for schedule(dynamic, 2) nowait
+#pragma omp for schedule(dynamic, 1) nowait
             for (idx_t b = 0; b < n_batches; ++b) {
                 const idx_t pos0 = b * Q;
                 const int bsize =
@@ -2966,6 +2970,9 @@ void hnsw_flat_search_core(
                     slot.n_unvis = 0;
                     slot.u_pos = 0;
                     slot.nstep = 0;
+                    slot.prog_tested = 0;
+                    slot.prog_pruned = 0;
+                    slot.prog_active = use_prog3 ? 1 : 0;
 
                     storage_idx_t nearest = 0;
                     float d_nearest = 0.0f;
@@ -3017,13 +3024,19 @@ void hnsw_flat_search_core(
                             } else {
                                 slot.n_unvis = nu;
                                 slot.u_pos = 0;
+                                const bool slot_use_prog =
+                                        (slot.prog_active != 0) &&
+                                        (slot.pool.sz == ef);
+                                const size_t slot_pref_bytes = slot_use_prog
+                                        ? pref_bytes
+                                        : full_pref_bytes;
                                 const int npref = std::min(4, nu);
                                 for (int p = 0; p < npref; ++p) {
                                     search_prefetch_vec(
                                             xb + static_cast<size_t>(unvis[p]) *
                                                             d,
                                             d,
-                                            pref_bytes);
+                                            slot_pref_bytes);
                                 }
                                 slot.state = SlotState::EVAL_BATCH;
                             }
@@ -3035,6 +3048,12 @@ void hnsw_flat_search_core(
                             const int u = slot.u_pos;
                             const int rem = total - u;
                             const int cnt = std::min(4, rem);
+                            const bool slot_use_prog =
+                                    (slot.prog_active != 0) &&
+                                    (slot.pool.sz == ef);
+                            const size_t slot_pref_bytes = slot_use_prog
+                                    ? pref_bytes
+                                    : full_pref_bytes;
 
                             if (u + 4 < total) {
                                 const int p_end = std::min(u + 8, total);
@@ -3043,13 +3062,12 @@ void hnsw_flat_search_core(
                                             xb + static_cast<size_t>(ids[p]) *
                                                             d,
                                             d,
-                                            pref_bytes);
+                                            slot_pref_bytes);
                                 }
                             }
 
                             if constexpr (IsL2) {
-                                const bool can_prog =
-                                        use_prog3 && (slot.pool.sz == ef);
+                                const bool can_prog = slot_use_prog;
                                 const float prune_thr = can_prog
                                         ? slot.pool.entries[ef - 1].dis *
                                                 (1.0f + 1e-5f)
@@ -3075,6 +3093,17 @@ void hnsw_flat_search_core(
                                                 d2,
                                                 prune_thr,
                                                 ds);
+                                        if (slot.prog_tested < 32) {
+                                            slot.prog_tested += 4;
+                                            slot.prog_pruned += static_cast<
+                                                    uint16_t>(
+                                                    4 - __builtin_popcount(m));
+                                            if (slot.prog_tested >= 32 &&
+                                                slot.prog_pruned * 5 <
+                                                        slot.prog_tested) {
+                                                slot.prog_active = 0;
+                                            }
+                                        }
                                         while (m) {
                                             int j = __builtin_ctz(m);
                                             m &= m - 1;
