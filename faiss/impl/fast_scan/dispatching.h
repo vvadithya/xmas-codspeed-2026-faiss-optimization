@@ -931,6 +931,22 @@ void run_ptrs_list_major(
                 }
             };
             const uint8_t* c_ptr = codes;
+            if (nq == 1) {
+                const uint8_t* const lut0 = q_luts[0];
+                size_t j0 = 0;
+                for (; j0 + 32 < nb; j0 += 64) {
+                    handler.set_block_origin(0, j0);
+                    kernel_accumulate_2blocks_avx512_64b_1q(
+                            nsq, c_ptr, c_ptr + block_stride, lut0, 0, handler);
+                    c_ptr += 2 * block_stride;
+                }
+                if (j0 < nb) {
+                    handler.set_block_origin(0, j0);
+                    kernel_accumulate_block_avx512_64b_ptrs<1>(
+                            nsq, c_ptr, q_luts, 0, handler);
+                }
+                return;
+            }
             for (size_t j0 = 0; j0 < nb; j0 += 32) {
                 handler.set_block_origin(0, j0);
                 for (int q0 = 0; q0 < nq; q0 += 6) {
@@ -1145,6 +1161,132 @@ void pq4_scan_single_query_u16_impl<THE_LEVEL_TO_DISPATCH>(
         run_ptrs_list_major(
                 1, nb, nsq, codes, &lut, pq2x4_scale, block_stride, handler);
     }
+}
+
+namespace {
+
+template <SIMDLevel EvalSL>
+struct SingleQueryDirectRaBitQ1L2Handler {
+    size_t ntotal = 0;
+    size_t j0 = 0;
+    const uint8_t* list_codes_ptr = nullptr;
+    const int64_t* ids_ptr = nullptr;
+    size_t packed_block_size = 0;
+    size_t full_block_size = 0;
+    float one_a = 0.0f;
+    float bias = 0.0f;
+    float c34 = 0.0f;
+    float qr_to_c = 0.0f;
+    int k = 0;
+    float* h_dis = nullptr;
+    int64_t* h_ids = nullptr;
+    const float* flat_aux = nullptr;
+
+    void set_block_origin(size_t /*i0*/, size_t j0_in) {
+        j0 = j0_in;
+    }
+
+    template <typename Simd16>
+    void handle(size_t /*q*/, size_t b, Simd16 d0, Simd16 d1) {
+        const uint64_t idx_base = j0 + b * 32;
+        if (idx_base >= ntotal) {
+            return;
+        }
+        const size_t max_pos = std::min<size_t>(32, ntotal - idx_base);
+        ALIGNED(32) uint16_t d32tab[32];
+        d0.store(d32tab);
+        d1.store(d32tab + 16);
+
+        const uint8_t* aux_base = flat_aux
+                ? reinterpret_cast<const uint8_t*>(flat_aux + 2 * idx_base)
+                : (list_codes_ptr + (idx_base / 32) * full_block_size +
+                   packed_block_size);
+        float hit_dis[32];
+        uint8_t hit_idx[32];
+        const int nhits = rabitq::rabitq_fs_eval_32_l2<EvalSL>(
+                d32tab,
+                aux_base,
+                max_pos,
+                one_a,
+                bias,
+                c34,
+                qr_to_c,
+                h_dis[0],
+                hit_dis,
+                hit_idx);
+        if (nhits == 0) {
+            return;
+        }
+        if (k == 1) {
+            float best_d = h_dis[0];
+            int64_t best_id = h_ids[0];
+            for (int h = 0; h < nhits; ++h) {
+                if (hit_dis[h] < best_d) {
+                    const int64_t rid = ids_ptr[idx_base + hit_idx[h]];
+                    if (rid >= 0) {
+                        best_d = hit_dis[h];
+                        best_id = rid;
+                    }
+                }
+            }
+            h_dis[0] = best_d;
+            h_ids[0] = best_id;
+        } else {
+            for (int h = 0; h < nhits; ++h) {
+                const float ad = hit_dis[h];
+                if (ad < h_dis[0]) {
+                    const int64_t rid = ids_ptr[idx_base + hit_idx[h]];
+                    if (rid >= 0) {
+                        heap_replace_top<CMax<float, int64_t>>(
+                                k, h_dis, h_ids, ad, rid);
+                    }
+                }
+            }
+        }
+    }
+};
+
+} // namespace
+
+template <>
+void pq4_scan_single_query_rabitq1_l2_impl<THE_LEVEL_TO_DISPATCH>(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        size_t packed_block_size,
+        size_t block_stride,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        int k,
+        float* h_dis,
+        int64_t* h_ids,
+        const float* flat_aux) {
+    constexpr SIMDLevel eval_sl =
+            (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512 ||
+             THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512_SPR)
+            ? SIMDLevel::AVX512
+            : (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX2 ? SIMDLevel::AVX2
+                                                        : SIMDLevel::NONE);
+    SingleQueryDirectRaBitQ1L2Handler<eval_sl> handler{
+            nb,
+            0,
+            codes,
+            ids_ptr,
+            packed_block_size,
+            block_stride,
+            one_a,
+            bias,
+            c34,
+            qr_to_c,
+            k,
+            h_dis,
+            h_ids,
+            flat_aux};
+    run_ptrs_list_major(1, nb, nsq, codes, &lut, 0, block_stride, handler);
 }
 
 } // namespace faiss

@@ -584,6 +584,69 @@ void kernel_accumulate_block_avx512_64b_ptrs(
         res.handle(q_offset + static_cast<size_t>(q), 0, dis0, dis1);
     }
 }
+
+// 2-block (64-vector) NQ=1 Zen 5 AVX-512 64B kernel: loads each 64B LUT chunk
+// once for both 32-vector blocks, doubling shuffle ILP and halving LUT loads.
+template <class ResultHandler>
+void kernel_accumulate_2blocks_avx512_64b_1q(
+        int nsq,
+        const uint8_t* codes0,
+        const uint8_t* codes1,
+        const uint8_t* lut_ptr,
+        size_t q_offset,
+        ResultHandler& res) {
+    using simd32uint16 = simd32uint16_tpl<SIMDLevel::AVX512>;
+    using simd64uint8 = simd64uint8_tpl<SIMDLevel::AVX512>;
+    using simd16uint16 = simd16uint16_tpl<SIMDLevel::AVX2>;
+
+    simd32uint16 acc0[4];
+    simd32uint16 acc1[4];
+    for (int i = 0; i < 4; i++) {
+        acc0[i].clear();
+        acc1[i].clear();
+    }
+
+    const simd64uint8 mask(0xf);
+    const size_t total_bytes = static_cast<size_t>(nsq) * 16;
+    for (size_t off = 0; off < total_bytes; off += 64) {
+        simd64uint8 lut(lut_ptr + off);
+
+        simd64uint8 c0(codes0 + off);
+        simd64uint8 c1(codes1 + off);
+
+        simd64uint8 c0_lo = c0 & mask;
+        simd64uint8 c0_hi = simd64uint8(simd32uint16(c0) >> 4) & mask;
+        simd64uint8 c1_lo = c1 & mask;
+        simd64uint8 c1_hi = simd64uint8(simd32uint16(c1) >> 4) & mask;
+
+        simd64uint8 r0_lo = lut.lookup_4_lanes(c0_lo);
+        simd64uint8 r0_hi = lut.lookup_4_lanes(c0_hi);
+        simd64uint8 r1_lo = lut.lookup_4_lanes(c1_lo);
+        simd64uint8 r1_hi = lut.lookup_4_lanes(c1_hi);
+
+        acc0[0] += simd32uint16(r0_lo);
+        acc0[1] += simd32uint16(r0_lo) >> 8;
+        acc0[2] += simd32uint16(r0_hi);
+        acc0[3] += simd32uint16(r0_hi) >> 8;
+
+        acc1[0] += simd32uint16(r1_lo);
+        acc1[1] += simd32uint16(r1_lo) >> 8;
+        acc1[2] += simd32uint16(r1_hi);
+        acc1[3] += simd32uint16(r1_hi) >> 8;
+    }
+
+    acc0[0] -= acc0[1] << 8;
+    simd16uint16 dis00 = combine4x2(acc0[0], acc0[1]);
+    acc0[2] -= acc0[3] << 8;
+    simd16uint16 dis01 = combine4x2(acc0[2], acc0[3]);
+    res.handle(q_offset, 0, dis00, dis01);
+
+    acc1[0] -= acc1[1] << 8;
+    simd16uint16 dis10 = combine4x2(acc1[0], acc1[1]);
+    acc1[2] -= acc1[3] << 8;
+    simd16uint16 dis11 = combine4x2(acc1[2], acc1[3]);
+    res.handle(q_offset, 1, dis10, dis11);
+}
 FAISS_PRAGMA_IMPRECISE_FUNCTION_END
 
 } // namespace faiss

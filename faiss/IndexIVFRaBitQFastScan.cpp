@@ -1182,6 +1182,320 @@ void IndexIVFRaBitQFastScan::search_preassigned(
             return;
         }
 
+        // Lock-free query-major algebraic path for !high_centroid_sharing:
+        // computes each query LUT and each active list's centroid adjustment
+        // ONCE in a single parallel region (no duplicate build_vec_lut per
+        // task, no CSR sort, no qsync spinlocks, no resolved_hits staging).
+        if (use_omp && use_algebraic_decomp && ntotal <= (1ULL << 20)) {
+            static thread_local std::vector<size_t> tls_list_aux_ofs;
+            static thread_local std::vector<idx_t> tls_active_lids;
+            static thread_local std::vector<float> tls_all_adj_aux;
+
+            const size_t kNoList = std::numeric_limits<size_t>::max();
+            const size_t kEmptyList = kNoList - 1;
+            tls_list_aux_ofs.assign(nlist, kNoList);
+            tls_active_lids.clear();
+            size_t total_aux_vecs = 0;
+            for (size_t q = 0; q < n_sz; ++q) {
+                const idx_t* q_ids = assign_ptr + q * nprobe_sz;
+                for (size_t r = 0; r < nprobe_sz; ++r) {
+                    const idx_t l = q_ids[r];
+                    if (l >= 0 && static_cast<size_t>(l) < nlist) {
+                        const size_t lu = static_cast<size_t>(l);
+                        if (tls_list_aux_ofs[lu] == kNoList) {
+                            const size_t ls = invlists->list_size(lu);
+                            if (ls > 0) {
+                                tls_list_aux_ofs[lu] = total_aux_vecs;
+                                tls_active_lids.push_back(l);
+                                total_aux_vecs += ls;
+                            } else {
+                                tls_list_aux_ofs[lu] = kEmptyList;
+                            }
+                        }
+                    }
+                }
+            }
+            if (tls_all_adj_aux.size() < 2 * total_aux_vecs) {
+                tls_all_adj_aux.resize(2 * total_aux_vecs);
+            }
+
+            // Extract raw pointers/sizes BEFORE #pragma omp parallel.
+            const size_t* list_aux_ofs_ptr = tls_list_aux_ofs.data();
+            const idx_t* active_lids_ptr = tls_active_lids.data();
+            const size_t n_active_lids = tls_active_lids.size();
+            float* all_adj_aux_ptr = tls_all_adj_aux.data();
+            uint8_t* all_q_luts_ptr = all_q_luts.get();
+            float* all_q_one_a_ptr = all_q_one_a.data();
+            float* all_q_bias_ptr = all_q_bias.data();
+            float* all_q_c34_ptr = all_q_c34.data();
+
+            size_t ndis = 0;
+            size_t nlist_visited = 0;
+
+#pragma omp parallel num_threads(max_nt) reduction(+ : ndis, nlist_visited)
+            {
+                static thread_local std::vector<float> tls_centroid;
+                static thread_local std::vector<uint8_t> tls_rqq;
+                static thread_local AlignedTable<uint8_t> tls_c_lut;
+                static thread_local std::vector<uint16_t> tls_c_u16;
+                static thread_local std::vector<float> loc_dis;
+                static thread_local std::vector<idx_t> loc_ids;
+
+                if (tls_centroid.size() < d_sz) {
+                    tls_centroid.resize(d_sz);
+                }
+                if (tls_rqq.size() < d_sz) {
+                    tls_rqq.resize(d_sz);
+                }
+                tls_c_lut.keep_capacity = true;
+                tls_c_lut.resize(dim12_2);
+                if (loc_dis.size() < k_sz) {
+                    loc_dis.resize(k_sz);
+                    loc_ids.resize(k_sz);
+                }
+
+                with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
+                        [&]<SIMDLevel SL>() {
+                            auto build_vec_lut = [&](const float* vec,
+                                                     uint8_t max_c,
+                                                     uint8_t* rqq_buf,
+                                                     uint8_t* lut_dst,
+                                                     float& one_a_out,
+                                                     float& bias_out,
+                                                     float& c34_out) {
+                                float v_min = vec[0];
+                                float v_max = vec[0];
+                                for (size_t i = 1; i < d_sz; ++i) {
+                                    const float v = vec[i];
+                                    if (v < v_min) {
+                                        v_min = v;
+                                    }
+                                    if (v > v_max) {
+                                        v_max = v;
+                                    }
+                                }
+                                const float delta = (v_max - v_min) / max_c;
+                                const float c1 = 2.0f * delta * inv_d_sqrt;
+                                const float c2 = 2.0f * v_min * inv_d_sqrt;
+                                size_t sum_qq = 0;
+                                float b_j = 0.0f;
+                                float span_j = 0.0f;
+                                float max_sp_j = -HUGE_VAL;
+                                if (delta <= 0.0f) {
+                                    std::memset(rqq_buf, 0, d_sz);
+                                    rabitq::rabitq_fs_minmax_span<SL>(
+                                            rqq_buf,
+                                            d_sz,
+                                            M,
+                                            c1,
+                                            c2,
+                                            b_j,
+                                            span_j,
+                                            max_sp_j);
+                                } else {
+                                    rabitq::quantize_and_minmax_span_fs<SL>(
+                                            vec,
+                                            d_sz,
+                                            M,
+                                            v_min,
+                                            1.0f / delta,
+                                            max_c,
+                                            c1,
+                                            c2,
+                                            rqq_buf,
+                                            sum_qq,
+                                            b_j,
+                                            span_j,
+                                            max_sp_j);
+                                }
+                                const float a_j =
+                                        quantize_lut::fastscan_lut_scale(
+                                                max_sp_j, span_j, M);
+                                rabitq::rabitq_fs_build_lut_u8<SL>(
+                                        rqq_buf,
+                                        d_sz,
+                                        M,
+                                        c1,
+                                        c2,
+                                        a_j,
+                                        lut_dst);
+                                if (M2 > M) {
+                                    std::memset(
+                                            lut_dst + M * 16,
+                                            0,
+                                            (M2 - M) * 16);
+                                }
+                                one_a_out = 1.0f / a_j;
+                                bias_out = b_j;
+                                c34_out = inv_d_sqrt *
+                                        (delta * sum_qq + d_sz * v_min);
+                            };
+
+#pragma omp for schedule(static) nowait
+                            for (int64_t q = 0; q < n; ++q) {
+                                build_vec_lut(
+                                        x + static_cast<size_t>(q) * d_sz,
+                                        max_code,
+                                        tls_rqq.data(),
+                                        all_q_luts_ptr +
+                                                static_cast<size_t>(q) *
+                                                        dim12_2,
+                                        all_q_one_a_ptr[q],
+                                        all_q_bias_ptr[q],
+                                        all_q_c34_ptr[q]);
+                            }
+
+#pragma omp for schedule(dynamic, 4)
+                            for (int64_t ai = 0;
+                                 ai < static_cast<int64_t>(n_active_lids);
+                                 ++ai) {
+                                const idx_t l = active_lids_ptr[ai];
+                                const size_t lu = static_cast<size_t>(l);
+                                const size_t ls = invlists->list_size(lu);
+                                InvertedLists::ScopedCodes codes(invlists, lu);
+                                const uint8_t* codes_ptr = codes.get();
+
+                                const float* c_ptr;
+                                if (flat_q != nullptr) {
+                                    c_ptr = flat_q->get_xb() + lu * d_sz;
+                                } else {
+                                    quantizer->reconstruct(
+                                            lu, tls_centroid.data());
+                                    c_ptr = tls_centroid.data();
+                                }
+
+                                float c_one_a = 0.0f, c_bias = 0.0f,
+                                      c_c34 = 0.0f;
+                                build_vec_lut(
+                                        c_ptr,
+                                        255,
+                                        tls_rqq.data(),
+                                        tls_c_lut.get(),
+                                        c_one_a,
+                                        c_bias,
+                                        c_c34);
+                                if (tls_c_u16.size() < ls) {
+                                    tls_c_u16.resize(ls);
+                                }
+                                pq4_scan_1q_u16_list(
+                                        ls,
+                                        static_cast<int>(M2),
+                                        codes_ptr,
+                                        tls_c_lut.get(),
+                                        block_stride,
+                                        tls_c_u16.data());
+                                float* adj_dst = all_adj_aux_ptr +
+                                        2 * list_aux_ofs_ptr[lu];
+                                const size_t nblk = (ls + 31) / 32;
+                                for (size_t blk = 0; blk < nblk; ++blk) {
+                                    const size_t j0 = blk * 32;
+                                    const size_t nr =
+                                            std::min<size_t>(32, ls - j0);
+                                    const float* facs =
+                                            reinterpret_cast<const float*>(
+                                                    codes_ptr +
+                                                    blk * block_stride +
+                                                    packed_block_size);
+                                    for (size_t jj = 0; jj < nr; ++jj) {
+                                        const float c_dot =
+                                                static_cast<float>(
+                                                        tls_c_u16[j0 + jj]) *
+                                                        c_one_a +
+                                                c_bias - c_c34;
+                                        adj_dst[2 * (j0 + jj) + 0] =
+                                                facs[2 * jj + 0] +
+                                                2.0f * facs[2 * jj + 1] * c_dot;
+                                        adj_dst[2 * (j0 + jj) + 1] =
+                                                facs[2 * jj + 1];
+                                    }
+                                }
+                                nlist_visited++;
+                            }
+
+#pragma omp for schedule(dynamic, 4)
+                            for (int64_t q = 0; q < n; ++q) {
+                                const size_t qno = static_cast<size_t>(q);
+                                const float* xi = x + qno * d_sz;
+                                const uint8_t* q_lut =
+                                        all_q_luts_ptr + qno * dim12_2;
+                                const float q_one_a = all_q_one_a_ptr[qno];
+                                const float q_bias = all_q_bias_ptr[qno];
+                                const float q_c34 = all_q_c34_ptr[qno];
+                                const idx_t* q_ids =
+                                        assign_ptr + qno * nprobe_sz;
+                                const float* q_cd = cdis_ptr
+                                        ? (cdis_ptr + qno * nprobe_sz)
+                                        : nullptr;
+
+                                std::fill_n(loc_dis.data(), k_sz, neutral_f32);
+                                std::fill_n(loc_ids.data(), k_sz, idx_t(-1));
+
+                                for (size_t r = 0; r < nprobe_sz; ++r) {
+                                    const idx_t l = q_ids[r];
+                                    if (l < 0 ||
+                                        static_cast<size_t>(l) >= nlist) {
+                                        continue;
+                                    }
+                                    const size_t lu = static_cast<size_t>(l);
+                                    const size_t aux_ofs = list_aux_ofs_ptr[lu];
+                                    if (aux_ofs >= total_aux_vecs) {
+                                        continue;
+                                    }
+                                    const size_t ls = invlists->list_size(lu);
+                                    InvertedLists::ScopedCodes codes(
+                                            invlists, lu);
+                                    InvertedLists::ScopedIds ids(invlists, lu);
+                                    float qr_l2;
+                                    if (q_cd && q_cd[r] >= 0.0f) {
+                                        qr_l2 = q_cd[r];
+                                    } else {
+                                        const float* c_ptr;
+                                        if (flat_q != nullptr) {
+                                            c_ptr = flat_q->get_xb() +
+                                                    lu * d_sz;
+                                        } else {
+                                            quantizer->reconstruct(
+                                                    lu, tls_centroid.data());
+                                            c_ptr = tls_centroid.data();
+                                        }
+                                        qr_l2 = fvec_L2sqr(xi, c_ptr, d_sz);
+                                    }
+                                    pq4_scan_single_query_rabitq1_l2(
+                                            ls,
+                                            static_cast<int>(M2),
+                                            codes.get(),
+                                            ids.get(),
+                                            q_lut,
+                                            packed_block_size,
+                                            block_stride,
+                                            q_one_a,
+                                            q_bias,
+                                            q_c34,
+                                            qr_l2,
+                                            static_cast<int>(k),
+                                            loc_dis.data(),
+                                            loc_ids.data(),
+                                            all_adj_aux_ptr + 2 * aux_ofs);
+                                    ndis += ls;
+                                }
+
+                                heap_reorder<CMax<float, idx_t>>(
+                                        k_sz, loc_dis.data(), loc_ids.data());
+                                std::memcpy(
+                                        distances + qno * k_sz,
+                                        loc_dis.data(),
+                                        sizeof(float) * k_sz);
+                                std::memcpy(
+                                        labels + qno * k_sz,
+                                        loc_ids.data(),
+                                        sizeof(idx_t) * k_sz);
+                            }
+                        });
+            }
+            add_search_stats(n, nlist_visited, ndis);
+            return;
+        }
+
         size_t ndis = 0;
         size_t nlist_visited = 0;
 

@@ -568,4 +568,39 @@ void pq4_scan_single_query_u16(
         uint16_t* h_dis,
         int64_t* h_ids);
 
+template <SIMDLevel SL>
+void pq4_scan_single_query_rabitq1_l2_impl(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        size_t packed_block_size,
+        size_t block_stride,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        int k,
+        float* h_dis,
+        int64_t* h_ids,
+        const float* flat_aux = nullptr);
+
+void pq4_scan_single_query_rabitq1_l2(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        size_t packed_block_size,
+        size_t block_stride,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        int k,
+        float* h_dis,
+        int64_t* h_ids,
+        const float* flat_aux = nullptr);
+
 } // namespace faiss
