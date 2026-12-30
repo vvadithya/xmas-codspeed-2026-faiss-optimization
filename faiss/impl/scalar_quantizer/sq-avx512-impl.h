@@ -1544,8 +1544,8 @@ struct IVFSQ8L2MultiQuery<DCTemplate<
                 for (size_t u = m_cnt; u < 12; ++u) {
                     qs[u] = qs[0];
                 }
-                gemm_vnni_detail::micro_12x32_vnni_avx512(
-                        qs, b_panel, k4, dot_out);
+                gemm_vnni_detail::micro_mx32_vnni_avx512(
+                        m_cnt, qs, b_panel, k4, dot_out);
                 for (size_t u = 0; u < m_cnt; ++u) {
                     screen_query_avx512(qi + u, dot_out[u]);
                 }
@@ -1874,8 +1874,8 @@ struct IVFSQ8IPMultiQuery<DCTemplate<
                 for (size_t u = m_cnt; u < 12; ++u) {
                     qs[u] = qs[0];
                 }
-                gemm_vnni_detail::micro_12x32_vnni_avx512(
-                        qs, b_panel, k4, dot_out);
+                gemm_vnni_detail::micro_mx32_vnni_avx512(
+                        m_cnt, qs, b_panel, k4, dot_out);
                 for (size_t u = 0; u < m_cnt; ++u) {
                     const size_t q = qi + u;
                     auto& hq = hits[q];

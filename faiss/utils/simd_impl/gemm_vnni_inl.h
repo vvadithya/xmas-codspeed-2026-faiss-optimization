@@ -189,16 +189,58 @@ FAISS_ALWAYS_INLINE void pack_u8_direct_k4(
 #if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
         (defined(__x86_64__) || defined(_M_X64))
 
-// 12 queries (i8, packed as u32) x 32 K4-packed DB codes (u8, packed as u32)
-// = 24 ZMM vpdpbusd accumulators! ZERO spills, ZERO horizontal reductions!
-// Computes 12 * 32 * 4 = 1,536 MACs (3,072 OPS) per k4 iteration (~12 cycles
-// on Zen 5 = 256 OPS/cycle peak!).
+// 4 queries x 32 K4-packed DB codes = 8 ZMM vpdpbusd accumulators (k+=2).
+// Zero spills, high ILP on Zen 5.
 __attribute__((target("avx512vnni,avx512vl,avx512bw,avx512f"))) static void
-micro_12x32_vnni_avx512(
-        const uint32_t* const qs[12],
+micro_4x32_vnni_avx512(
+        const uint32_t* const qs[4],
         const uint32_t* __restrict b_pack,
         size_t k4,
-        int32_t out[12][32]) {
+        int32_t out[4][32]) {
+    __m512i c00 = _mm512_setzero_si512(), c01 = _mm512_setzero_si512();
+    __m512i c10 = _mm512_setzero_si512(), c11 = _mm512_setzero_si512();
+    __m512i c20 = _mm512_setzero_si512(), c21 = _mm512_setzero_si512();
+    __m512i c30 = _mm512_setzero_si512(), c31 = _mm512_setzero_si512();
+
+    const uint32_t* q0 = qs[0];
+    const uint32_t* q1 = qs[1];
+    const uint32_t* q2 = qs[2];
+    const uint32_t* q3 = qs[3];
+
+    for (size_t k = 0; k < k4; ++k) {
+        const uint32_t* bp = b_pack + k * 32;
+        const __m512i b0 =
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp + 0));
+        const __m512i b1 =
+                _mm512_load_si512(reinterpret_cast<const __m512i*>(bp + 16));
+        __m512i a = _mm512_set1_epi32(static_cast<int>(q0[k]));
+        c00 = _mm512_dpbusd_epi32(c00, b0, a); c01 = _mm512_dpbusd_epi32(c01, b1, a);
+        a = _mm512_set1_epi32(static_cast<int>(q1[k]));
+        c10 = _mm512_dpbusd_epi32(c10, b0, a); c11 = _mm512_dpbusd_epi32(c11, b1, a);
+        a = _mm512_set1_epi32(static_cast<int>(q2[k]));
+        c20 = _mm512_dpbusd_epi32(c20, b0, a); c21 = _mm512_dpbusd_epi32(c21, b1, a);
+        a = _mm512_set1_epi32(static_cast<int>(q3[k]));
+        c30 = _mm512_dpbusd_epi32(c30, b0, a); c31 = _mm512_dpbusd_epi32(c31, b1, a);
+    }
+
+    _mm512_store_si512(reinterpret_cast<__m512i*>(out[0] + 0), c00);
+    _mm512_store_si512(reinterpret_cast<__m512i*>(out[0] + 16), c01);
+    _mm512_store_si512(reinterpret_cast<__m512i*>(out[1] + 0), c10);
+    _mm512_store_si512(reinterpret_cast<__m512i*>(out[1] + 16), c11);
+    _mm512_store_si512(reinterpret_cast<__m512i*>(out[2] + 0), c20);
+    _mm512_store_si512(reinterpret_cast<__m512i*>(out[2] + 16), c21);
+    _mm512_store_si512(reinterpret_cast<__m512i*>(out[3] + 0), c30);
+    _mm512_store_si512(reinterpret_cast<__m512i*>(out[3] + 16), c31);
+}
+
+// 8 queries x 32 K4-packed DB codes = 16 ZMM vpdpbusd accumulators (k+=2).
+// Zero spills (fits cleanly in 32 ZMMs + GPRs), replaces spilling 12x32!
+__attribute__((target("avx512vnni,avx512vl,avx512bw,avx512f"))) static void
+micro_8x32_vnni_avx512(
+        const uint32_t* const qs[8],
+        const uint32_t* __restrict b_pack,
+        size_t k4,
+        int32_t out[8][32]) {
     __m512i c00 = _mm512_setzero_si512(), c01 = _mm512_setzero_si512();
     __m512i c10 = _mm512_setzero_si512(), c11 = _mm512_setzero_si512();
     __m512i c20 = _mm512_setzero_si512(), c21 = _mm512_setzero_si512();
@@ -207,10 +249,6 @@ micro_12x32_vnni_avx512(
     __m512i c50 = _mm512_setzero_si512(), c51 = _mm512_setzero_si512();
     __m512i c60 = _mm512_setzero_si512(), c61 = _mm512_setzero_si512();
     __m512i c70 = _mm512_setzero_si512(), c71 = _mm512_setzero_si512();
-    __m512i c80 = _mm512_setzero_si512(), c81 = _mm512_setzero_si512();
-    __m512i c90 = _mm512_setzero_si512(), c91 = _mm512_setzero_si512();
-    __m512i cA0 = _mm512_setzero_si512(), cA1 = _mm512_setzero_si512();
-    __m512i cB0 = _mm512_setzero_si512(), cB1 = _mm512_setzero_si512();
 
     const uint32_t* q0 = qs[0];
     const uint32_t* q1 = qs[1];
@@ -220,10 +258,6 @@ micro_12x32_vnni_avx512(
     const uint32_t* q5 = qs[5];
     const uint32_t* q6 = qs[6];
     const uint32_t* q7 = qs[7];
-    const uint32_t* q8 = qs[8];
-    const uint32_t* q9 = qs[9];
-    const uint32_t* qA = qs[10];
-    const uint32_t* qB = qs[11];
 
     for (size_t k = 0; k < k4; ++k) {
         const uint32_t* bp = b_pack + k * 32;
@@ -231,7 +265,6 @@ micro_12x32_vnni_avx512(
                 _mm512_load_si512(reinterpret_cast<const __m512i*>(bp + 0));
         const __m512i b1 =
                 _mm512_load_si512(reinterpret_cast<const __m512i*>(bp + 16));
-
         __m512i a = _mm512_set1_epi32(static_cast<int>(q0[k]));
         c00 = _mm512_dpbusd_epi32(c00, b0, a); c01 = _mm512_dpbusd_epi32(c01, b1, a);
         a = _mm512_set1_epi32(static_cast<int>(q1[k]));
@@ -248,14 +281,6 @@ micro_12x32_vnni_avx512(
         c60 = _mm512_dpbusd_epi32(c60, b0, a); c61 = _mm512_dpbusd_epi32(c61, b1, a);
         a = _mm512_set1_epi32(static_cast<int>(q7[k]));
         c70 = _mm512_dpbusd_epi32(c70, b0, a); c71 = _mm512_dpbusd_epi32(c71, b1, a);
-        a = _mm512_set1_epi32(static_cast<int>(q8[k]));
-        c80 = _mm512_dpbusd_epi32(c80, b0, a); c81 = _mm512_dpbusd_epi32(c81, b1, a);
-        a = _mm512_set1_epi32(static_cast<int>(q9[k]));
-        c90 = _mm512_dpbusd_epi32(c90, b0, a); c91 = _mm512_dpbusd_epi32(c91, b1, a);
-        a = _mm512_set1_epi32(static_cast<int>(qA[k]));
-        cA0 = _mm512_dpbusd_epi32(cA0, b0, a); cA1 = _mm512_dpbusd_epi32(cA1, b1, a);
-        a = _mm512_set1_epi32(static_cast<int>(qB[k]));
-        cB0 = _mm512_dpbusd_epi32(cB0, b0, a); cB1 = _mm512_dpbusd_epi32(cB1, b1, a);
     }
 
     _mm512_store_si512(reinterpret_cast<__m512i*>(out[0] + 0), c00);
@@ -274,14 +299,34 @@ micro_12x32_vnni_avx512(
     _mm512_store_si512(reinterpret_cast<__m512i*>(out[6] + 16), c61);
     _mm512_store_si512(reinterpret_cast<__m512i*>(out[7] + 0), c70);
     _mm512_store_si512(reinterpret_cast<__m512i*>(out[7] + 16), c71);
-    _mm512_store_si512(reinterpret_cast<__m512i*>(out[8] + 0), c80);
-    _mm512_store_si512(reinterpret_cast<__m512i*>(out[8] + 16), c81);
-    _mm512_store_si512(reinterpret_cast<__m512i*>(out[9] + 0), c90);
-    _mm512_store_si512(reinterpret_cast<__m512i*>(out[9] + 16), c91);
-    _mm512_store_si512(reinterpret_cast<__m512i*>(out[10] + 0), cA0);
-    _mm512_store_si512(reinterpret_cast<__m512i*>(out[10] + 16), cA1);
-    _mm512_store_si512(reinterpret_cast<__m512i*>(out[11] + 0), cB0);
-    _mm512_store_si512(reinterpret_cast<__m512i*>(out[11] + 16), cB1);
+}
+
+// Dispatches zero-spill 8x32 + 4x32 VNNI micro-kernels (eliminates the 18 ZMM
+// stack spills/iter seen in monolithic 12x32 under llvm-mca -mcpu=znver5).
+__attribute__((target("avx512vnni,avx512vl,avx512bw,avx512f"))) static void
+micro_12x32_vnni_avx512(
+        const uint32_t* const qs[12],
+        const uint32_t* __restrict b_pack,
+        size_t k4,
+        int32_t out[12][32]) {
+    micro_8x32_vnni_avx512(qs, b_pack, k4, out);
+    micro_4x32_vnni_avx512(qs + 8, b_pack, k4, out + 8);
+}
+
+FAISS_ALWAYS_INLINE void micro_mx32_vnni_avx512(
+        size_t m_cnt,
+        const uint32_t* const qs[12],
+        const uint32_t* __restrict b_pack,
+        size_t k4,
+        int32_t out[12][32]) {
+    if (m_cnt <= 4) {
+        micro_4x32_vnni_avx512(qs, b_pack, k4, out);
+    } else if (m_cnt <= 8) {
+        micro_8x32_vnni_avx512(qs, b_pack, k4, out);
+    } else {
+        micro_8x32_vnni_avx512(qs, b_pack, k4, out);
+        micro_4x32_vnni_avx512(qs + 8, b_pack, k4, out + 8);
+    }
 }
 
 #endif // __AVX512F__

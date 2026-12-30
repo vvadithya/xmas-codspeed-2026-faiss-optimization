@@ -1366,61 +1366,48 @@ size_t scan_stage1_compact_q4<SIMDLevel::AVX512_VPOPCNT>(
             const __m512i x2 = _mm512_loadu_si512(xp + 128);
             const __m512i x3 = _mm512_loadu_si512(xp + 192);
 
-            __m512i s0 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x0));
-            __m512i s1 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x1));
-            __m512i s2 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x2));
-            __m512i s3 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x3));
-
-            s0 = _mm512_add_epi64(
-                    s0,
-                    _mm512_slli_epi64(
-                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x0)), 1));
-            s1 = _mm512_add_epi64(
-                    s1,
-                    _mm512_slli_epi64(
-                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x1)), 1));
-            s2 = _mm512_add_epi64(
-                    s2,
-                    _mm512_slli_epi64(
-                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x2)), 1));
-            s3 = _mm512_add_epi64(
-                    s3,
-                    _mm512_slli_epi64(
-                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x3)), 1));
-
-            s0 = _mm512_add_epi64(
-                    s0,
+            // Two-tree reduction halves critical-path dependency depth on Zen 5.
+            const __m512i a0 = _mm512_add_epi64(
+                    _mm512_popcnt_epi64(_mm512_and_si512(q0, x0)),
                     _mm512_slli_epi64(
                             _mm512_popcnt_epi64(_mm512_and_si512(q2, x0)), 2));
-            s1 = _mm512_add_epi64(
-                    s1,
+            const __m512i b0 = _mm512_add_epi64(
                     _mm512_slli_epi64(
-                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x1)), 2));
-            s2 = _mm512_add_epi64(
-                    s2,
-                    _mm512_slli_epi64(
-                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x2)), 2));
-            s3 = _mm512_add_epi64(
-                    s3,
-                    _mm512_slli_epi64(
-                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x3)), 2));
-
-            s0 = _mm512_add_epi64(
-                    s0,
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x0)), 1),
                     _mm512_slli_epi64(
                             _mm512_popcnt_epi64(_mm512_and_si512(q3, x0)), 3));
-            s1 = _mm512_add_epi64(
-                    s1,
+            const __m512i a1 = _mm512_add_epi64(
+                    _mm512_popcnt_epi64(_mm512_and_si512(q0, x1)),
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x1)), 2));
+            const __m512i b1 = _mm512_add_epi64(
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x1)), 1),
                     _mm512_slli_epi64(
                             _mm512_popcnt_epi64(_mm512_and_si512(q3, x1)), 3));
-            s2 = _mm512_add_epi64(
-                    s2,
+            const __m512i a2 = _mm512_add_epi64(
+                    _mm512_popcnt_epi64(_mm512_and_si512(q0, x2)),
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x2)), 2));
+            const __m512i b2 = _mm512_add_epi64(
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x2)), 1),
                     _mm512_slli_epi64(
                             _mm512_popcnt_epi64(_mm512_and_si512(q3, x2)), 3));
-            s3 = _mm512_add_epi64(
-                    s3,
+            const __m512i a3 = _mm512_add_epi64(
+                    _mm512_popcnt_epi64(_mm512_and_si512(q0, x3)),
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x3)), 2));
+            const __m512i b3 = _mm512_add_epi64(
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x3)), 1),
                     _mm512_slli_epi64(
                             _mm512_popcnt_epi64(_mm512_and_si512(q3, x3)), 3));
+
+            const __m512i s0 = _mm512_add_epi64(a0, b0);
+            const __m512i s1 = _mm512_add_epi64(a1, b1);
+            const __m512i s2 = _mm512_add_epi64(a2, b2);
+            const __m512i s3 = _mm512_add_epi64(a3, b3);
 
             eval_4(j, hsum4_epi64_to_ps(s0, s1, s2, s3), _mm_loadu_ps(pop + j));
         }
