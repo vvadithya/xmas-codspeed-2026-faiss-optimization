@@ -358,8 +358,7 @@ void IndexIVFRaBitQ::search_preassigned(
              (d_sz % 8) == 0 &&
              static_cast<size_t>(n) * cur_nprobe >= 2 * nlist &&
              (SIMDConfig::level == SIMDLevel::AVX2 ||
-              SIMDConfig::level == SIMDLevel::AVX512 ||
-              SIMDConfig::level == SIMDLevel::AVX512_VPOPCNT));
+              SIMDConfig::level == SIMDLevel::AVX512));
 
     if (use_list_major) {
         const size_t n_sz = static_cast<size_t>(n);
@@ -1598,15 +1597,15 @@ void IndexIVFRaBitQ::search_preassigned(
         return;
     }
 
-    // Order queries by primary coarse centroid so consecutive queries on the
-    // same core reuse L1D/L2 inverted lists (lock-free, zero contention).
+    // Order queries by primary coarse centroid only when primary centroids
+    // are shared (clustered data), so isotropic skips the serial counting sort.
     std::vector<idx_t> q_ord;
-    const bool use_q_ord = use_omp && cur_nprobe >= 1 && n >= 32 &&
-            nlist > 0 && nlist <= (1ULL << 20);
-    if (use_q_ord) {
+    bool use_q_ord = false;
+    if (use_omp && cur_nprobe >= 1 && n >= 32 && nlist > 0 &&
+        nlist <= (1ULL << 20)) {
         const size_t n_sz = static_cast<size_t>(n);
-        q_ord.resize(n_sz);
-        std::vector<uint32_t> cnt(nlist + 2, 0);
+        static thread_local std::vector<uint32_t> cnt;
+        cnt.assign(nlist + 2, 0);
         for (size_t q = 0; q < n_sz; ++q) {
             const idx_t c0 = assign[q * cur_nprobe];
             const size_t b = (c0 >= 0 && static_cast<size_t>(c0) < nlist)
@@ -1614,18 +1613,30 @@ void IndexIVFRaBitQ::search_preassigned(
                     : 0;
             cnt[b + 1]++;
         }
-        for (size_t b = 0; b <= nlist; ++b) {
-            cnt[b + 1] += cnt[b];
+        size_t n_unique_c0 = 0;
+        for (size_t b = 1; b <= nlist; ++b) {
+            if (cnt[b + 1] > 0) {
+                n_unique_c0++;
+            }
         }
-        std::vector<uint32_t> pos(cnt.begin(), cnt.begin() + nlist + 1);
-        for (size_t q = 0; q < n_sz; ++q) {
-            const idx_t c0 = assign[q * cur_nprobe];
-            const size_t b = (c0 >= 0 && static_cast<size_t>(c0) < nlist)
-                    ? static_cast<size_t>(c0) + 1
-                    : 0;
-            q_ord[pos[b]++] = static_cast<idx_t>(q);
+        if (n_unique_c0 > 0 && n_sz * 2 >= n_unique_c0 * 5) {
+            use_q_ord = true;
+            q_ord.resize(n_sz);
+            for (size_t b = 0; b <= nlist; ++b) {
+                cnt[b + 1] += cnt[b];
+            }
+            static thread_local std::vector<uint32_t> pos;
+            pos.assign(cnt.begin(), cnt.begin() + nlist + 1);
+            for (size_t q = 0; q < n_sz; ++q) {
+                const idx_t c0 = assign[q * cur_nprobe];
+                const size_t b = (c0 >= 0 && static_cast<size_t>(c0) < nlist)
+                        ? static_cast<size_t>(c0) + 1
+                        : 0;
+                q_ord[pos[b]++] = static_cast<idx_t>(q);
+            }
         }
     }
+    const idx_t* q_ord_ptr = q_ord.data();
 
     size_t ndis = 0;
     size_t nlist_visited = 0;
@@ -1634,27 +1645,47 @@ void IndexIVFRaBitQ::search_preassigned(
 #pragma omp parallel if (use_omp) \
         reduction(+ : ndis, nlist_visited, nheap_updates)
     {
-        std::vector<float> tls_centroid(d_sz);
-        std::vector<float> tls_rotated_q(d_sz);
-        std::vector<uint8_t> tls_rearranged_raw(code_size_base * 4);
-        std::vector<uint32_t> tls_ref_list;
-        tls_ref_list.reserve(1024);
-        std::vector<int8_t> tls_q_i8(use_vbmi_vnni_s2 ? d_sz : 0);
-        std::vector<uint32_t> tls_exact_ids;
-        if (use_vbmi_vnni_s2) {
-            tls_exact_ids.reserve(1024);
+        static thread_local std::vector<float> tls_centroid;
+        static thread_local std::vector<float> tls_rotated_q;
+        static thread_local std::vector<uint8_t> tls_rearranged_raw;
+        static thread_local std::vector<uint32_t> tls_ref_list;
+        static thread_local std::vector<int8_t> tls_q_i8;
+        static thread_local std::vector<uint32_t> tls_exact_ids;
+        static thread_local std::vector<float> loc_dis;
+        static thread_local std::vector<idx_t> loc_ids;
+        if (tls_centroid.size() < d_sz) {
+            tls_centroid.resize(d_sz);
         }
-        std::vector<float> loc_dis(k_sz);
-        std::vector<idx_t> loc_ids(k_sz);
+        if (tls_rotated_q.size() < d_sz) {
+            tls_rotated_q.resize(d_sz);
+        }
+        if (tls_rearranged_raw.size() < code_size_base * 4) {
+            tls_rearranged_raw.resize(code_size_base * 4);
+        }
+        if (tls_ref_list.capacity() < 1024) {
+            tls_ref_list.reserve(1024);
+        }
+        if (use_vbmi_vnni_s2) {
+            if (tls_q_i8.size() < d_sz) {
+                tls_q_i8.resize(d_sz);
+            }
+            if (tls_exact_ids.capacity() < 1024) {
+                tls_exact_ids.reserve(1024);
+            }
+        }
+        if (loc_dis.size() < k_sz) {
+            loc_dis.resize(k_sz);
+            loc_ids.resize(k_sz);
+        }
 
         with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_BASE_WITH_VPOPCNT>(
                 [&]<SIMDLevel SL>() {
                     with_selected_simd_levels<
                             rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
                             [&]<SIMDLevel QSL>() {
-#pragma omp for schedule(guided, 4)
+#pragma omp for schedule(dynamic, 4)
                     for (int64_t qi = 0; qi < n; ++qi) {
-                        const int64_t q = use_q_ord ? q_ord[qi] : qi;
+                        const int64_t q = use_q_ord ? q_ord_ptr[qi] : qi;
                         const float* xq = x + static_cast<size_t>(q) * d_sz;
                         const idx_t* q_assign =
                                 assign + static_cast<size_t>(q) * cur_nprobe;
