@@ -360,15 +360,25 @@ void IndexIVFRaBitQ::search_preassigned(
              (d_sz % 8) == 0 &&
              n_sz * cur_nprobe >= 2 * nlist &&
              (SIMDConfig::level == SIMDLevel::AVX2 ||
-              SIMDConfig::level == SIMDLevel::AVX512));
+              SIMDConfig::level == SIMDLevel::AVX512 ||
+              SIMDConfig::level == SIMDLevel::AVX512_VPOPCNT));
 
     if (use_list_major) {
         const size_t m_nib = d_sz >> 2;
         const size_t d_pad = (d_sz + 63) & ~size_t(63);
+        const size_t sign_stride = (code_size_base + 63) & ~size_t(63);
         const size_t stride = (k_sz + 15) & ~size_t(15);
+        const size_t p1_ranks = (k_sz > 32 && cur_nprobe >= 6) ? 3 : 2;
+        const auto* ail = dynamic_cast<const ArrayInvertedLists*>(invlists);
 
-        std::vector<float> work_dis(n_sz * stride);
-        std::vector<idx_t> work_ids(n_sz * stride);
+        static thread_local std::vector<float> work_dis;
+        static thread_local std::vector<idx_t> work_ids;
+        if (work_dis.size() < n_sz * stride) {
+            work_dis.resize(n_sz * stride);
+            work_ids.resize(n_sz * stride);
+        }
+        float* work_dis_ptr = work_dis.data();
+        idx_t* work_ids_ptr = work_ids.data();
         struct alignas(64) QuerySlotSync {
             std::atomic_flag flag = ATOMIC_FLAG_INIT;
             std::atomic<float> thr{0.0f};
@@ -376,30 +386,40 @@ void IndexIVFRaBitQ::search_preassigned(
         std::unique_ptr<QuerySlotSync[]> q_locks(
                 use_omp ? new QuerySlotSync[n_sz] : nullptr);
 
-        // Build Phase-2 CSR (ranks r = 2..cur_nprobe-1) mapping list_no -> queries.
-        std::vector<uint32_t> l_counts(nlist + 1, 0);
+        // Build Phase-2 CSR (ranks r = p1_ranks..cur_nprobe-1) mapping list_no -> queries.
+        static thread_local std::vector<uint32_t> l_counts;
+        l_counts.assign(nlist + 1, 0);
         for (size_t q = 0; q < n_sz; ++q) {
             const idx_t* q_assign = assign + q * cur_nprobe;
-            for (size_t r = 2; r < cur_nprobe; ++r) {
+            for (size_t r = p1_ranks; r < cur_nprobe; ++r) {
                 const idx_t lno = q_assign[r];
                 if (lno >= 0 && static_cast<size_t>(lno) < nlist) {
                     l_counts[static_cast<size_t>(lno) + 1]++;
                 }
             }
         }
-        std::vector<idx_t> active_lists;
-        active_lists.reserve(nlist);
+        static thread_local std::vector<idx_t> active_lists;
+        active_lists.clear();
+        if (active_lists.capacity() < nlist) {
+            active_lists.reserve(nlist);
+        }
         for (size_t l = 0; l < nlist; ++l) {
-            if (l_counts[l + 1] > 0 && invlists->list_size(l) > 0) {
+            const size_t ls_l =
+                    ail ? ail->list_size(l) : invlists->list_size(l);
+            if (l_counts[l + 1] > 0 && ls_l > 0) {
                 active_lists.push_back(static_cast<idx_t>(l));
             }
             l_counts[l + 1] += l_counts[l];
         }
-        std::vector<uint32_t> l_pos(l_counts.begin(), l_counts.begin() + nlist);
-        std::vector<uint32_t> l_queries(l_counts[nlist]);
+        static thread_local std::vector<uint32_t> l_pos;
+        l_pos.assign(l_counts.begin(), l_counts.begin() + nlist);
+        static thread_local std::vector<uint32_t> l_queries;
+        if (l_queries.size() < l_counts[nlist]) {
+            l_queries.resize(l_counts[nlist]);
+        }
         for (size_t q = 0; q < n_sz; ++q) {
             const idx_t* q_assign = assign + q * cur_nprobe;
-            for (size_t r = 2; r < cur_nprobe; ++r) {
+            for (size_t r = p1_ranks; r < cur_nprobe; ++r) {
                 const idx_t lno = q_assign[r];
                 if (lno >= 0 && static_cast<size_t>(lno) < nlist) {
                     l_queries[l_pos[static_cast<size_t>(lno)]++] =
@@ -414,17 +434,23 @@ void IndexIVFRaBitQ::search_preassigned(
                 [&](idx_t a, idx_t b) {
                     const size_t ma = l_counts[a + 1] - l_counts[a];
                     const size_t mb = l_counts[b + 1] - l_counts[b];
-                    return ma * invlists->list_size(a) >
-                            mb * invlists->list_size(b);
+                    const size_t la =
+                            ail ? ail->list_size(a) : invlists->list_size(a);
+                    const size_t lb =
+                            ail ? ail->list_size(b) : invlists->list_size(b);
+                    return ma * la > mb * lb;
                 });
 
         // Order Phase-1 queries by primary centroid for L1D/L2 locality.
-        std::vector<idx_t> q_ord;
+        static thread_local std::vector<idx_t> q_ord;
         const bool use_q_ord = use_omp && n >= 32 && nlist > 0 &&
                 nlist <= (1ULL << 20);
         if (use_q_ord) {
-            q_ord.resize(n_sz);
-            std::vector<uint32_t> cnt(nlist + 2, 0);
+            if (q_ord.size() < n_sz) {
+                q_ord.resize(n_sz);
+            }
+            static thread_local std::vector<uint32_t> cnt;
+            cnt.assign(nlist + 2, 0);
             for (size_t q = 0; q < n_sz; ++q) {
                 const idx_t c0 = assign[q * cur_nprobe];
                 const size_t b = (c0 >= 0 && static_cast<size_t>(c0) < nlist)
@@ -435,7 +461,8 @@ void IndexIVFRaBitQ::search_preassigned(
             for (size_t b = 0; b <= nlist; ++b) {
                 cnt[b + 1] += cnt[b];
             }
-            std::vector<uint32_t> pos(cnt.begin(), cnt.begin() + nlist + 1);
+            static thread_local std::vector<uint32_t> pos;
+            pos.assign(cnt.begin(), cnt.begin() + nlist + 1);
             for (size_t q = 0; q < n_sz; ++q) {
                 const idx_t c0 = assign[q * cur_nprobe];
                 const size_t b = (c0 >= 0 && static_cast<size_t>(c0) < nlist)
@@ -444,6 +471,11 @@ void IndexIVFRaBitQ::search_preassigned(
                 q_ord[pos[b]++] = static_cast<idx_t>(q);
             }
         }
+        const uint32_t* l_counts_ptr = l_counts.data();
+        const idx_t* active_lists_ptr = active_lists.data();
+        const size_t n_active_lists = active_lists.size();
+        const uint32_t* l_queries_ptr = l_queries.data();
+        const idx_t* q_ord_ptr = q_ord.data();
 
         size_t ndis = 0;
         size_t nlist_visited = 0;
@@ -463,6 +495,8 @@ void IndexIVFRaBitQ::search_preassigned(
             static thread_local std::vector<uint32_t> tls_ref_list;
             static thread_local std::vector<uint32_t> tls_exact_ids;
             static thread_local std::vector<uint8_t> tls_nib_pack;
+            static thread_local std::vector<uint8_t> tls_compact_signs;
+            static thread_local std::vector<uint8_t> tls_q_planes;
             static thread_local std::vector<float> tls_pop;
             static thread_local std::vector<float> tls_fac0;
             static thread_local std::vector<float> tls_fac1;
@@ -481,6 +515,9 @@ void IndexIVFRaBitQ::search_preassigned(
             }
             if (tls_rearranged_raw.size() < code_size_base * 4) {
                 tls_rearranged_raw.resize(code_size_base * 4);
+            }
+            if (tls_q_planes.size() < sign_stride * 4) {
+                tls_q_planes.assign(sign_stride * 4, 0);
             }
             if (tls_lut.size() < m_nib * 16) {
                 tls_lut.resize(m_nib * 16);
@@ -515,11 +552,11 @@ void IndexIVFRaBitQ::search_preassigned(
                         with_selected_simd_levels<
                                 rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
                                 [&]<SIMDLevel QSL>() {
-                                    // Phase 1: lock-free scan of ranks 0..1.
+                                    // Phase 1: lock-free scan of ranks 0..p1_ranks-1.
 #pragma omp for schedule(guided, 4)
                                     for (int64_t qi = 0; qi < n; ++qi) {
                                         const int64_t q =
-                                                use_q_ord ? q_ord[qi] : qi;
+                                                use_q_ord ? q_ord_ptr[qi] : qi;
                                         const float* xq =
                                                 x + static_cast<size_t>(q) * d_sz;
                                         const idx_t* q_assign = assign +
@@ -528,33 +565,54 @@ void IndexIVFRaBitQ::search_preassigned(
                                         const float qr_norm_ip = is_l2
                                                 ? 0.0f
                                                 : fvec_norm_L2sqr(xq, d_sz);
-                                        float* g_dis = work_dis.data() +
+                                        float* g_dis = work_dis_ptr +
                                                 static_cast<size_t>(q) * stride;
-                                        idx_t* g_ids = work_ids.data() +
+                                        idx_t* g_ids = work_ids_ptr +
                                                 static_cast<size_t>(q) * stride;
                                         std::fill(
                                                 g_dis, g_dis + k_sz, neutral_f);
                                         std::fill(
                                                 g_ids, g_ids + k_sz, idx_t(-1));
 
-                                        for (size_t r = 0; r < 2; ++r) {
+                                        for (size_t r = 0; r < p1_ranks; ++r) {
                                             const idx_t list_no = q_assign[r];
                                             if (list_no < 0 ||
                                                 static_cast<size_t>(list_no) >=
                                                         nlist) {
                                                 continue;
                                             }
-                                            const size_t ls =
-                                                    invlists->list_size(list_no);
+                                            const size_t ls = ail
+                                                    ? ail->list_size(list_no)
+                                                    : invlists->list_size(
+                                                              list_no);
                                             if (ls == 0) {
                                                 continue;
                                             }
-                                            InvertedLists::ScopedCodes sc(
-                                                    invlists, list_no);
-                                            InvertedLists::ScopedIds si(
-                                                    invlists, list_no);
-                                            const uint8_t* codes = sc.get();
-                                            const idx_t* ids = si.get();
+                                            const uint8_t* codes = ail
+                                                    ? ail->codes[list_no].data()
+                                                    : invlists->get_codes(
+                                                              list_no);
+                                            const idx_t* ids = ail
+                                                    ? ail->ids[list_no].data()
+                                                    : invlists->get_ids(
+                                                              list_no);
+                                            struct P1ListGuard {
+                                                const InvertedLists* il;
+                                                size_t l;
+                                                const uint8_t* c;
+                                                const idx_t* i;
+                                                ~P1ListGuard() {
+                                                    if (il) {
+                                                        il->release_codes(l, c);
+                                                        il->release_ids(l, i);
+                                                    }
+                                                }
+                                            } list_guard{
+                                                    ail ? nullptr : invlists,
+                                                    static_cast<size_t>(
+                                                            list_no),
+                                                    codes,
+                                                    ids};
                                             const float* c_ptr = flat_q
                                                     ? (flat_q->get_xb() +
                                                        static_cast<size_t>(
@@ -884,28 +942,49 @@ void IndexIVFRaBitQ::search_preassigned(
                                         }
                                     }
 
-                                    // Phase 2: list-major nibble-LUT Stage-1 +
+                                    // Phase 2: list-major Stage-1 (VPOPCNTDQ compact
+                                    // on Zen 5, nibble-LUT on AVX2/AVX512) +
                                     // lazy unpacked u8 Stage-2 with VNNI screen.
+                                    constexpr bool use_vpopcnt_compact =
+                                            (SL == SIMDLevel::AVX512_VPOPCNT);
 #pragma omp for schedule(dynamic, 1)
                                     for (int64_t ai = 0; ai <
-                                         static_cast<int64_t>(
-                                                 active_lists.size());
+                                         static_cast<int64_t>(n_active_lists);
                                          ++ai) {
-                                        const idx_t list_no = active_lists[ai];
-                                        const size_t ls =
-                                                invlists->list_size(list_no);
-                                        const uint32_t beg = l_counts[list_no];
+                                        const idx_t list_no =
+                                                active_lists_ptr[ai];
+                                        const size_t ls = ail
+                                                ? ail->list_size(list_no)
+                                                : invlists->list_size(list_no);
+                                        const uint32_t beg =
+                                                l_counts_ptr[list_no];
                                         const uint32_t end =
-                                                l_counts[list_no + 1];
+                                                l_counts_ptr[list_no + 1];
                                         if (ls == 0 || beg == end) {
                                             continue;
                                         }
-                                        InvertedLists::ScopedCodes sc(
-                                                invlists, list_no);
-                                        InvertedLists::ScopedIds si(
-                                                invlists, list_no);
-                                        const uint8_t* codes = sc.get();
-                                        const idx_t* ids = si.get();
+                                        const uint8_t* codes = ail
+                                                ? ail->codes[list_no].data()
+                                                : invlists->get_codes(list_no);
+                                        const idx_t* ids = ail
+                                                ? ail->ids[list_no].data()
+                                                : invlists->get_ids(list_no);
+                                        struct P2ListGuard {
+                                            const InvertedLists* il;
+                                            size_t l;
+                                            const uint8_t* c;
+                                            const idx_t* i;
+                                            ~P2ListGuard() {
+                                                if (il) {
+                                                    il->release_codes(l, c);
+                                                    il->release_ids(l, i);
+                                                }
+                                            }
+                                        } list_guard{
+                                                ail ? nullptr : invlists,
+                                                static_cast<size_t>(list_no),
+                                                codes,
+                                                ids};
                                         const float* c_ptr = flat_q
                                                 ? (flat_q->get_xb() +
                                                    static_cast<size_t>(
@@ -916,95 +995,183 @@ void IndexIVFRaBitQ::search_preassigned(
                                                            tls_centroid.data()),
                                                    tls_centroid.data());
 
-                                        // Pack list ONCE into transposed nibble
-                                        // blocks + SoA factors.
+                                        // Pack list ONCE into compact signs (VPOPCNT)
+                                        // or transposed nibble blocks (AVX2/AVX512)
+                                        // + SoA factors.
                                         const size_t nblks =
                                                 (ls + kBlk - 1) / kBlk;
                                         const size_t ls_pad = nblks * kBlk;
-                                        const size_t nib_bytes =
-                                                nblks * m_nib * kBlk;
-                                        if (tls_nib_pack.size() < nib_bytes) {
-                                            tls_nib_pack.resize(nib_bytes);
-                                        }
                                         if (tls_pop.size() < ls_pad) {
                                             tls_pop.resize(ls_pad);
                                             tls_fac0.resize(ls_pad);
                                             tls_fac1.resize(ls_pad);
                                             tls_fac2.resize(ls_pad);
                                         }
-                                        if (ls_pad > ls) {
-                                            const size_t last_blk_off =
-                                                    (nblks - 1) * m_nib * kBlk;
-                                            std::memset(
-                                                    tls_nib_pack.data() +
-                                                            last_blk_off,
-                                                    0,
-                                                    m_nib * kBlk);
-                                            std::fill(
-                                                    tls_pop.data() + ls,
-                                                    tls_pop.data() + ls_pad,
-                                                    0.0f);
-                                            std::fill(
-                                                    tls_fac0.data() + ls,
-                                                    tls_fac0.data() + ls_pad,
-                                                    0.0f);
-                                            std::fill(
-                                                    tls_fac1.data() + ls,
-                                                    tls_fac1.data() + ls_pad,
-                                                    0.0f);
-                                            std::fill(
-                                                    tls_fac2.data() + ls,
-                                                    tls_fac2.data() + ls_pad,
-                                                    0.0f);
-                                        }
-                                        for (size_t j = 0; j < ls; ++j) {
-                                            const size_t blk = j / kBlk;
-                                            const size_t lane = j % kBlk;
-                                            uint8_t* blk_ptr =
-                                                    tls_nib_pack.data() +
-                                                    blk * (m_nib * kBlk) + lane;
-                                            const uint8_t* cj =
-                                                    codes + j * code_size;
-                                            size_t pop_j = 0;
-                                            size_t sb = 0;
-                                            for (; sb + 8 <= code_size_base;
-                                                 sb += 8) {
-                                                uint64_t w;
+                                        if constexpr (use_vpopcnt_compact) {
+                                            const size_t cs_bytes =
+                                                    ls_pad * sign_stride;
+                                            if (tls_compact_signs.size() <
+                                                cs_bytes) {
+                                                tls_compact_signs.resize(
+                                                        cs_bytes);
+                                            }
+                                            for (size_t j = 0; j < ls; ++j) {
+                                                const uint8_t* cj =
+                                                        codes + j * code_size;
+                                                uint8_t* dst =
+                                                        tls_compact_signs.data() +
+                                                        j * sign_stride;
                                                 std::memcpy(
-                                                        &w, cj + sb, sizeof(w));
-                                                pop_j += static_cast<size_t>(
-                                                        __builtin_popcountll(
-                                                                w));
-                                                for (size_t b = 0; b < 8; ++b) {
-                                                    const uint8_t byte =
-                                                            cj[sb + b];
-                                                    blk_ptr[(2 * (sb + b) + 0) *
-                                                            kBlk] =
+                                                        dst, cj, code_size_base);
+                                                if (sign_stride >
+                                                    code_size_base) {
+                                                    std::memset(
+                                                            dst + code_size_base,
+                                                            0,
+                                                            sign_stride -
+                                                                    code_size_base);
+                                                }
+                                                size_t pop_j = 0;
+                                                size_t sb = 0;
+                                                for (; sb + 8 <= code_size_base;
+                                                     sb += 8) {
+                                                    uint64_t w;
+                                                    std::memcpy(
+                                                            &w,
+                                                            cj + sb,
+                                                            sizeof(w));
+                                                    pop_j += static_cast<size_t>(
+                                                            __builtin_popcountll(
+                                                                    w));
+                                                }
+                                                for (; sb < code_size_base;
+                                                     ++sb) {
+                                                    pop_j += static_cast<size_t>(
+                                                            __builtin_popcount(
+                                                                    cj[sb]));
+                                                }
+                                                tls_pop[j] =
+                                                        static_cast<float>(
+                                                                pop_j);
+                                                const float* fac =
+                                                        reinterpret_cast<
+                                                                const float*>(
+                                                                cj +
+                                                                code_size_base);
+                                                tls_fac0[j] = fac[0];
+                                                tls_fac1[j] = fac[1];
+                                                tls_fac2[j] = fac[2];
+                                            }
+                                            if (ls_pad > ls) {
+                                                std::fill(
+                                                        tls_pop.data() + ls,
+                                                        tls_pop.data() + ls_pad,
+                                                        0.0f);
+                                                std::fill(
+                                                        tls_fac0.data() + ls,
+                                                        tls_fac0.data() + ls_pad,
+                                                        0.0f);
+                                                std::fill(
+                                                        tls_fac1.data() + ls,
+                                                        tls_fac1.data() + ls_pad,
+                                                        0.0f);
+                                                std::fill(
+                                                        tls_fac2.data() + ls,
+                                                        tls_fac2.data() + ls_pad,
+                                                        0.0f);
+                                            }
+                                        } else {
+                                            const size_t nib_bytes =
+                                                    nblks * m_nib * kBlk;
+                                            if (tls_nib_pack.size() <
+                                                nib_bytes) {
+                                                tls_nib_pack.resize(nib_bytes);
+                                            }
+                                            if (ls_pad > ls) {
+                                                const size_t last_blk_off =
+                                                        (nblks - 1) * m_nib *
+                                                        kBlk;
+                                                std::memset(
+                                                        tls_nib_pack.data() +
+                                                                last_blk_off,
+                                                        0,
+                                                        m_nib * kBlk);
+                                                std::fill(
+                                                        tls_pop.data() + ls,
+                                                        tls_pop.data() + ls_pad,
+                                                        0.0f);
+                                                std::fill(
+                                                        tls_fac0.data() + ls,
+                                                        tls_fac0.data() + ls_pad,
+                                                        0.0f);
+                                                std::fill(
+                                                        tls_fac1.data() + ls,
+                                                        tls_fac1.data() + ls_pad,
+                                                        0.0f);
+                                                std::fill(
+                                                        tls_fac2.data() + ls,
+                                                        tls_fac2.data() + ls_pad,
+                                                        0.0f);
+                                            }
+                                            for (size_t j = 0; j < ls; ++j) {
+                                                const size_t blk = j / kBlk;
+                                                const size_t lane = j % kBlk;
+                                                uint8_t* blk_ptr =
+                                                        tls_nib_pack.data() +
+                                                        blk * (m_nib * kBlk) +
+                                                        lane;
+                                                const uint8_t* cj =
+                                                        codes + j * code_size;
+                                                size_t pop_j = 0;
+                                                size_t sb = 0;
+                                                for (; sb + 8 <= code_size_base;
+                                                     sb += 8) {
+                                                    uint64_t w;
+                                                    std::memcpy(
+                                                            &w,
+                                                            cj + sb,
+                                                            sizeof(w));
+                                                    pop_j += static_cast<size_t>(
+                                                            __builtin_popcountll(
+                                                                    w));
+                                                    for (size_t b = 0; b < 8;
+                                                         ++b) {
+                                                        const uint8_t byte =
+                                                                cj[sb + b];
+                                                        blk_ptr[(2 * (sb + b) +
+                                                                 0) *
+                                                                kBlk] =
+                                                                byte & 0x0Fu;
+                                                        blk_ptr[(2 * (sb + b) +
+                                                                 1) *
+                                                                kBlk] =
+                                                                (byte >> 4) &
+                                                                0x0Fu;
+                                                    }
+                                                }
+                                                for (; sb < code_size_base;
+                                                     ++sb) {
+                                                    const uint8_t byte = cj[sb];
+                                                    pop_j += static_cast<size_t>(
+                                                            __builtin_popcount(
+                                                                    byte));
+                                                    blk_ptr[(2 * sb + 0) * kBlk] =
                                                             byte & 0x0Fu;
-                                                    blk_ptr[(2 * (sb + b) + 1) *
-                                                            kBlk] =
+                                                    blk_ptr[(2 * sb + 1) * kBlk] =
                                                             (byte >> 4) & 0x0Fu;
                                                 }
+                                                tls_pop[j] =
+                                                        static_cast<float>(
+                                                                pop_j);
+                                                const float* fac =
+                                                        reinterpret_cast<
+                                                                const float*>(
+                                                                cj +
+                                                                code_size_base);
+                                                tls_fac0[j] = fac[0];
+                                                tls_fac1[j] = fac[1];
+                                                tls_fac2[j] = fac[2];
                                             }
-                                            for (; sb < code_size_base; ++sb) {
-                                                const uint8_t byte = cj[sb];
-                                                pop_j += static_cast<size_t>(
-                                                        __builtin_popcount(
-                                                                byte));
-                                                blk_ptr[(2 * sb + 0) * kBlk] =
-                                                        byte & 0x0Fu;
-                                                blk_ptr[(2 * sb + 1) * kBlk] =
-                                                        (byte >> 4) & 0x0Fu;
-                                            }
-                                            tls_pop[j] =
-                                                    static_cast<float>(pop_j);
-                                            const float* fac =
-                                                    reinterpret_cast<const float*>(
-                                                            cj +
-                                                            code_size_base);
-                                            tls_fac0[j] = fac[0];
-                                            tls_fac1[j] = fac[1];
-                                            tls_fac2[j] = fac[2];
                                         }
 
                                         if (tls_ref_list.size() < ls) {
@@ -1037,10 +1204,10 @@ void IndexIVFRaBitQ::search_preassigned(
                                                     }
                                                     ndis += nref;
                                                     float* g_dis =
-                                                            work_dis.data() +
+                                                            work_dis_ptr +
                                                             q * stride;
                                                     idx_t* g_ids =
-                                                            work_ids.data() +
+                                                            work_ids_ptr +
                                                             q * stride;
 
                                                     // Lazily unpack Stage-1 survivors once per list.
@@ -1395,6 +1562,113 @@ void IndexIVFRaBitQ::search_preassigned(
                                                 };
 
                                         uint32_t qp = beg;
+                                        if constexpr (use_vpopcnt_compact) {
+                                            for (; qp < end; ++qp) {
+                                                const size_t q =
+                                                        l_queries_ptr[qp];
+                                                const float* xq = x + q * d_sz;
+                                                const float thr = q_locks
+                                                        ? q_locks[q].thr.load(
+                                                                  std::memory_order_relaxed)
+                                                        : work_dis_ptr[q *
+                                                                       stride];
+                                                const float qr_norm_ip = is_l2
+                                                        ? 0.0f
+                                                        : fvec_norm_L2sqr(
+                                                                  xq, d_sz);
+                                                float qr_l2 = 0.0f;
+                                                float v_min = 0.0f;
+                                                float v_max = 0.0f;
+                                                size_t sum_qq = 0;
+                                                rabitq::subtract_centroid_l2_minmax<
+                                                        QSL>(
+                                                        xq,
+                                                        c_ptr,
+                                                        d_sz,
+                                                        tls_rotated_q.data(),
+                                                        true,
+                                                        qr_l2,
+                                                        v_min,
+                                                        v_max);
+                                                const float delta_q =
+                                                        (v_max - v_min) / 15.0f;
+                                                if (delta_q <= 0.0f) {
+                                                    std::memset(
+                                                            tls_q_planes.data(),
+                                                            0,
+                                                            sign_stride * 4);
+                                                } else {
+                                                    rabitq::quantize_and_rearrange_q4<
+                                                            QSL>(
+                                                            tls_rotated_q.data(),
+                                                            d_sz,
+                                                            v_min,
+                                                            1.0f / delta_q,
+                                                            tls_rearranged_raw
+                                                                    .data(),
+                                                            sum_qq);
+                                                    for (size_t bit = 0;
+                                                         bit < 4;
+                                                         ++bit) {
+                                                        std::memcpy(
+                                                                tls_q_planes
+                                                                        .data() +
+                                                                        bit * sign_stride,
+                                                                tls_rearranged_raw
+                                                                        .data() +
+                                                                        bit * code_size_base,
+                                                                code_size_base);
+                                                    }
+                                                }
+                                                const float c1 = 2.0f *
+                                                        delta_q * inv_d_sqrt;
+                                                const float c2 = 2.0f * v_min *
+                                                        inv_d_sqrt;
+                                                const float c34 = inv_d_sqrt *
+                                                        (delta_q * sum_qq +
+                                                         d_sz * v_min);
+                                                const float g_error =
+                                                        std::sqrt(qr_l2);
+                                                const float qr_base = is_l2
+                                                        ? qr_l2
+                                                        : fvec_inner_product(
+                                                                  xq,
+                                                                  c_ptr,
+                                                                  d_sz);
+                                                nlist_visited++;
+                                                const size_t nref = rabitq::
+                                                        scan_stage1_compact_q4<
+                                                                SL>(
+                                                                tls_q_planes
+                                                                        .data(),
+                                                                tls_compact_signs
+                                                                        .data(),
+                                                                tls_pop.data(),
+                                                                tls_fac0.data(),
+                                                                tls_fac1.data(),
+                                                                tls_fac2.data(),
+                                                                sign_stride,
+                                                                ls,
+                                                                is_l2,
+                                                                qr_l2,
+                                                                c1,
+                                                                c2,
+                                                                c34,
+                                                                g_error,
+                                                                qr_norm_ip,
+                                                                thr,
+                                                                tls_ref_list
+                                                                        .data());
+                                                run_stage2_for_q(
+                                                        q,
+                                                        tls_rotated_q.data(),
+                                                        qr_base,
+                                                        thr,
+                                                        tls_ref_list.data(),
+                                                        nref);
+                                            }
+                                            continue;
+                                        }
                                         for (; qp + 4 <= end; qp += 4) {
                                             size_t qs4[4];
                                             const uint8_t* lut4_p[4];
@@ -1406,13 +1680,14 @@ void IndexIVFRaBitQ::search_preassigned(
                                             size_t nref_4[4];
                                             for (int u = 0; u < 4; ++u) {
                                                 const size_t q =
-                                                        l_queries[qp + u];
+                                                        l_queries_ptr[qp + u];
                                                 qs4[u] = q;
                                                 const float* xq = x + q * d_sz;
                                                 thr_4[u] = q_locks
                                                         ? q_locks[q].thr.load(
                                                                   std::memory_order_relaxed)
-                                                        : work_dis[q * stride];
+                                                        : work_dis_ptr[q *
+                                                                       stride];
                                                 qr_nip_4[u] = is_l2
                                                         ? 0.0f
                                                         : fvec_norm_L2sqr(
@@ -1506,12 +1781,12 @@ void IndexIVFRaBitQ::search_preassigned(
                                             }
                                         }
                                         for (; qp < end; ++qp) {
-                                            const size_t q = l_queries[qp];
+                                            const size_t q = l_queries_ptr[qp];
                                             const float* xq = x + q * d_sz;
                                             const float thr = q_locks
                                                     ? q_locks[q].thr.load(
                                                               std::memory_order_relaxed)
-                                                    : work_dis[q * stride];
+                                                    : work_dis_ptr[q * stride];
                                             const float qr_norm_ip = is_l2
                                                     ? 0.0f
                                                     : fvec_norm_L2sqr(xq, d_sz);
@@ -1594,9 +1869,9 @@ void IndexIVFRaBitQ::search_preassigned(
                                     // Phase 3: reorder heaps and copy outputs.
 #pragma omp for schedule(static)
                                     for (int64_t q = 0; q < n; ++q) {
-                                        float* g_dis = work_dis.data() +
+                                        float* g_dis = work_dis_ptr +
                                                 static_cast<size_t>(q) * stride;
-                                        idx_t* g_ids = work_ids.data() +
+                                        idx_t* g_ids = work_ids_ptr +
                                                 static_cast<size_t>(q) * stride;
                                         if (is_l2) {
                                             heap_reorder<CMax<float, idx_t>>(

@@ -1655,6 +1655,67 @@ void scan_stage1_nibble_lut_4q<SIMDLevel::AVX512_VPOPCNT>(
         uint32_t* ref_out[4],
         size_t nref_out[4]);
 
+/// Scan compact 64B-padded sign bits with precomputed SoA popcounts/factors
+/// against 4 padded query bit-planes (AVX-512 VPOPCNTDQ list-major Stage-1).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline size_t scan_stage1_compact_q4(
+        const uint8_t* __restrict query_planes_padded,
+        const uint8_t* __restrict compact_signs,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t sign_stride,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out) {
+    (void)query_planes_padded;
+    (void)compact_signs;
+    (void)pop;
+    (void)fac0;
+    (void)fac1;
+    (void)fac2;
+    (void)sign_stride;
+    (void)list_size;
+    (void)is_l2;
+    (void)qr_l2;
+    (void)c1;
+    (void)c2;
+    (void)c34;
+    (void)g_error;
+    (void)qr_norm_ip;
+    (void)thresh;
+    (void)ref_out;
+    return 0;
+}
+
+template <>
+size_t scan_stage1_compact_q4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* __restrict query_planes_padded,
+        const uint8_t* __restrict compact_signs,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t sign_stride,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out);
+
 } // namespace faiss::rabitq
 
 namespace faiss::rabitq::multibit {

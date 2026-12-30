@@ -1297,6 +1297,248 @@ void scan_stage1_nibble_lut_4q<SIMDLevel::AVX512_VPOPCNT>(
             nref_out);
 }
 
+template <>
+size_t scan_stage1_compact_q4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* __restrict query_planes_padded,
+        const uint8_t* __restrict compact_signs,
+        const float* __restrict pop,
+        const float* __restrict fac0,
+        const float* __restrict fac1,
+        const float* __restrict fac2,
+        size_t sign_stride,
+        size_t list_size,
+        bool is_l2,
+        float qr_l2,
+        float c1,
+        float c2,
+        float c34,
+        float g_error,
+        float qr_norm_ip,
+        float thresh,
+        uint32_t* __restrict ref_out) {
+    size_t nref = 0;
+    const __m128 vc1 = _mm_set1_ps(c1);
+    const __m128 vc2 = _mm_set1_ps(c2);
+    const __m128 vc34 = _mm_set1_ps(c34);
+    const __m128 vqr = _mm_set1_ps(qr_l2);
+    const __m128 vgerr = _mm_set1_ps(g_error);
+    const __m128 vnip = _mm_set1_ps(qr_norm_ip);
+    const __m128 vthr = _mm_set1_ps(thresh);
+    const __m128 vzero = _mm_setzero_ps();
+    const __m128 vneg2 = _mm_set1_ps(-2.0f);
+    const __m128 vnegh = _mm_set1_ps(-0.5f);
+
+    auto eval_4 = [&](size_t j, __m128 vdot, __m128 vpop) {
+        const __m128 f0 = _mm_loadu_ps(fac0 + j);
+        const __m128 f1 = _mm_loadu_ps(fac1 + j);
+        const __m128 f2 = _mm_loadu_ps(fac2 + j);
+        const __m128 final_dot =
+                _mm_sub_ps(_mm_fmadd_ps(vc1, vdot, _mm_mul_ps(vc2, vpop)), vc34);
+        const __m128 pre = _mm_fmadd_ps(
+                vneg2, _mm_mul_ps(f1, final_dot), _mm_add_ps(f0, vqr));
+        int mask;
+        if (is_l2) {
+            const __m128 est = _mm_max_ps(vzero, pre);
+            const __m128 lb = _mm_max_ps(vzero, _mm_fnmadd_ps(f2, vgerr, est));
+            mask = _mm_movemask_ps(_mm_cmp_ps(lb, vthr, _CMP_LT_OQ));
+        } else {
+            const __m128 est = _mm_mul_ps(vnegh, _mm_sub_ps(pre, vnip));
+            const __m128 ub = _mm_fmadd_ps(f2, vgerr, est);
+            mask = _mm_movemask_ps(_mm_cmp_ps(ub, vthr, _CMP_GT_OQ));
+        }
+        while (mask) {
+            const int b = __builtin_ctz(mask);
+            mask &= mask - 1;
+            ref_out[nref++] = static_cast<uint32_t>(j + static_cast<size_t>(b));
+        }
+    };
+
+    if (sign_stride == 64) {
+        const __m512i q0 = _mm512_loadu_si512(query_planes_padded + 0);
+        const __m512i q1 = _mm512_loadu_si512(query_planes_padded + 64);
+        const __m512i q2 = _mm512_loadu_si512(query_planes_padded + 128);
+        const __m512i q3 = _mm512_loadu_si512(query_planes_padded + 192);
+        size_t j = 0;
+        for (; j + 4 <= list_size; j += 4) {
+            const uint8_t* xp = compact_signs + j * 64;
+            const __m512i x0 = _mm512_loadu_si512(xp + 0);
+            const __m512i x1 = _mm512_loadu_si512(xp + 64);
+            const __m512i x2 = _mm512_loadu_si512(xp + 128);
+            const __m512i x3 = _mm512_loadu_si512(xp + 192);
+
+            __m512i s0 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x0));
+            __m512i s1 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x1));
+            __m512i s2 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x2));
+            __m512i s3 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x3));
+
+            s0 = _mm512_add_epi64(
+                    s0,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x0)), 1));
+            s1 = _mm512_add_epi64(
+                    s1,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x1)), 1));
+            s2 = _mm512_add_epi64(
+                    s2,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x2)), 1));
+            s3 = _mm512_add_epi64(
+                    s3,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x3)), 1));
+
+            s0 = _mm512_add_epi64(
+                    s0,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x0)), 2));
+            s1 = _mm512_add_epi64(
+                    s1,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x1)), 2));
+            s2 = _mm512_add_epi64(
+                    s2,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x2)), 2));
+            s3 = _mm512_add_epi64(
+                    s3,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x3)), 2));
+
+            s0 = _mm512_add_epi64(
+                    s0,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x0)), 3));
+            s1 = _mm512_add_epi64(
+                    s1,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x1)), 3));
+            s2 = _mm512_add_epi64(
+                    s2,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x2)), 3));
+            s3 = _mm512_add_epi64(
+                    s3,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x3)), 3));
+
+            eval_4(j, hsum4_epi64_to_ps(s0, s1, s2, s3), _mm_loadu_ps(pop + j));
+        }
+        for (; j < list_size; ++j) {
+            const __m512i x = _mm512_loadu_si512(compact_signs + j * 64);
+            __m512i s = _mm512_popcnt_epi64(_mm512_and_si512(q0, x));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x)), 1));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x)), 2));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x)), 3));
+            const float final_dot =
+                    c1 * static_cast<float>(_mm512_reduce_add_epi64(s)) +
+                    c2 * pop[j] - c34;
+            const float pre = fac0[j] + qr_l2 - 2.0f * fac1[j] * final_dot;
+            if (is_l2) {
+                const float est = std::max(0.0f, pre);
+                const float lb = std::max(0.0f, est - fac2[j] * g_error);
+                if (lb < thresh) {
+                    ref_out[nref++] = static_cast<uint32_t>(j);
+                }
+            } else {
+                const float est = -0.5f * (pre - qr_norm_ip);
+                const float ub = est + fac2[j] * g_error;
+                if (ub > thresh) {
+                    ref_out[nref++] = static_cast<uint32_t>(j);
+                }
+            }
+        }
+        return nref;
+    }
+
+    // General sign_stride > 64 (multiple of 64 bytes)
+    size_t j = 0;
+    for (; j + 4 <= list_size; j += 4) {
+        __m512i s0 = _mm512_setzero_si512();
+        __m512i s1 = _mm512_setzero_si512();
+        __m512i s2 = _mm512_setzero_si512();
+        __m512i s3 = _mm512_setzero_si512();
+        const uint8_t* p0 = compact_signs + (j + 0) * sign_stride;
+        const uint8_t* p1 = compact_signs + (j + 1) * sign_stride;
+        const uint8_t* p2 = compact_signs + (j + 2) * sign_stride;
+        const uint8_t* p3 = compact_signs + (j + 3) * sign_stride;
+        for (size_t off = 0; off < sign_stride; off += 64) {
+            const __m512i x0 = _mm512_loadu_si512(p0 + off);
+            const __m512i x1 = _mm512_loadu_si512(p1 + off);
+            const __m512i x2 = _mm512_loadu_si512(p2 + off);
+            const __m512i x3 = _mm512_loadu_si512(p3 + off);
+            for (int bit = 0; bit < 4; ++bit) {
+                const __m512i q = _mm512_loadu_si512(
+                        query_planes_padded + bit * sign_stride + off);
+                s0 = _mm512_add_epi64(
+                        s0,
+                        _mm512_slli_epi64(
+                                _mm512_popcnt_epi64(_mm512_and_si512(q, x0)),
+                                bit));
+                s1 = _mm512_add_epi64(
+                        s1,
+                        _mm512_slli_epi64(
+                                _mm512_popcnt_epi64(_mm512_and_si512(q, x1)),
+                                bit));
+                s2 = _mm512_add_epi64(
+                        s2,
+                        _mm512_slli_epi64(
+                                _mm512_popcnt_epi64(_mm512_and_si512(q, x2)),
+                                bit));
+                s3 = _mm512_add_epi64(
+                        s3,
+                        _mm512_slli_epi64(
+                                _mm512_popcnt_epi64(_mm512_and_si512(q, x3)),
+                                bit));
+            }
+        }
+        eval_4(j, hsum4_epi64_to_ps(s0, s1, s2, s3), _mm_loadu_ps(pop + j));
+    }
+    for (; j < list_size; ++j) {
+        const uint8_t* xp = compact_signs + j * sign_stride;
+        __m512i s = _mm512_setzero_si512();
+        for (size_t off = 0; off < sign_stride; off += 64) {
+            const __m512i x = _mm512_loadu_si512(xp + off);
+            for (int bit = 0; bit < 4; ++bit) {
+                const __m512i q = _mm512_loadu_si512(
+                        query_planes_padded + bit * sign_stride + off);
+                s = _mm512_add_epi64(
+                        s,
+                        _mm512_slli_epi64(
+                                _mm512_popcnt_epi64(_mm512_and_si512(q, x)),
+                                bit));
+            }
+        }
+        const float final_dot =
+                c1 * static_cast<float>(_mm512_reduce_add_epi64(s)) +
+                c2 * pop[j] - c34;
+        const float pre = fac0[j] + qr_l2 - 2.0f * fac1[j] * final_dot;
+        if (is_l2) {
+            const float est = std::max(0.0f, pre);
+            const float lb = std::max(0.0f, est - fac2[j] * g_error);
+            if (lb < thresh) {
+                ref_out[nref++] = static_cast<uint32_t>(j);
+            }
+        } else {
+            const float est = -0.5f * (pre - qr_norm_ip);
+            const float ub = est + fac2[j] * g_error;
+            if (ub > thresh) {
+                ref_out[nref++] = static_cast<uint32_t>(j);
+            }
+        }
+    }
+    return nref;
+}
+
 } // namespace faiss::rabitq
 
 namespace faiss::rabitq::multibit {
