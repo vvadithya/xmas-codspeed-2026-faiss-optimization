@@ -620,9 +620,14 @@ void IndexIVF::search(
             };
             const int nt_max = omp_get_max_threads();
             const bool use_two_phase = (cur_nprobe >= 4);
+            const size_t p1_ranks = (k > 32 && cur_nprobe >= 6) ? 2 : 1;
 
-            std::vector<uint32_t> p1_counts(use_two_phase ? (nlist + 1) : 0, 0);
-            std::vector<uint32_t> p2_counts(nlist + 1, 0);
+            static thread_local std::vector<uint32_t> p1_counts;
+            static thread_local std::vector<uint32_t> p2_counts;
+            if (use_two_phase) {
+                p1_counts.assign(nlist + 1, 0);
+            }
+            p2_counts.assign(nlist + 1, 0);
             for (idx_t i = 0; i < n; ++i) {
                 const idx_t* row = idx.get() + i * cur_nprobe;
                 for (size_t ik = 0; ik < cur_nprobe; ++ik) {
@@ -633,7 +638,7 @@ void IndexIVF::search(
                                 "Invalid key=%" PRId64 " nlist=%zd\n",
                                 key,
                                 nlist);
-                        if (use_two_phase && ik == 0) {
+                        if (use_two_phase && ik < p1_ranks) {
                             p1_counts[key + 1]++;
                         } else {
                             p2_counts[key + 1]++;
@@ -650,23 +655,28 @@ void IndexIVF::search(
                 p2_counts[l + 1] += p2_counts[l];
             }
 
-            std::vector<ListQuery> p1_queries(
-                    use_two_phase ? p1_counts[nlist] : 0);
-            std::vector<ListQuery> p2_queries(p2_counts[nlist]);
-            std::vector<uint32_t> p1_write;
+            static thread_local std::vector<ListQuery> p1_queries;
+            static thread_local std::vector<ListQuery> p2_queries;
+            static thread_local std::vector<uint32_t> p1_write;
+            static thread_local std::vector<uint32_t> p2_write;
+            if (use_two_phase && p1_queries.size() < p1_counts[nlist]) {
+                p1_queries.resize(p1_counts[nlist]);
+            }
+            if (p2_queries.size() < p2_counts[nlist]) {
+                p2_queries.resize(p2_counts[nlist]);
+            }
             if (use_two_phase) {
                 p1_write.assign(
                         p1_counts.begin(), p1_counts.begin() + nlist);
             }
-            std::vector<uint32_t> p2_write(
-                    p2_counts.begin(), p2_counts.begin() + nlist);
+            p2_write.assign(p2_counts.begin(), p2_counts.begin() + nlist);
             for (idx_t i = 0; i < n; ++i) {
                 const idx_t* row = idx.get() + i * cur_nprobe;
                 const float* crow = coarse_dis.get() + i * cur_nprobe;
                 for (size_t ik = 0; ik < cur_nprobe; ++ik) {
                     idx_t key = row[ik];
                     if (key >= 0) {
-                        if (use_two_phase && ik == 0) {
+                        if (use_two_phase && ik < p1_ranks) {
                             p1_queries[p1_write[key]++] = {
                                     static_cast<uint32_t>(i), crow[ik]};
                         } else {
@@ -677,10 +687,16 @@ void IndexIVF::search(
                 }
             }
 
-            std::vector<ActiveList> p1_lists;
-            std::vector<ActiveList> p2_lists;
+            static thread_local std::vector<ActiveList> p1_lists;
+            static thread_local std::vector<ActiveList> p2_lists;
+            p1_lists.clear();
+            p2_lists.clear();
             if (use_two_phase) {
-                p1_lists.reserve(std::min<size_t>(nlist, static_cast<size_t>(n)));
+                const size_t p1_cap =
+                        std::min<size_t>(nlist, static_cast<size_t>(n) * p1_ranks);
+                if (p1_lists.capacity() < p1_cap) {
+                    p1_lists.reserve(p1_cap);
+                }
                 for (size_t l = 0; l < nlist; ++l) {
                     uint32_t m = p1_counts[l + 1] - p1_counts[l];
                     if (m > 0 && !invlists->is_empty(l, inverted_list_context)) {
@@ -690,7 +706,9 @@ void IndexIVF::search(
                     }
                 }
             }
-            p2_lists.reserve(nlist);
+            if (p2_lists.capacity() < nlist) {
+                p2_lists.reserve(nlist);
+            }
             for (size_t l = 0; l < nlist; ++l) {
                 uint32_t m = p2_counts[l + 1] - p2_counts[l];
                 if (m > 0 && !invlists->is_empty(l, inverted_list_context)) {
@@ -715,6 +733,15 @@ void IndexIVF::search(
                 std::sort(p2_lists.begin(), p2_lists.end(), by_work_desc);
             }
 
+            const uint32_t* p1_counts_ptr = p1_counts.data();
+            const uint32_t* p2_counts_ptr = p2_counts.data();
+            const ListQuery* p1_queries_ptr = p1_queries.data();
+            const ListQuery* p2_queries_ptr = p2_queries.data();
+            const ActiveList* p1_lists_ptr = p1_lists.data();
+            const size_t p1_lists_sz = p1_lists.size();
+            const ActiveList* p2_lists_ptr = p2_lists.data();
+            const size_t p2_lists_sz = p2_lists.size();
+
             size_t nlistv = 0, ndis = 0, nheap = 0;
             std::exception_ptr ex;
             std::atomic<bool> interrupt{false};
@@ -724,13 +751,16 @@ void IndexIVF::search(
             // list-major updates.
             const bool pad_heaps = (nt > 1 && k < 16);
             const size_t stride = pad_heaps ? size_t(16) : static_cast<size_t>(k);
-            std::vector<float> padded_dis;
-            std::vector<idx_t> padded_ids;
+            static thread_local std::vector<float> padded_dis;
+            static thread_local std::vector<idx_t> padded_ids;
             float* work_dis = distances;
             idx_t* work_ids = labels;
             if (pad_heaps) {
-                padded_dis.resize(static_cast<size_t>(n) * stride);
-                padded_ids.resize(static_cast<size_t>(n) * stride);
+                const size_t need = static_cast<size_t>(n) * stride;
+                if (padded_dis.size() < need) {
+                    padded_dis.resize(need);
+                    padded_ids.resize(need);
+                }
                 work_dis = padded_dis.data();
                 work_ids = padded_ids.data();
                 if (!do_heap_init) {
@@ -799,8 +829,8 @@ void IndexIVF::search(
 
                     auto process_list =
                             [&](idx_t list_no,
-                                const std::vector<uint32_t>& counts,
-                                const std::vector<ListQuery>& queries) {
+                                const uint32_t* counts,
+                                const ListQuery* queries) {
                                 const size_t list_size =
                                         invlists->list_size(list_no);
                                 const uint32_t beg = counts[list_no];
@@ -930,19 +960,19 @@ void IndexIVF::search(
                                 }
                             };
 
-                    if (use_two_phase && !p1_lists.empty()) {
+                    if (use_two_phase && p1_lists_sz > 0) {
 #pragma omp for schedule(dynamic, 1)
                         for (int64_t ai = 0;
-                             ai < static_cast<int64_t>(p1_lists.size());
+                             ai < static_cast<int64_t>(p1_lists_sz);
                              ++ai) {
                             if (interrupt.load(std::memory_order_relaxed)) {
                                 continue;
                             }
                             try {
                                 process_list(
-                                        p1_lists[ai].list_no,
-                                        p1_counts,
-                                        p1_queries);
+                                        p1_lists_ptr[ai].list_no,
+                                        p1_counts_ptr,
+                                        p1_queries_ptr);
                             } catch (...) {
                                 omp_capture_exception(
                                         ex, [&] { interrupt = true; });
@@ -952,16 +982,16 @@ void IndexIVF::search(
 
 #pragma omp for schedule(dynamic, 1)
                     for (int64_t ai = 0;
-                         ai < static_cast<int64_t>(p2_lists.size());
+                         ai < static_cast<int64_t>(p2_lists_sz);
                          ++ai) {
                         if (interrupt.load(std::memory_order_relaxed)) {
                             continue;
                         }
                         try {
                             process_list(
-                                    p2_lists[ai].list_no,
-                                    p2_counts,
-                                    p2_queries);
+                                    p2_lists_ptr[ai].list_no,
+                                    p2_counts_ptr,
+                                    p2_queries_ptr);
                         } catch (...) {
                             omp_capture_exception(
                                     ex, [&] { interrupt = true; });
