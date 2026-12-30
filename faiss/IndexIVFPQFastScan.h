@@ -95,6 +95,15 @@ struct IndexIVFPQFastScan : IndexIVFFastScan {
             float* normalizers,
             const FastScanDistancePostProcessing& context) const override;
 
+    bool supports_single_query_LUT_uint8() const override {
+        return !by_residual && metric_type == METRIC_L2 && pq.ksub == 16;
+    }
+
+    bool compute_single_query_LUT_uint8(
+            const float* xq,
+            uint8_t* lut_out,
+            float* norm_out) const override;
+
     InvertedListScanner* get_InvertedListScanner(
             bool store_pairs,
             const IDSelector* sel,

@@ -165,6 +165,24 @@ struct IndexIVFFastScan : IndexIVF {
             float* normalizers,
             const FastScanDistancePostProcessing& context) const;
 
+    /// Return true if compute_single_query_LUT_uint8() is supported without
+    /// per-list biases (2D LUT).
+    virtual bool supports_single_query_LUT_uint8() const {
+        return false;
+    }
+
+    /// Compute a single query's quantized 2D LUT directly into an L1D buffer.
+    /// Returns false if unsupported (e.g. 3D residual LUTs or non-ksub-16).
+    virtual bool compute_single_query_LUT_uint8(
+            const float* xq,
+            uint8_t* lut_out,
+            float* norm_out) const {
+        (void)xq;
+        (void)lut_out;
+        (void)norm_out;
+        return false;
+    }
+
     /** Search for k nearest neighbors
      *
      * @param n          number of query vectors

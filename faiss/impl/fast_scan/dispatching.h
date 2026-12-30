@@ -318,6 +318,74 @@ std::unique_ptr<FastScanCodeScanner> make_partial_range_scanner_impl<
 namespace {
 
 template <bool IsMax>
+struct SingleQueryDirectU16Handler {
+    size_t ntotal = 0;
+    size_t j0 = 0;
+    const int64_t* ids_ptr = nullptr;
+    int k = 0;
+    uint16_t* h_dis = nullptr;
+    int64_t* h_ids = nullptr;
+
+    void set_block_origin(size_t /*i0*/, size_t j0_in) {
+        j0 = j0_in;
+    }
+
+    template <typename Simd16>
+    void handle(size_t /*q*/, size_t b, Simd16 d0, Simd16 d1) {
+        const Simd16 thr16(h_dis[0]);
+        uint32_t mask = IsMax ? ~cmp_ge32(d0, d1, thr16)
+                              : ~cmp_le32(d0, d1, thr16);
+        if (mask == 0) {
+            return;
+        }
+        const uint64_t idx = j0 + b * 32;
+        if (idx + 32 > ntotal) {
+            if (idx >= ntotal) {
+                return;
+            }
+            const int nbit = static_cast<int>(ntotal - idx);
+            mask &= (uint32_t(1) << nbit) - 1;
+            if (mask == 0) {
+                return;
+            }
+        }
+        ALIGNED(32) uint16_t d32tab[32];
+        d0.store(d32tab);
+        d1.store(d32tab + 16);
+
+        using C = std::conditional_t<
+                IsMax,
+                CMax<uint16_t, int64_t>,
+                CMin<uint16_t, int64_t>>;
+        if (k == 1) {
+            uint16_t best_d = h_dis[0];
+            int64_t best_id = h_ids[0];
+            while (mask) {
+                const int j = std::countr_zero(mask);
+                mask &= mask - 1;
+                const uint16_t d = d32tab[j];
+                if (C::cmp(best_d, d)) {
+                    best_d = d;
+                    best_id = ids_ptr[idx + j];
+                }
+            }
+            h_dis[0] = best_d;
+            h_ids[0] = best_id;
+        } else {
+            while (mask) {
+                const int j = std::countr_zero(mask);
+                mask &= mask - 1;
+                const uint16_t d = d32tab[j];
+                if (C::cmp(h_dis[0], d)) {
+                    heap_replace_top<C>(
+                            k, h_dis, h_ids, d, ids_ptr[idx + j]);
+                }
+            }
+        }
+    }
+};
+
+template <bool IsMax>
 struct ListMajorU16Handler {
     size_t ntotal = 0;
     size_t j0 = 0;
@@ -1051,6 +1119,32 @@ void pq4_scan_1q_u16_list_impl<THE_LEVEL_TO_DISPATCH>(
         uint16_t* u16_out) {
     FlatU16OutHandler handler{nb, 0, u16_out};
     run_ptrs_list_major(1, nb, nsq, codes, &lut, 0, block_stride, handler);
+}
+
+template <>
+void pq4_scan_single_query_u16_impl<THE_LEVEL_TO_DISPATCH>(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        int k,
+        uint16_t* h_dis,
+        int64_t* h_ids) {
+    if (is_max) {
+        SingleQueryDirectU16Handler<true> handler{
+                nb, 0, ids_ptr, k, h_dis, h_ids};
+        run_ptrs_list_major(
+                1, nb, nsq, codes, &lut, pq2x4_scale, block_stride, handler);
+    } else {
+        SingleQueryDirectU16Handler<false> handler{
+                nb, 0, ids_ptr, k, h_dis, h_ids};
+        run_ptrs_list_major(
+                1, nb, nsq, codes, &lut, pq2x4_scale, block_stride, handler);
+    }
 }
 
 } // namespace faiss

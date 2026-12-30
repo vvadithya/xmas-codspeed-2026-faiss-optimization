@@ -541,4 +541,31 @@ void pq4_scan_1q_u16_list(
         size_t block_stride,
         uint16_t* u16_out);
 
+template <SIMDLevel SL>
+void pq4_scan_single_query_u16_impl(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        int k,
+        uint16_t* h_dis,
+        int64_t* h_ids);
+
+void pq4_scan_single_query_u16(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        int k,
+        uint16_t* h_dis,
+        int64_t* h_ids);
+
 } // namespace faiss

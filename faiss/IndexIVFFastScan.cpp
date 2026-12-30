@@ -615,13 +615,6 @@ void IndexIVFFastScan::search_dispatch_implem(
         const size_t dim12 = ksub * M2;
         const bool single_LUT = !lookup_table_is_3d();
         const size_t block_stride = get_block_stride();
-
-        AlignedTable<uint8_t> dis_tables;
-        AlignedTable<uint16_t> biases;
-        std::vector<float> normalizers(2 * n_sz);
-        compute_LUT_uint8(
-                n_sz, x, cq, dis_tables, biases, normalizers.data(), context);
-
         const int max_nt = omp_get_max_threads();
         const int max_qbs_batch =
                 (this->qbs2 > 0 && this->qbs2 <= 12) ? static_cast<int>(this->qbs2)
@@ -630,16 +623,13 @@ void IndexIVFFastScan::search_dispatch_implem(
                                             : CMin<uint16_t, idx_t>::neutral();
         const size_t est_code_bytes = (ntotal / 32 + nlist) * block_stride;
 
-        // Centroid-clustered lock-free query-sliced parallel list-major path
-        // for L3-resident 2D-LUT indexes with high primary-centroid sharing
-        // (zero serial CSR, zero qsync spinlocks, private L1D heaps).
-        // When queries are uniformly spread across centroids, fall through to
-        // global list-major so each inverted list is scanned once with full
-        // batch width instead of once per query chunk.
-        if (max_nt > 1 && single_LUT && biases.get() == nullptr &&
-            n_sz >= static_cast<size_t>(max_nt) * 2 &&
+        // Check primary-centroid sharing before allocating DRAM dis_tables or
+        // launching a separate compute_LUT_uint8 OpenMP region.
+        bool high_centroid_sharing = false;
+        std::vector<uint32_t> cnt;
+        if (max_nt > 1 && single_LUT && n_sz >= static_cast<size_t>(max_nt) * 2 &&
             est_code_bytes <= (32ULL << 20)) {
-            std::vector<uint32_t> cnt(nlist + 2, 0);
+            cnt.assign(nlist + 2, 0);
             for (size_t q = 0; q < n_sz; ++q) {
                 const idx_t c0 = cq.ids[q * nprobe_sz];
                 const size_t b = (c0 >= 0 && static_cast<size_t>(c0) < nlist)
@@ -653,8 +643,107 @@ void IndexIVFFastScan::search_dispatch_implem(
                     n_unique_c0++;
                 }
             }
-            const bool high_centroid_sharing =
+            high_centroid_sharing =
                     (n_unique_c0 > 0 && n_sz * 2 >= n_unique_c0 * 5);
+        }
+
+        // Lock-free fused per-query FastScan path when centroid sharing is low
+        // (or single-threaded): eliminates the DRAM dis_tables allocation,
+        // the separate compute_LUT_uint8 OpenMP region, global CSR sorting,
+        // qsync spinlocks, and local_h_pos/resolved_hits indirection.
+        if (single_LUT && supports_single_query_LUT_uint8() &&
+            (!high_centroid_sharing || max_nt == 1) &&
+            est_code_bytes <= (64ULL << 20)) {
+            size_t ndis = 0;
+            size_t nlist_visited = 0;
+            const bool use_omp_q = (max_nt > 1 && n_sz > 1);
+#pragma omp parallel num_threads(max_nt) if (use_omp_q) \
+        reduction(+ : ndis, nlist_visited)
+            {
+                static thread_local AlignedTable<uint8_t> tls_lut;
+                static thread_local std::vector<uint16_t> tls_h_dis;
+                static thread_local std::vector<idx_t> tls_h_ids;
+                tls_lut.keep_capacity = true;
+                tls_lut.resize(dim12);
+                if (tls_h_dis.size() < k_sz) {
+                    tls_h_dis.resize(k_sz);
+                    tls_h_ids.resize(k_sz);
+                }
+                uint8_t* lut_ptr = tls_lut.get();
+                uint16_t* h_dis = tls_h_dis.data();
+                idx_t* h_ids = tls_h_ids.data();
+
+#pragma omp for schedule(dynamic, 4)
+                for (int64_t q = 0; q < static_cast<int64_t>(n_sz); ++q) {
+                    const size_t qu = static_cast<size_t>(q);
+                    float norm2[2] = {1.0f, 0.0f};
+                    compute_single_query_LUT_uint8(
+                            x + qu * d, lut_ptr, norm2);
+                    std::fill_n(h_dis, k_sz, neutral_u16);
+                    std::fill_n(h_ids, k_sz, idx_t(-1));
+
+                    const idx_t* q_ids = cq.ids + qu * nprobe_sz;
+                    for (size_t r = 0; r < nprobe_sz; ++r) {
+                        const idx_t lno = q_ids[r];
+                        if (lno < 0 || static_cast<size_t>(lno) >= nlist) {
+                            continue;
+                        }
+                        const size_t ls = invlists->list_size(lno);
+                        if (ls == 0) {
+                            continue;
+                        }
+                        InvertedLists::ScopedCodes codes(invlists, lno);
+                        InvertedLists::ScopedIds ids(invlists, lno);
+                        nlist_visited++;
+                        ndis += ls;
+                        pq4_scan_single_query_u16(
+                                ls,
+                                static_cast<int>(M2),
+                                codes.get(),
+                                ids.get(),
+                                lut_ptr,
+                                context.pq2x4_scale,
+                                block_stride,
+                                is_max,
+                                static_cast<int>(k),
+                                h_dis,
+                                h_ids);
+                    }
+
+                    if (is_max) {
+                        heap_reorder<CMax<uint16_t, idx_t>>(k_sz, h_dis, h_ids);
+                    } else {
+                        heap_reorder<CMin<uint16_t, idx_t>>(k_sz, h_dis, h_ids);
+                    }
+                    const float one_a = 1.0f / norm2[0];
+                    const float b = norm2[1];
+                    float* out_d = distances + qu * k_sz;
+                    idx_t* out_i = labels + qu * k_sz;
+                    for (size_t j = 0; j < k_sz; ++j) {
+                        out_d[j] = b + static_cast<float>(h_dis[j]) * one_a;
+                        out_i[j] = h_ids[j];
+                    }
+                }
+            }
+            add_search_stats(n, nlist_visited, ndis);
+            return;
+        }
+
+        AlignedTable<uint8_t> dis_tables;
+        AlignedTable<uint16_t> biases;
+        std::vector<float> normalizers(2 * n_sz);
+        compute_LUT_uint8(
+                n_sz, x, cq, dis_tables, biases, normalizers.data(), context);
+
+        // Centroid-clustered lock-free query-sliced parallel list-major path
+        // for L3-resident 2D-LUT indexes with high primary-centroid sharing
+        // (zero serial CSR, zero qsync spinlocks, private L1D heaps).
+        // When queries are uniformly spread across centroids, fall through to
+        // global list-major so each inverted list is scanned once with full
+        // batch width instead of once per query chunk.
+        if (max_nt > 1 && single_LUT && biases.get() == nullptr &&
+            n_sz >= static_cast<size_t>(max_nt) * 2 &&
+            est_code_bytes <= (32ULL << 20)) {
             if (high_centroid_sharing) {
                 std::vector<idx_t> q_ord(n_sz);
                 for (size_t b = 0; b <= nlist; ++b) {

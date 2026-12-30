@@ -314,6 +314,40 @@ void IndexIVFPQFastScan::compute_LUT(
     }
 }
 
+bool IndexIVFPQFastScan::compute_single_query_LUT_uint8(
+        const float* xq,
+        uint8_t* lut_out,
+        float* norm_out) const {
+    if (!by_residual && metric_type == METRIC_L2 && pq.ksub == 16) {
+        static thread_local std::vector<float> lut_q;
+        static thread_local std::vector<float> mins;
+        const size_t dim12 = 16 * M;
+        if (lut_q.size() < dim12) {
+            lut_q.resize(dim12);
+        }
+        if (mins.size() < M) {
+            mins.resize(M);
+        }
+        const float* centroids_base = pq.centroids.data();
+        with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
+                [&]<SIMDLevel SL>() {
+                    rabitq::pq_compute_lut_u8_l2_16<SL>(
+                            xq,
+                            centroids_base,
+                            M,
+                            M2,
+                            pq.dsub,
+                            lut_q.data(),
+                            mins.data(),
+                            lut_out,
+                            norm_out[0],
+                            norm_out[1]);
+                });
+        return true;
+    }
+    return false;
+}
+
 void IndexIVFPQFastScan::compute_LUT_uint8(
         size_t n,
         const float* x,

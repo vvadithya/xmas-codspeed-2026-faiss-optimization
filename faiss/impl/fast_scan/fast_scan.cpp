@@ -788,4 +788,32 @@ void pq4_scan_1q_u16_list(
     });
 }
 
+void pq4_scan_single_query_u16(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        int k,
+        uint16_t* h_dis,
+        int64_t* h_ids) {
+    with_simd_level([&]<SIMDLevel SL>() {
+        pq4_scan_single_query_u16_impl<SL>(
+                nb,
+                nsq,
+                codes,
+                ids_ptr,
+                lut,
+                pq2x4_scale,
+                block_stride,
+                is_max,
+                k,
+                h_dis,
+                h_ids);
+    });
+}
+
 } // namespace faiss
