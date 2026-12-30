@@ -2701,6 +2701,434 @@ FAISS_ALWAYS_INLINE uint32_t simd_l2_4_progressive3(
     return mask;
 }
 
+// Transient per-call symmetric int8 scratch for batched L2 HNSW search.
+// Allocated on entry to hnsw_flat_search_core and freed on return (zero
+// persistent index memory). Stores ONE uint8 matrix (u8_codes) plus exact
+// per-vector Cauchy-Schwarz metadata; every surviving candidate is rescored
+// with exact FP32 L2sqr before entering the pool.
+struct SearchInt8Scratch {
+    size_t d = 0;
+    size_t stride = 0;
+    float eps_margin = 1e-4f;
+    bool use_vnni = false;
+    std::vector<float> mu;
+    std::unique_ptr<uint8_t[]> u8_codes;
+    std::unique_ptr<float[]> norm2;
+    std::unique_ptr<float[]> norm;
+    std::unique_ptr<float[]> scale_u8;
+    std::unique_ptr<float[]> err_u8;
+
+    void init(const float* xb, size_t ntotal, size_t d_in) {
+        d = d_in;
+        stride = (d + 63) & ~size_t(63);
+        eps_margin = std::min(1e-2f, 1e-4f + static_cast<float>(d) * 5e-7f);
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+        use_vnni = hnsw_cpu_has_avx512_vnni();
+#else
+        use_vnni = false;
+#endif
+        mu.assign(d, 0.0f);
+        const size_t ns_mu = std::min<size_t>(ntotal, 256);
+        if (ns_mu >= 16) {
+            for (size_t s = 0; s < ns_mu; ++s) {
+                const float* xs = xb + s * d;
+                for (size_t i = 0; i < d; ++i) {
+                    mu[i] += xs[i];
+                }
+            }
+            const float inv_ns = 1.0f / static_cast<float>(ns_mu);
+            for (size_t i = 0; i < d; ++i) {
+                mu[i] *= inv_ns;
+            }
+        }
+        const bool has_mu = (ns_mu >= 16);
+
+        u8_codes.reset(new uint8_t[ntotal * stride]);
+        norm2.reset(new float[ntotal]);
+        norm.reset(new float[ntotal]);
+        scale_u8.reset(new float[ntotal]);
+        err_u8.reset(new float[ntotal]);
+
+        const float* mu_ptr = mu.data();
+        uint8_t* codes_ptr = u8_codes.get();
+        float* n2_ptr = norm2.get();
+        float* n_ptr = norm.get();
+        float* su_ptr = scale_u8.get();
+        float* eu_ptr = err_u8.get();
+
+#pragma omp parallel for schedule(static) if (ntotal >= 512)
+        for (int64_t idx = 0; idx < static_cast<int64_t>(ntotal); ++idx) {
+            const float* x_raw = xb + static_cast<size_t>(idx) * d;
+            static thread_local std::vector<float> tls_xc;
+            if (tls_xc.size() < d) {
+                tls_xc.resize(d);
+            }
+            const float* x = x_raw;
+            if (has_mu) {
+                size_t i = 0;
+#if defined(__AVX512F__)
+                for (; i + 16 <= d; i += 16) {
+                    _mm512_storeu_ps(
+                            tls_xc.data() + i,
+                            _mm512_sub_ps(
+                                    _mm512_loadu_ps(x_raw + i),
+                                    _mm512_loadu_ps(mu_ptr + i)));
+                }
+#elif defined(__AVX2__)
+                for (; i + 8 <= d; i += 8) {
+                    _mm256_storeu_ps(
+                            tls_xc.data() + i,
+                            _mm256_sub_ps(
+                                    _mm256_loadu_ps(x_raw + i),
+                                    _mm256_loadu_ps(mu_ptr + i)));
+                }
+#endif
+                for (; i < d; ++i) {
+                    tls_xc[i] = x_raw[i] - mu_ptr[i];
+                }
+                x = tls_xc.data();
+            }
+
+            float n2 = 0.0f;
+            float max_abs = 0.0f;
+            size_t i = 0;
+#if defined(__AVX512F__)
+            {
+                const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+                __m512 vn2 = _mm512_setzero_ps();
+                __m512 vmx = _mm512_setzero_ps();
+                for (; i + 16 <= d; i += 16) {
+                    const __m512 vx = _mm512_loadu_ps(x + i);
+                    vn2 = _mm512_fmadd_ps(vx, vx, vn2);
+                    const __m512 ax = _mm512_castsi512_ps(
+                            _mm512_and_si512(_mm512_castps_si512(vx), abs_mask));
+                    vmx = _mm512_max_ps(vmx, ax);
+                }
+                n2 = _mm512_reduce_add_ps(vn2);
+                max_abs = _mm512_reduce_max_ps(vmx);
+            }
+#elif defined(__AVX2__)
+            {
+                const __m256 abs_mask = _mm256_castsi256_ps(
+                        _mm256_set1_epi32(0x7fffffff));
+                __m256 vn2 = _mm256_setzero_ps();
+                __m256 vmx = _mm256_setzero_ps();
+                for (; i + 8 <= d; i += 8) {
+                    const __m256 vx = _mm256_loadu_ps(x + i);
+                    vn2 = _mm256_fmadd_ps(vx, vx, vn2);
+                    vmx = _mm256_max_ps(vmx, _mm256_and_ps(vx, abs_mask));
+                }
+                n2 = hsum8_avx2(vn2);
+                __m128 m128 = _mm_max_ps(
+                        _mm256_castps256_ps128(vmx),
+                        _mm256_extractf128_ps(vmx, 1));
+                m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+                m128 = _mm_max_ss(m128, _mm_movehdup_ps(m128));
+                max_abs = _mm_cvtss_f32(m128);
+            }
+#endif
+            for (; i < d; ++i) {
+                const float v = x[i];
+                n2 += v * v;
+                const float av = std::abs(v);
+                if (av > max_abs) {
+                    max_abs = av;
+                }
+            }
+            n2_ptr[idx] = n2;
+            n_ptr[idx] = std::sqrt(n2);
+
+            uint8_t* u8 = codes_ptr + static_cast<size_t>(idx) * stride;
+            if (d < stride) {
+                std::memset(u8 + d, 128, stride - d);
+            }
+            if (!(max_abs > 0.0f) || !std::isfinite(max_abs)) {
+                std::memset(u8, 128, d);
+                su_ptr[idx] = 0.0f;
+                eu_ptr[idx] = std::isfinite(max_abs)
+                        ? 0.0f
+                        : std::numeric_limits<float>::infinity();
+                continue;
+            }
+
+            const float su = max_abs / 127.0f;
+            const float inv_su = 127.0f / max_abs;
+            float eu2 = 0.0f;
+            i = 0;
+#if defined(__AVX512F__)
+            {
+                const __m512 v_inv = _mm512_set1_ps(inv_su);
+                const __m512 v_su = _mm512_set1_ps(su);
+                const __m512 v_lo = _mm512_set1_ps(-127.0f);
+                const __m512 v_hi = _mm512_set1_ps(127.0f);
+                const __m512i v_128 = _mm512_set1_epi32(128);
+                __m512 v_eu2 = _mm512_setzero_ps();
+                for (; i + 16 <= d; i += 16) {
+                    const __m512 vx = _mm512_loadu_ps(x + i);
+                    const __m512 sc = _mm512_min_ps(
+                            _mm512_max_ps(_mm512_mul_ps(vx, v_inv), v_lo), v_hi);
+                    const __m512i qi = _mm512_cvtps_epi32(sc);
+                    const __m512 fq = _mm512_cvtepi32_ps(qi);
+                    const __m512 diff = _mm512_fnmadd_ps(v_su, fq, vx);
+                    v_eu2 = _mm512_fmadd_ps(diff, diff, v_eu2);
+                    const __m128i b_u8 =
+                            _mm512_cvtusepi32_epi8(_mm512_add_epi32(qi, v_128));
+                    _mm_storeu_si128(
+                            reinterpret_cast<__m128i*>(u8 + i), b_u8);
+                }
+                eu2 = _mm512_reduce_add_ps(v_eu2);
+            }
+#elif defined(__AVX2__)
+            {
+                const __m256 v_inv = _mm256_set1_ps(inv_su);
+                const __m256 v_su = _mm256_set1_ps(su);
+                const __m256 v_lo = _mm256_set1_ps(-127.0f);
+                const __m256 v_hi = _mm256_set1_ps(127.0f);
+                const __m256i v_128 = _mm256_set1_epi32(128);
+                __m256 v_eu2 = _mm256_setzero_ps();
+                for (; i + 8 <= d; i += 8) {
+                    const __m256 vx = _mm256_loadu_ps(x + i);
+                    const __m256 sc = _mm256_min_ps(
+                            _mm256_max_ps(_mm256_mul_ps(vx, v_inv), v_lo), v_hi);
+                    const __m256i qi = _mm256_cvtps_epi32(sc);
+                    const __m256 fq = _mm256_cvtepi32_ps(qi);
+                    const __m256 diff = _mm256_fnmadd_ps(v_su, fq, vx);
+                    v_eu2 = _mm256_fmadd_ps(diff, diff, v_eu2);
+                    const __m256i qu = _mm256_add_epi32(qi, v_128);
+                    const __m128i lo = _mm256_castsi256_si128(qu);
+                    const __m128i hi = _mm256_extracti128_si256(qu, 1);
+                    const __m128i p16 = _mm_packus_epi32(lo, hi);
+                    const __m128i p8 = _mm_packus_epi16(p16, p16);
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(u8 + i), p8);
+                }
+                eu2 = hsum8_avx2(v_eu2);
+            }
+#endif
+            for (; i < d; ++i) {
+                int q = static_cast<int>(std::lrintf(x[i] * inv_su));
+                q = std::max(-127, std::min(127, q));
+                u8[i] = static_cast<uint8_t>(q + 128);
+                const float diff = x[i] - su * static_cast<float>(q);
+                eu2 += diff * diff;
+            }
+            su_ptr[idx] = su;
+            eu_ptr[idx] = std::sqrt(eu2);
+        }
+    }
+
+    void quantize_query(
+            const float* __restrict q_raw,
+            float* __restrict xc_buf,
+            int8_t* __restrict q_i8,
+            float& q_norm2,
+            float& q_scale,
+            float& q_err,
+            float& q_wnorm,
+            int32_t& q_sum) const {
+        const float* mu_ptr = mu.data();
+        float n2 = 0.0f;
+        float max_abs = 0.0f;
+        size_t i = 0;
+#if defined(__AVX512F__)
+        {
+            const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+            __m512 vn2 = _mm512_setzero_ps();
+            __m512 vmx = _mm512_setzero_ps();
+            for (; i + 16 <= d; i += 16) {
+                const __m512 vx = _mm512_sub_ps(
+                        _mm512_loadu_ps(q_raw + i),
+                        _mm512_loadu_ps(mu_ptr + i));
+                _mm512_storeu_ps(xc_buf + i, vx);
+                vn2 = _mm512_fmadd_ps(vx, vx, vn2);
+                const __m512 ax = _mm512_castsi512_ps(
+                        _mm512_and_si512(_mm512_castps_si512(vx), abs_mask));
+                vmx = _mm512_max_ps(vmx, ax);
+            }
+            n2 = _mm512_reduce_add_ps(vn2);
+            max_abs = _mm512_reduce_max_ps(vmx);
+        }
+#elif defined(__AVX2__)
+        {
+            const __m256 abs_mask = _mm256_castsi256_ps(
+                    _mm256_set1_epi32(0x7fffffff));
+            __m256 vn2 = _mm256_setzero_ps();
+            __m256 vmx = _mm256_setzero_ps();
+            for (; i + 8 <= d; i += 8) {
+                const __m256 vx = _mm256_sub_ps(
+                        _mm256_loadu_ps(q_raw + i),
+                        _mm256_loadu_ps(mu_ptr + i));
+                _mm256_storeu_ps(xc_buf + i, vx);
+                vn2 = _mm256_fmadd_ps(vx, vx, vn2);
+                vmx = _mm256_max_ps(vmx, _mm256_and_ps(vx, abs_mask));
+            }
+            n2 = hsum8_avx2(vn2);
+            __m128 m128 = _mm_max_ps(
+                    _mm256_castps256_ps128(vmx),
+                    _mm256_extractf128_ps(vmx, 1));
+            m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+            m128 = _mm_max_ss(m128, _mm_movehdup_ps(m128));
+            max_abs = _mm_cvtss_f32(m128);
+        }
+#endif
+        for (; i < d; ++i) {
+            const float v = q_raw[i] - mu_ptr[i];
+            xc_buf[i] = v;
+            n2 += v * v;
+            const float av = std::abs(v);
+            if (av > max_abs) {
+                max_abs = av;
+            }
+        }
+        q_norm2 = n2;
+        if (d < stride) {
+            std::memset(q_i8 + d, 0, stride - d);
+        }
+        if (!(max_abs > 0.0f) || !std::isfinite(max_abs)) {
+            std::memset(q_i8, 0, d);
+            q_scale = 0.0f;
+            q_err = std::isfinite(max_abs)
+                    ? 0.0f
+                    : std::numeric_limits<float>::infinity();
+            q_wnorm = 0.0f;
+            q_sum = 0;
+            return;
+        }
+        const float qmax_f = use_vnni ? 127.0f : 63.0f;
+        const int qmax_i = use_vnni ? 127 : 63;
+        const float si = max_abs / qmax_f;
+        const float inv_si = qmax_f / max_abs;
+        float ei2 = 0.0f, wn2 = 0.0f;
+        int32_t sw = 0;
+        size_t j = 0;
+#if defined(__AVX512F__)
+        {
+            const __m512 v_inv = _mm512_set1_ps(inv_si);
+            const __m512 v_si = _mm512_set1_ps(si);
+            const __m512 v_lo = _mm512_set1_ps(-qmax_f);
+            const __m512 v_hi = _mm512_set1_ps(qmax_f);
+            __m512 v_ei2 = _mm512_setzero_ps();
+            __m512 v_wn2 = _mm512_setzero_ps();
+            __m512i v_sw = _mm512_setzero_si512();
+            for (; j + 16 <= d; j += 16) {
+                const __m512 vx = _mm512_loadu_ps(xc_buf + j);
+                const __m512 sc = _mm512_min_ps(
+                        _mm512_max_ps(_mm512_mul_ps(vx, v_inv), v_lo), v_hi);
+                const __m512i qi = _mm512_cvtps_epi32(sc);
+                const __m512 fq = _mm512_cvtepi32_ps(qi);
+                const __m512 diff = _mm512_fnmadd_ps(v_si, fq, vx);
+                v_ei2 = _mm512_fmadd_ps(diff, diff, v_ei2);
+                v_wn2 = _mm512_fmadd_ps(fq, fq, v_wn2);
+                v_sw = _mm512_add_epi32(v_sw, qi);
+                _mm_storeu_si128(
+                        reinterpret_cast<__m128i*>(q_i8 + j),
+                        _mm512_cvtsepi32_epi8(qi));
+            }
+            ei2 = _mm512_reduce_add_ps(v_ei2);
+            wn2 = _mm512_reduce_add_ps(v_wn2);
+            sw = _mm512_reduce_add_epi32(v_sw);
+        }
+#elif defined(__AVX2__)
+        {
+            const __m256 v_inv = _mm256_set1_ps(inv_si);
+            const __m256 v_si = _mm256_set1_ps(si);
+            const __m256 v_lo = _mm256_set1_ps(-qmax_f);
+            const __m256 v_hi = _mm256_set1_ps(qmax_f);
+            __m256 v_ei2 = _mm256_setzero_ps();
+            __m256 v_wn2 = _mm256_setzero_ps();
+            __m256i v_sw = _mm256_setzero_si256();
+            for (; j + 8 <= d; j += 8) {
+                const __m256 vx = _mm256_loadu_ps(xc_buf + j);
+                const __m256 sc = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_mul_ps(vx, v_inv), v_lo), v_hi);
+                const __m256i qi = _mm256_cvtps_epi32(sc);
+                const __m256 fq = _mm256_cvtepi32_ps(qi);
+                const __m256 diff = _mm256_fnmadd_ps(v_si, fq, vx);
+                v_ei2 = _mm256_fmadd_ps(diff, diff, v_ei2);
+                v_wn2 = _mm256_fmadd_ps(fq, fq, v_wn2);
+                v_sw = _mm256_add_epi32(v_sw, qi);
+                const __m128i lo = _mm256_castsi256_si128(qi);
+                const __m128i hi = _mm256_extracti128_si256(qi, 1);
+                const __m128i p16 = _mm_packs_epi32(lo, hi);
+                const __m128i p8 = _mm_packs_epi16(p16, p16);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(q_i8 + j), p8);
+            }
+            ei2 = hsum8_avx2(v_ei2);
+            wn2 = hsum8_avx2(v_wn2);
+            sw = hsum8_epi32_avx2(v_sw);
+        }
+#endif
+        for (; j < d; ++j) {
+            int q = static_cast<int>(std::lrintf(xc_buf[j] * inv_si));
+            q = std::max(-qmax_i, std::min(qmax_i, q));
+            q_i8[j] = static_cast<int8_t>(q);
+            sw += q;
+            const float fq = static_cast<float>(q);
+            wn2 += fq * fq;
+            const float diff = xc_buf[j] - si * fq;
+            ei2 += diff * diff;
+        }
+        q_scale = si;
+        q_err = std::sqrt(ei2);
+        q_wnorm = si * std::sqrt(wn2);
+        q_sum = sw;
+    }
+
+    FAISS_ALWAYS_INLINE void dot4_u8i8(
+            const int8_t* q_i8,
+            storage_idx_t v0,
+            storage_idx_t v1,
+            storage_idx_t v2,
+            storage_idx_t v3,
+            int32_t out[4]) const {
+        const uint8_t* y0 = u8_codes.get() + static_cast<size_t>(v0) * stride;
+        const uint8_t* y1 = u8_codes.get() + static_cast<size_t>(v1) * stride;
+        const uint8_t* y2 = u8_codes.get() + static_cast<size_t>(v2) * stride;
+        const uint8_t* y3 = u8_codes.get() + static_cast<size_t>(v3) * stride;
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+        if (use_vnni) {
+            simd_dot_u8_i8_4_vnni(q_i8, y0, y1, y2, y3, d, out);
+            return;
+        }
+#endif
+        simd_dot_u8_i8_4_fallback(q_i8, y0, y1, y2, y3, d, out);
+    }
+
+    FAISS_ALWAYS_INLINE int32_t
+    dot1_u8i8(const int8_t* q_i8, storage_idx_t v0) const {
+        const uint8_t* y0 = u8_codes.get() + static_cast<size_t>(v0) * stride;
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+        if (use_vnni) {
+            return simd_dot_u8_i8_1_vnni(q_i8, y0, d);
+        }
+#endif
+        return simd_dot_u8_i8_1_fallback(q_i8, y0, d);
+    }
+
+    FAISS_ALWAYS_INLINE float lower_bound(
+            float q_norm2,
+            float q_scale,
+            float q_err,
+            float q_wnorm,
+            int32_t q_sum,
+            storage_idx_t vid,
+            int32_t raw_dot) const {
+        const float nsum = q_norm2 + norm2[vid];
+        if (nsum < 1e-30f || !std::isfinite(nsum)) {
+            return -std::numeric_limits<float>::infinity();
+        }
+        const float dot_hat = q_scale * scale_u8[vid] *
+                static_cast<float>(raw_dot - 128 * q_sum);
+        const float margin =
+                2.0f * (q_err * norm[vid] + q_wnorm * err_u8[vid]) +
+                eps_margin * nsum;
+        const float lb = nsum - 2.0f * dot_hat - margin;
+        return std::isfinite(lb) ? lb : -std::numeric_limits<float>::infinity();
+    }
+};
+
 template <SIMDLevel SL, bool IsL2>
 void hnsw_flat_search_core(
         const HNSW& hnsw,
@@ -2722,7 +3150,19 @@ void hnsw_flat_search_core(
     const size_t nwords = (ntotal + 63) >> 6;
 
     // 3-stage exact monotonic L2 early-exit boundaries (multiples of 32 floats)
-    const bool use_prog3 = IsL2 && d >= 192;
+    const bool use_search_i8 = IsL2 && d >= 64 && n >= 128 &&
+            static_cast<uint64_t>(n) * static_cast<uint64_t>(ef) >=
+                    4 * ntotal &&
+            ntotal * d <= (64ULL << 20);
+    SearchInt8Scratch si8;
+    if (use_search_i8) {
+        si8.init(xb, ntotal, d);
+    }
+    const uint8_t* __restrict si8_codes =
+            use_search_i8 ? si8.u8_codes.get() : nullptr;
+    const size_t si8_stride = use_search_i8 ? si8.stride : 0;
+
+    const bool use_prog3 = IsL2 && !use_search_i8 && d >= 192;
     const size_t d1 = use_prog3 ? ((d / 3) & ~size_t(31)) : d;
     const size_t d2 = use_prog3 ? (((2 * d) / 3) & ~size_t(31)) : d;
     const size_t pref_bytes = use_prog3 ? (d1 * sizeof(float)) : size_t(512);
@@ -2748,6 +3188,12 @@ void hnsw_flat_search_core(
         SearchCandidatePool<IsL2> pool;
         SearchVisitedBitset vt;
         std::vector<storage_idx_t> unvis;
+        std::vector<int8_t> q_i8;
+        float q_norm2 = 0.0f;
+        float q_scale = 0.0f;
+        float q_err = 0.0f;
+        float q_wnorm = 0.0f;
+        int32_t q_sum = 0;
         const storage_idx_t* nb_ptr = nullptr;
         int n_unvis = 0;
         int u_pos = 0;
@@ -2760,11 +3206,47 @@ void hnsw_flat_search_core(
 
     struct ThreadScratch {
         QuerySlot slots[Q];
+        std::vector<float> q_xc;
     };
 
     std::vector<storage_idx_t> p1_nearest;
     std::vector<float> p1_dnearest;
     std::vector<idx_t> q_order;
+    std::vector<int8_t> all_q_i8;
+    std::vector<float> all_q_norm2, all_q_scale, all_q_err, all_q_wnorm;
+    std::vector<int32_t> all_q_sum;
+    if (use_search_i8) {
+        all_q_i8.resize(static_cast<size_t>(n) * si8_stride);
+        all_q_norm2.resize(static_cast<size_t>(n));
+        all_q_scale.resize(static_cast<size_t>(n));
+        all_q_err.resize(static_cast<size_t>(n));
+        all_q_wnorm.resize(static_cast<size_t>(n));
+        all_q_sum.resize(static_cast<size_t>(n));
+        int8_t* aq_i8 = all_q_i8.data();
+        float* aq_n2 = all_q_norm2.data();
+        float* aq_sc = all_q_scale.data();
+        float* aq_er = all_q_err.data();
+        float* aq_wn = all_q_wnorm.data();
+        int32_t* aq_sm = all_q_sum.data();
+#pragma omp parallel for schedule(static) if (n >= 64)
+        for (int64_t qi = 0; qi < n; ++qi) {
+            static thread_local std::vector<float> tls_qxc;
+            if (tls_qxc.size() < d) {
+                tls_qxc.resize(d);
+            }
+            si8.quantize_query(
+                    x + static_cast<size_t>(qi) * d,
+                    tls_qxc.data(),
+                    aq_i8 + static_cast<size_t>(qi) * si8_stride,
+                    aq_n2[qi],
+                    aq_sc[qi],
+                    aq_er[qi],
+                    aq_wn[qi],
+                    aq_sm[qi]);
+        }
+    }
+    const int8_t* __restrict all_q_i8_ptr =
+            use_search_i8 ? all_q_i8.data() : nullptr;
 
     for (idx_t i0 = 0; i0 < n; i0 += check_period) {
         const idx_t i1 = std::min(i0 + check_period, n);
@@ -2791,12 +3273,21 @@ void hnsw_flat_search_core(
 
             size_t loc_n1 = 0, loc_n2 = 0, loc_ndis = 0, loc_nhops = 0;
 
-            auto upper_descent = [&](const float* q_ptr,
+            auto upper_descent = [&](idx_t qidx,
+                                     const float* q_ptr,
                                      storage_idx_t& nearest,
                                      float& d_nearest) {
                 nearest = hnsw.entry_point;
                 d_nearest = search_dist_1<SL, IsL2>(
                         q_ptr, xb + static_cast<size_t>(nearest) * d, d);
+                const int8_t* qi8 = use_search_i8
+                        ? (all_q_i8_ptr + static_cast<size_t>(qidx) * si8_stride)
+                        : nullptr;
+                const float qn2 = use_search_i8 ? all_q_norm2[qidx] : 0.0f;
+                const float qsc = use_search_i8 ? all_q_scale[qidx] : 0.0f;
+                const float qer = use_search_i8 ? all_q_err[qidx] : 0.0f;
+                const float qwn = use_search_i8 ? all_q_wnorm[qidx] : 0.0f;
+                const int32_t qsm = use_search_i8 ? all_q_sum[qidx] : 0;
                 for (int level = hnsw.max_level; level >= 1; --level) {
                     for (;;) {
                         storage_idx_t prev_nearest = nearest;
@@ -2814,6 +3305,44 @@ void hnsw_flat_search_core(
                             ++ndis_lvl;
                             buf[nb_cnt++] = v;
                             if (nb_cnt == 4) {
+                                if constexpr (IsL2) {
+                                    if (use_search_i8) {
+                                        int32_t dots[4];
+                                        si8.dot4_u8i8(
+                                                qi8,
+                                                buf[0],
+                                                buf[1],
+                                                buf[2],
+                                                buf[3],
+                                                dots);
+                                        for (int u = 0; u < 4; ++u) {
+                                            const float lb = si8.lower_bound(
+                                                    qn2,
+                                                    qsc,
+                                                    qer,
+                                                    qwn,
+                                                    qsm,
+                                                    buf[u],
+                                                    dots[u]);
+                                            if (!(lb >= d_nearest)) {
+                                                const float dis = simd_l2_1(
+                                                        q_ptr,
+                                                        xb +
+                                                                static_cast<
+                                                                        size_t>(
+                                                                        buf[u]) *
+                                                                        d,
+                                                        d);
+                                                if (dis < d_nearest) {
+                                                    nearest = buf[u];
+                                                    d_nearest = dis;
+                                                }
+                                            }
+                                        }
+                                        nb_cnt = 0;
+                                        continue;
+                                    }
+                                }
                                 float ds[4];
                                 search_dist_4<IsL2>(
                                         q_ptr,
@@ -2837,6 +3366,23 @@ void hnsw_flat_search_core(
                             }
                         }
                         for (int u = 0; u < nb_cnt; ++u) {
+                            if constexpr (IsL2) {
+                                if (use_search_i8) {
+                                    const int32_t dot =
+                                            si8.dot1_u8i8(qi8, buf[u]);
+                                    const float lb = si8.lower_bound(
+                                            qn2,
+                                            qsc,
+                                            qer,
+                                            qwn,
+                                            qsm,
+                                            buf[u],
+                                            dot);
+                                    if (lb >= d_nearest) {
+                                        continue;
+                                    }
+                                }
+                            }
                             float dis = search_dist_1<SL, IsL2>(
                                     q_ptr,
                                     xb + static_cast<size_t>(buf[u]) * d,
@@ -2864,6 +3410,7 @@ void hnsw_flat_search_core(
                     storage_idx_t near_id = 0;
                     float near_d = 0.0f;
                     upper_descent(
+                            i0 + qi,
                             x + static_cast<size_t>(i0 + qi) * d,
                             near_id,
                             near_d);
@@ -2965,6 +3512,13 @@ void hnsw_flat_search_core(
                             : (pos0 + s);
                     slot.qidx = i0 + local_qi;
                     slot.q = x + static_cast<size_t>(slot.qidx) * d;
+                    if (use_search_i8) {
+                        slot.q_norm2 = all_q_norm2[slot.qidx];
+                        slot.q_scale = all_q_scale[slot.qidx];
+                        slot.q_err = all_q_err[slot.qidx];
+                        slot.q_wnorm = all_q_wnorm[slot.qidx];
+                        slot.q_sum = all_q_sum[slot.qidx];
+                    }
                     slot.pool.reset(ef);
                     slot.vt.clear(nwords);
                     slot.n_unvis = 0;
@@ -2980,7 +3534,7 @@ void hnsw_flat_search_core(
                         nearest = p1_nearest[static_cast<size_t>(local_qi)];
                         d_nearest = p1_dnearest[static_cast<size_t>(local_qi)];
                     } else {
-                        upper_descent(slot.q, nearest, d_nearest);
+                        upper_descent(slot.qidx, slot.q, nearest, d_nearest);
                     }
 
                     slot.pool.push(nearest, d_nearest);
@@ -3031,12 +3585,28 @@ void hnsw_flat_search_core(
                                         ? pref_bytes
                                         : full_pref_bytes;
                                 const int npref = std::min(4, nu);
-                                for (int p = 0; p < npref; ++p) {
-                                    search_prefetch_vec(
-                                            xb + static_cast<size_t>(unvis[p]) *
-                                                            d,
-                                            d,
-                                            slot_pref_bytes);
+                                if (use_search_i8) {
+                                    for (int p = 0; p < npref; ++p) {
+                                        const char* cp = reinterpret_cast<
+                                                const char*>(
+                                                si8_codes +
+                                                static_cast<size_t>(unvis[p]) *
+                                                        si8_stride);
+                                        for (size_t off = 0; off < si8_stride;
+                                             off += 64) {
+                                            prefetch_L1(cp + off);
+                                        }
+                                    }
+                                } else {
+                                    for (int p = 0; p < npref; ++p) {
+                                        search_prefetch_vec(
+                                                xb +
+                                                        static_cast<size_t>(
+                                                                unvis[p]) *
+                                                                d,
+                                                d,
+                                                slot_pref_bytes);
+                                    }
                                 }
                                 slot.state = SlotState::EVAL_BATCH;
                             }
@@ -3057,16 +3627,137 @@ void hnsw_flat_search_core(
 
                             if (u + 4 < total) {
                                 const int p_end = std::min(u + 8, total);
-                                for (int p = u + 4; p < p_end; ++p) {
-                                    search_prefetch_vec(
-                                            xb + static_cast<size_t>(ids[p]) *
-                                                            d,
-                                            d,
-                                            slot_pref_bytes);
+                                if (use_search_i8) {
+                                    for (int p = u + 4; p < p_end; ++p) {
+                                        const char* cp = reinterpret_cast<
+                                                const char*>(
+                                                si8_codes +
+                                                static_cast<size_t>(ids[p]) *
+                                                        si8_stride);
+                                        for (size_t off = 0; off < si8_stride;
+                                             off += 64) {
+                                            prefetch_L1(cp + off);
+                                        }
+                                    }
+                                } else {
+                                    for (int p = u + 4; p < p_end; ++p) {
+                                        search_prefetch_vec(
+                                                xb +
+                                                        static_cast<size_t>(
+                                                                ids[p]) *
+                                                                d,
+                                                d,
+                                                slot_pref_bytes);
+                                    }
                                 }
                             }
 
                             if constexpr (IsL2) {
+                                if (use_search_i8 && slot.pool.sz == ef) {
+                                    const float thr =
+                                            slot.pool.entries[ef - 1].dis;
+                                    const int8_t* qi8 = all_q_i8_ptr +
+                                            static_cast<size_t>(slot.qidx) *
+                                                    si8_stride;
+                                    if (cnt == 4) {
+                                        int32_t dots[4];
+                                        si8.dot4_u8i8(
+                                                qi8,
+                                                ids[u],
+                                                ids[u + 1],
+                                                ids[u + 2],
+                                                ids[u + 3],
+                                                dots);
+                                        storage_idx_t pass[4];
+                                        int np = 0;
+                                        for (int j = 0; j < 4; ++j) {
+                                            const float lb = si8.lower_bound(
+                                                    slot.q_norm2,
+                                                    slot.q_scale,
+                                                    slot.q_err,
+                                                    slot.q_wnorm,
+                                                    slot.q_sum,
+                                                    ids[u + j],
+                                                    dots[j]);
+                                            if (!(lb >= thr)) {
+                                                pass[np++] = ids[u + j];
+                                            }
+                                        }
+                                        if (np == 4) {
+                                            float ds[4];
+                                            simd_l2_4(
+                                                    slot.q,
+                                                    xb +
+                                                            static_cast<size_t>(
+                                                                    pass[0]) *
+                                                                    d,
+                                                    xb +
+                                                            static_cast<size_t>(
+                                                                    pass[1]) *
+                                                                    d,
+                                                    xb +
+                                                            static_cast<size_t>(
+                                                                    pass[2]) *
+                                                                    d,
+                                                    xb +
+                                                            static_cast<size_t>(
+                                                                    pass[3]) *
+                                                                    d,
+                                                    d,
+                                                    ds[0],
+                                                    ds[1],
+                                                    ds[2],
+                                                    ds[3]);
+                                            for (int j = 0; j < 4; ++j) {
+                                                slot.pool.push(pass[j], ds[j]);
+                                            }
+                                        } else {
+                                            for (int j = 0; j < np; ++j) {
+                                                const float dis = simd_l2_1(
+                                                        slot.q,
+                                                        xb +
+                                                                static_cast<
+                                                                        size_t>(
+                                                                        pass[j]) *
+                                                                        d,
+                                                        d);
+                                                slot.pool.push(pass[j], dis);
+                                            }
+                                        }
+                                    } else {
+                                        for (int j = 0; j < cnt; ++j) {
+                                            const storage_idx_t vid =
+                                                    ids[u + j];
+                                            const int32_t dot =
+                                                    si8.dot1_u8i8(qi8, vid);
+                                            const float lb = si8.lower_bound(
+                                                    slot.q_norm2,
+                                                    slot.q_scale,
+                                                    slot.q_err,
+                                                    slot.q_wnorm,
+                                                    slot.q_sum,
+                                                    vid,
+                                                    dot);
+                                            if (!(lb >= thr)) {
+                                                const float dis = simd_l2_1(
+                                                        slot.q,
+                                                        xb +
+                                                                static_cast<
+                                                                        size_t>(
+                                                                        vid) *
+                                                                        d,
+                                                        d);
+                                                slot.pool.push(vid, dis);
+                                            }
+                                        }
+                                    }
+                                    loc_ndis += static_cast<size_t>(cnt);
+                                    slot.u_pos = u + cnt;
+                                    if (slot.u_pos >= total) {
+                                        finish_hop(slot, active);
+                                    }
+                                    continue;
+                                }
                                 const bool can_prog = slot_use_prog;
                                 const float prune_thr = can_prog
                                         ? slot.pool.entries[ef - 1].dis *
