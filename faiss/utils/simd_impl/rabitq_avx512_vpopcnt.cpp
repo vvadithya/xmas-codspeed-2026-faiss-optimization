@@ -32,8 +32,10 @@
 
 #include <faiss/utils/popcount.h>
 #include <faiss/utils/rabitq_simd.h>
+#include <faiss/utils/simd_impl/x86_isa_caps.h>
 #include <immintrin.h>
 #include <cstdint>
+#include <cstring>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -922,6 +924,121 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
         float cb,
         float* out);
 
+namespace {
+
+#if (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx512vbmi,avx512bw,avx512vl,avx512f"))) void
+compute_ip_3exbit_batch_4_vbmi(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float* out) {
+    alignas(64) static constexpr uint8_t kIdx64[64] = {
+            0, 1, 0, 1, 0, 1, 1, 2, 1, 2, 1, 2, 2, 3, 2, 3,
+            3, 4, 3, 4, 3, 4, 4, 5, 4, 5, 4, 5, 5, 6, 5, 6,
+            6, 7, 6, 7, 6, 7, 7, 8, 7, 8, 7, 8, 8, 9, 8, 9,
+            9, 10, 9, 10, 9, 10, 10, 11, 10, 11, 10, 11, 11, 12, 11, 12};
+    alignas(64) static constexpr uint16_t kShifts32[32] = {
+            0, 3, 6, 1, 4, 7, 2, 5, 0, 3, 6, 1, 4, 7, 2, 5,
+            0, 3, 6, 1, 4, 7, 2, 5, 0, 3, 6, 1, 4, 7, 2, 5};
+    const __m512i idx64 =
+            _mm512_load_si512(reinterpret_cast<const __m512i*>(kIdx64));
+    const __m512i shifts32 =
+            _mm512_load_si512(reinterpret_cast<const __m512i*>(kShifts32));
+    const __m512i mask7 = _mm512_set1_epi16(7);
+    const __m512i eight = _mm512_set1_epi16(8);
+
+    const uint8_t* sptrs_loc[4] = {
+            sign_ptrs[0], sign_ptrs[1], sign_ptrs[2], sign_ptrs[3]};
+    const uint8_t* eptrs_loc[4] = {
+            ex_ptrs[0], ex_ptrs[1], ex_ptrs[2], ex_ptrs[3]};
+
+    __m512 q_sum_v = _mm512_setzero_ps();
+    __m512 accs[4] = {
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps(),
+            _mm512_setzero_ps()};
+
+    size_t i = 0;
+    for (; i + 32 <= d; i += 32) {
+        const __m512 rq_lo = _mm512_loadu_ps(rotated_q + i);
+        const __m512 rq_hi = _mm512_loadu_ps(rotated_q + i + 16);
+        q_sum_v = _mm512_add_ps(q_sum_v, _mm512_add_ps(rq_lo, rq_hi));
+        const size_t boff = i >> 3;
+        const size_t eoff = boff * 3;
+        const bool safe16 = (i + 32 < d);
+        for (int u = 0; u < 4; ++u) {
+            const uint8_t* ep = eptrs_loc[u] + eoff;
+            __m128i load12;
+            if (safe16) {
+                load12 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ep));
+            } else {
+                alignas(16) uint8_t tmp[16] = {};
+                std::memcpy(tmp, ep, 12);
+                load12 = _mm_load_si128(reinterpret_cast<const __m128i*>(tmp));
+            }
+            const __m512i raw = _mm512_castsi128_si512(load12);
+            const __m512i ex16 = _mm512_and_si512(
+                    _mm512_srlv_epi16(
+                            _mm512_permutexvar_epi8(idx64, raw), shifts32),
+                    mask7);
+            uint32_t sb32;
+            std::memcpy(&sb32, sptrs_loc[u] + boff, sizeof(sb32));
+            const __m512i code16 = _mm512_or_si512(
+                    ex16,
+                    _mm512_maskz_mov_epi16(static_cast<__mmask32>(sb32), eight));
+            const __m512 f_lo = _mm512_cvtepi32_ps(
+                    _mm512_cvtepu16_epi32(_mm512_castsi512_si256(code16)));
+            const __m512 f_hi = _mm512_cvtepi32_ps(
+                    _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(code16, 1)));
+            accs[u] = _mm512_fmadd_ps(rq_lo, f_lo, accs[u]);
+            accs[u] = _mm512_fmadd_ps(rq_hi, f_hi, accs[u]);
+        }
+    }
+
+    float q_sum = _mm512_reduce_add_ps(q_sum_v);
+    float res[4] = {
+            _mm512_reduce_add_ps(accs[0]),
+            _mm512_reduce_add_ps(accs[1]),
+            _mm512_reduce_add_ps(accs[2]),
+            _mm512_reduce_add_ps(accs[3])};
+
+    if (i < d) {
+        const size_t ex_bytes = ((d + 7) >> 3) * 3;
+        for (size_t j = i; j < d; ++j) {
+            q_sum += rotated_q[j];
+        }
+        for (int u = 0; u < 4; ++u) {
+            const uint8_t* sp = sptrs_loc[u];
+            const uint8_t* ep = eptrs_loc[u];
+            for (size_t j = i; j < d; ++j) {
+                const uint32_t sign = (sp[j >> 3] >> (j & 7)) & 1u;
+                const size_t bit_pos = (j & 7) * 3;
+                const size_t bi = (j >> 3) * 3 + (bit_pos >> 3);
+                uint32_t w = ep[bi];
+                if (bi + 1 < ex_bytes) {
+                    w |= uint32_t(ep[bi + 1]) << 8;
+                }
+                const uint32_t code = ((w >> (bit_pos & 7)) & 7u) | (sign << 3);
+                res[u] += rotated_q[j] * static_cast<float>(code);
+            }
+        }
+    }
+
+    const float bias = cb * q_sum;
+    out[0] = res[0] + bias;
+    out[1] = res[1] + bias;
+    out[2] = res[2] + bias;
+    out[3] = res[3] + bias;
+}
+#endif
+
+} // namespace
+
 template <>
 void compute_ip_3exbit_batch_4<SIMDLevel::AVX512_VPOPCNT>(
         const uint8_t* const* sign_ptrs,
@@ -930,6 +1047,14 @@ void compute_ip_3exbit_batch_4<SIMDLevel::AVX512_VPOPCNT>(
         size_t d,
         float cb,
         float* out) {
+#if (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+    if (d >= 32 && x86_isa_caps::has_avx512_vbmi()) {
+        compute_ip_3exbit_batch_4_vbmi(
+                sign_ptrs, ex_ptrs, rotated_q, d, cb, out);
+        return;
+    }
+#endif
     compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
             sign_ptrs, ex_ptrs, rotated_q, d, cb, out);
 }

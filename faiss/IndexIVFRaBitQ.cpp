@@ -27,6 +27,7 @@
 #include <faiss/impl/ResultHandler.h>
 #include <faiss/impl/expanded_scanners.h>
 #include <faiss/impl/simd_dispatch.h>
+#include <faiss/invlists/InvertedLists.h>
 #include <faiss/utils/Heap.h>
 #include <faiss/utils/distances.h>
 #include <faiss/utils/rabitq_simd.h>
@@ -353,15 +354,15 @@ void IndexIVFRaBitQ::search_preassigned(
             x86_isa_caps::has_avx512_vnni() && d_sz >= 32 && (d_sz % 32) == 0;
     const float s2_err_scale = 7.5f * std::sqrt(static_cast<float>(d_sz));
 
+    const size_t n_sz = static_cast<size_t>(n);
     const bool use_list_major =
             (n >= 16 && cur_nprobe >= 3 && d_sz >= 32 && d_sz <= 4096 &&
              (d_sz % 8) == 0 &&
-             static_cast<size_t>(n) * cur_nprobe >= 2 * nlist &&
+             n_sz * cur_nprobe >= 2 * nlist &&
              (SIMDConfig::level == SIMDLevel::AVX2 ||
               SIMDConfig::level == SIMDLevel::AVX512));
 
     if (use_list_major) {
-        const size_t n_sz = static_cast<size_t>(n);
         const size_t m_nib = d_sz >> 2;
         const size_t d_pad = (d_sz + 63) & ~size_t(63);
         const size_t stride = (k_sz + 15) & ~size_t(15);
@@ -451,31 +452,58 @@ void IndexIVFRaBitQ::search_preassigned(
 #pragma omp parallel if (use_omp) \
         reduction(+ : ndis, nlist_visited, nheap_updates)
         {
-            std::vector<float> tls_centroid(d_sz);
-            std::vector<float> tls_rotated_q(d_sz);
-            std::vector<uint8_t> tls_rearranged_raw(code_size_base * 4);
-            std::vector<uint8_t> tls_lut(m_nib * 16);
-            std::vector<float> tls_rot4(4 * d_sz);
-            std::vector<uint8_t> tls_lut4(4 * m_nib * 16);
-            std::vector<uint32_t> tls_ref4;
-            std::vector<int8_t> tls_q_i8(d_pad, 0);
-            std::vector<uint32_t> tls_ref_list;
-            tls_ref_list.reserve(1024);
-            std::vector<uint32_t> tls_exact_ids;
-            tls_exact_ids.reserve(1024);
-            std::vector<uint8_t> tls_nib_pack;
-            std::vector<float> tls_pop;
-            std::vector<float> tls_fac0;
-            std::vector<float> tls_fac1;
-            std::vector<float> tls_fac2;
-            std::vector<uint8_t> tls_unpacked;
-            std::vector<uint8_t> tls_code_u8;
-            std::vector<float> tls_ex_add;
-            std::vector<float> tls_ex_rescale;
-            std::vector<float> tls_hit_dis;
-            std::vector<idx_t> tls_hit_ids;
-            tls_hit_dis.reserve(256);
-            tls_hit_ids.reserve(256);
+            static thread_local std::vector<float> tls_centroid;
+            static thread_local std::vector<float> tls_rotated_q;
+            static thread_local std::vector<uint8_t> tls_rearranged_raw;
+            static thread_local std::vector<uint8_t> tls_lut;
+            static thread_local std::vector<float> tls_rot4;
+            static thread_local std::vector<uint8_t> tls_lut4;
+            static thread_local std::vector<uint32_t> tls_ref4;
+            static thread_local std::vector<int8_t> tls_q_i8;
+            static thread_local std::vector<uint32_t> tls_ref_list;
+            static thread_local std::vector<uint32_t> tls_exact_ids;
+            static thread_local std::vector<uint8_t> tls_nib_pack;
+            static thread_local std::vector<float> tls_pop;
+            static thread_local std::vector<float> tls_fac0;
+            static thread_local std::vector<float> tls_fac1;
+            static thread_local std::vector<float> tls_fac2;
+            static thread_local std::vector<uint8_t> tls_unpacked;
+            static thread_local std::vector<uint8_t> tls_code_u8;
+            static thread_local std::vector<float> tls_ex_add;
+            static thread_local std::vector<float> tls_ex_rescale;
+            static thread_local std::vector<float> tls_hit_dis;
+            static thread_local std::vector<idx_t> tls_hit_ids;
+            if (tls_centroid.size() < d_sz) {
+                tls_centroid.resize(d_sz);
+            }
+            if (tls_rotated_q.size() < d_sz) {
+                tls_rotated_q.resize(d_sz);
+            }
+            if (tls_rearranged_raw.size() < code_size_base * 4) {
+                tls_rearranged_raw.resize(code_size_base * 4);
+            }
+            if (tls_lut.size() < m_nib * 16) {
+                tls_lut.resize(m_nib * 16);
+            }
+            if (tls_rot4.size() < 4 * d_sz) {
+                tls_rot4.resize(4 * d_sz);
+            }
+            if (tls_lut4.size() < 4 * m_nib * 16) {
+                tls_lut4.resize(4 * m_nib * 16);
+            }
+            if (tls_q_i8.size() < d_pad) {
+                tls_q_i8.resize(d_pad, 0);
+            }
+            if (tls_ref_list.capacity() < 1024) {
+                tls_ref_list.reserve(1024);
+            }
+            if (tls_exact_ids.capacity() < 1024) {
+                tls_exact_ids.reserve(1024);
+            }
+            if (tls_hit_dis.capacity() < 256) {
+                tls_hit_dis.reserve(256);
+                tls_hit_ids.reserve(256);
+            }
 
             with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_BASE_WITH_VPOPCNT>(
                     [&]<SIMDLevel SL>() {
@@ -1637,6 +1665,7 @@ void IndexIVFRaBitQ::search_preassigned(
         }
     }
     const idx_t* q_ord_ptr = q_ord.data();
+    const auto* ail = dynamic_cast<const ArrayInvertedLists*>(invlists);
 
     size_t ndis = 0;
     size_t nlist_visited = 0;
@@ -1703,14 +1732,34 @@ void IndexIVFRaBitQ::search_preassigned(
                                 static_cast<size_t>(list_no) >= nlist) {
                                 continue;
                             }
-                            const size_t ls = invlists->list_size(list_no);
+                            const size_t ls = ail
+                                    ? ail->list_size(list_no)
+                                    : invlists->list_size(list_no);
                             if (ls == 0) {
                                 continue;
                             }
-                            InvertedLists::ScopedCodes sc(invlists, list_no);
-                            InvertedLists::ScopedIds si(invlists, list_no);
-                            const uint8_t* codes = sc.get();
-                            const idx_t* ids = si.get();
+                            const uint8_t* codes = ail
+                                    ? ail->codes[list_no].data()
+                                    : invlists->get_codes(list_no);
+                            const idx_t* ids = ail
+                                    ? ail->ids[list_no].data()
+                                    : invlists->get_ids(list_no);
+                            struct ListGuard {
+                                const InvertedLists* il;
+                                size_t l;
+                                const uint8_t* c;
+                                const idx_t* i;
+                                ~ListGuard() {
+                                    if (il) {
+                                        il->release_codes(l, c);
+                                        il->release_ids(l, i);
+                                    }
+                                }
+                            } list_guard{
+                                    ail ? nullptr : invlists,
+                                    static_cast<size_t>(list_no),
+                                    codes,
+                                    ids};
                             const float* c_ptr = flat_q
                                     ? (flat_q->get_xb() +
                                        static_cast<size_t>(list_no) * d_sz)
