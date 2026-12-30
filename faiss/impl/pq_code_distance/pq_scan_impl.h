@@ -234,31 +234,97 @@ size_t pq_scan_8bit_with_bias_impl<THE_SIMD_LEVEL>(
         int64_t* heap_ids) {
     size_t nheap = 0;
     float thresh = heap_dis[0];
+    bool use_blocked_l1 = false;
     if constexpr (has_scalar_8bit_kernel<THE_SIMD_LEVEL>()) {
-        if (use_scalar_8bit_kernel<THE_SIMD_LEVEL>(M)) {
-            constexpr size_t kBlock = 64;
-            alignas(64) float acc[kBlock];
-            for (size_t j0 = 0; j0 < ncodes; j0 += kBlock) {
-                const size_t nb = std::min(kBlock, ncodes - j0);
-                pq_distances_8bit_blocked_l1(
-                        M,
-                        dis_table,
-                        code_bias + j0,
-                        dis0,
-                        codes + j0 * M,
-                        nb,
-                        acc);
-                for (size_t b = 0; b < nb; ++b) {
-                    if (acc[b] < thresh) {
+        use_blocked_l1 = use_scalar_8bit_kernel<THE_SIMD_LEVEL>(M);
+    } else if constexpr (
+            THE_SIMD_LEVEL == SIMDLevel::AVX2 ||
+            THE_SIMD_LEVEL == SIMDLevel::AVX512) {
+        use_blocked_l1 = (M >= 16);
+    }
+    if (use_blocked_l1) {
+        constexpr size_t kBlock = 64;
+        alignas(64) float acc[kBlock];
+        for (size_t j0 = 0; j0 < ncodes; j0 += kBlock) {
+            const size_t nb = std::min(kBlock, ncodes - j0);
+            if (j0 + kBlock < ncodes) {
+                const uint8_t* pc = codes + (j0 + kBlock) * M;
+                const float* pb = code_bias + j0 + kBlock;
+                const size_t next_nb = std::min(kBlock, ncodes - (j0 + kBlock));
+                const size_t pbytes = std::min<size_t>(next_nb * M, 1024);
+                for (size_t off = 0; off < pbytes; off += 64) {
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(pc + off, 0, 1);
+#endif
+                }
+#if defined(__GNUC__) || defined(__clang__)
+                __builtin_prefetch(pb, 0, 1);
+#endif
+            }
+            pq_distances_8bit_blocked_l1(
+                    M,
+                    dis_table,
+                    code_bias + j0,
+                    dis0,
+                    codes + j0 * M,
+                    nb,
+                    acc);
+            size_t b = 0;
+#if defined(__AVX512F__)
+            __m512 v_thr = _mm512_set1_ps(thresh);
+            for (; b + 16 <= nb; b += 16) {
+                uint32_t m = static_cast<uint32_t>(_mm512_cmp_ps_mask(
+                        _mm512_load_ps(acc + b), v_thr, _CMP_LT_OQ));
+                while (m) {
+                    const int bit = __builtin_ctz(m);
+                    m &= m - 1;
+                    const size_t idx_b = b + static_cast<size_t>(bit);
+                    if (acc[idx_b] < thresh) {
                         maxheap_replace_top(
-                                k, heap_dis, heap_ids, acc[b], ids[j0 + b]);
+                                k,
+                                heap_dis,
+                                heap_ids,
+                                acc[idx_b],
+                                ids[j0 + idx_b]);
                         thresh = heap_dis[0];
+                        v_thr = _mm512_set1_ps(thresh);
                         nheap++;
                     }
                 }
             }
-            return nheap;
+#elif defined(__AVX2__)
+            __m256 v_thr = _mm256_set1_ps(thresh);
+            for (; b + 8 <= nb; b += 8) {
+                int m = _mm256_movemask_ps(_mm256_cmp_ps(
+                        _mm256_load_ps(acc + b), v_thr, _CMP_LT_OQ));
+                while (m) {
+                    const int bit = __builtin_ctz(m);
+                    m &= m - 1;
+                    const size_t idx_b = b + static_cast<size_t>(bit);
+                    if (acc[idx_b] < thresh) {
+                        maxheap_replace_top(
+                                k,
+                                heap_dis,
+                                heap_ids,
+                                acc[idx_b],
+                                ids[j0 + idx_b]);
+                        thresh = heap_dis[0];
+                        v_thr = _mm256_set1_ps(thresh);
+                        nheap++;
+                    }
+                }
+            }
+#endif
+            for (; b < nb; ++b) {
+                if (acc[b] < thresh) {
+                    maxheap_replace_top(
+                            k, heap_dis, heap_ids, acc[b], ids[j0 + b]);
+                    thresh = heap_dis[0];
+                    nheap++;
+                }
+            }
         }
+        return nheap;
     }
     using PQCodeDist = PQCodeDistance<PQDecoder8, THE_SIMD_LEVEL>;
     size_t j = 0;

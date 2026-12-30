@@ -627,7 +627,8 @@ void IndexIVFPQ::search(
     // Stage 2: Identify active lists and compute list_bias ONCE per active
     // code (reading precomputed_table once sequentially instead of nprobe*n
     // times randomly).
-    std::vector<uint8_t> active(nlist, 0);
+    static thread_local std::vector<uint8_t> active;
+    active.assign(nlist, 0);
     const size_t total_probes = static_cast<size_t>(n) * cur_nprobe;
     for (size_t p = 0; p < total_probes; ++p) {
         idx_t key = idx[p];
@@ -641,9 +642,13 @@ void IndexIVFPQ::search(
         }
     }
 
-    std::vector<size_t> list_ofs(nlist + 1, 0);
-    std::vector<idx_t> active_lists;
-    active_lists.reserve(nlist);
+    static thread_local std::vector<size_t> list_ofs;
+    list_ofs.assign(nlist + 1, 0);
+    static thread_local std::vector<idx_t> active_lists;
+    active_lists.clear();
+    if (active_lists.capacity() < nlist) {
+        active_lists.reserve(nlist);
+    }
     size_t total_active_codes = 0;
     for (size_t l = 0; l < nlist; ++l) {
         list_ofs[l] = total_active_codes;
@@ -672,7 +677,14 @@ void IndexIVFPQ::search(
         return;
     }
 
-    std::vector<float> all_list_bias(total_active_codes);
+    static thread_local std::vector<float> all_list_bias;
+    if (all_list_bias.size() < total_active_codes) {
+        all_list_bias.resize(total_active_codes);
+    }
+    const idx_t* active_lists_ptr = active_lists.data();
+    const size_t n_active_lists = active_lists.size();
+    const size_t* list_ofs_ptr = list_ofs.data();
+    float* all_list_bias_ptr = all_list_bias.data();
     const float* pre_base = precomputed_table.data();
     const size_t pre_list_stride = M * ksub;
 
@@ -682,18 +694,14 @@ void IndexIVFPQ::search(
 
     with_simd_level([&]<SIMDLevel SL>() {
         constexpr size_t W = pq_code_distance::pq_group_width<SL>();
-        const bool use_transposed_groups =
+        const bool can_transpose =
                 (W >= 8 && static_cast<size_t>(n) >= W &&
                  M * ksub * W * sizeof(float) <= (4ULL << 20));
-
-        // Sort queries by primary coarse centroid idx[q, 0] (tie-broken by
-        // idx[q, 1]) so consecutive groups of W queries share 70-95% of their
-        // nprobe lists, turning scalar 4-byte gathers into aligned W-wide
-        // SIMD vaddps (16 queries/instruction on AVX-512, 8 on AVX2)!
-        std::vector<idx_t> q_ord;
-        if (use_transposed_groups) {
-            q_ord.resize(n);
-            std::vector<uint32_t> cnt(nlist + 2, 0);
+        bool use_transposed_groups = false;
+        static thread_local std::vector<uint32_t> cnt;
+        static thread_local std::vector<idx_t> q_ord;
+        if (can_transpose) {
+            cnt.assign(nlist + 2, 0);
             for (idx_t q = 0; q < n; ++q) {
                 idx_t c0 = idx[static_cast<size_t>(q) * cur_nprobe];
                 size_t b = (c0 >= 0 && c0 < static_cast<idx_t>(nlist))
@@ -701,10 +709,32 @@ void IndexIVFPQ::search(
                         : 0;
                 cnt[b + 1]++;
             }
+            size_t n_unique_c0 = 0;
+            for (size_t b = 1; b <= nlist; ++b) {
+                if (cnt[b + 1] > 0) {
+                    n_unique_c0++;
+                }
+            }
+            // Only use W-wide transposed groups when queries share primary
+            // centroids; on uniform/isotropic data most W lanes are wasted and
+            // L2 thrashes on the transposed LUT.
+            use_transposed_groups =
+                    (n_unique_c0 > 0 && static_cast<size_t>(n) * 2 >= n_unique_c0 * 5);
+        }
+
+        // Sort queries by primary coarse centroid idx[q, 0] (tie-broken by
+        // idx[q, 1]) so consecutive groups of W queries share 70-95% of their
+        // nprobe lists, turning scalar 4-byte gathers into aligned W-wide
+        // SIMD vaddps (16 queries/instruction on AVX-512, 8 on AVX2)!
+        if (use_transposed_groups) {
+            if (q_ord.size() < static_cast<size_t>(n)) {
+                q_ord.resize(n);
+            }
             for (size_t b = 0; b <= nlist; ++b) {
                 cnt[b + 1] += cnt[b];
             }
-            std::vector<uint32_t> pos(cnt.begin(), cnt.begin() + nlist + 1);
+            static thread_local std::vector<uint32_t> pos;
+            pos.assign(cnt.begin(), cnt.begin() + nlist + 1);
             for (idx_t q = 0; q < n; ++q) {
                 idx_t c0 = idx[static_cast<size_t>(q) * cur_nprobe];
                 size_t b = (c0 >= 0 && c0 < static_cast<idx_t>(nlist))
@@ -732,14 +762,16 @@ void IndexIVFPQ::search(
             }
         }
 
+        const idx_t* q_ord_ptr = q_ord.data();
+
         // Single OpenMP parallel region fusing Stage 2 (list_bias) and Stage 3
         // (centroid-clustered W-wide transposed SIMD scan).
 #pragma omp parallel reduction(+ : nlistv, ndis, nheap)
         {
 #pragma omp for schedule(dynamic, 16)
-            for (int64_t ai = 0; ai < static_cast<int64_t>(active_lists.size());
+            for (int64_t ai = 0; ai < static_cast<int64_t>(n_active_lists);
                  ++ai) {
-                const idx_t l = active_lists[ai];
+                const idx_t l = active_lists_ptr[ai];
                 const size_t ls = invlists->list_size(l);
                 InvertedLists::ScopedCodes scodes(invlists, l);
                 pq_code_distance::pq_distances_8bit_impl<SL>(
@@ -747,7 +779,7 @@ void IndexIVFPQ::search(
                         pre_base + static_cast<size_t>(l) * pre_list_stride,
                         scodes.get(),
                         ls,
-                        all_list_bias.data() + list_ofs[l]);
+                        all_list_bias_ptr + list_ofs_ptr[l]);
             }
 
             if (use_transposed_groups) {
@@ -789,7 +821,7 @@ void IndexIVFPQ::search(
                         idx_t qids[W];
 
                         for (size_t u = 0; u < nq_g; ++u) {
-                            const idx_t q = q_ord[g_start + u];
+                            const idx_t q = q_ord_ptr[g_start + u];
                             qids[u] = q;
                             qs[u] = x + static_cast<size_t>(q) * d;
                             hd_ptrs[u] = local_dis.data() + u * k;
@@ -885,8 +917,8 @@ void IndexIVFPQ::search(
                                     pq_scan_8bit_group_with_bias_impl<SL>(
                                             M,
                                             T_lut,
-                                            all_list_bias.data() +
-                                                    list_ofs[gl.l],
+                                            all_list_bias_ptr +
+                                                    list_ofs_ptr[gl.l],
                                             gl.cdis,
                                             gl.qmask,
                                             scodes.get(),
@@ -918,9 +950,16 @@ void IndexIVFPQ::search(
                     }
                 }
             } else {
-                std::vector<float> neg2_tab(M * ksub);
-                std::vector<float> local_dis(k);
-                std::vector<idx_t> local_ids(k);
+                static thread_local std::vector<float> neg2_tab;
+                static thread_local std::vector<float> local_dis;
+                static thread_local std::vector<idx_t> local_ids;
+                if (neg2_tab.size() < M * ksub) {
+                    neg2_tab.resize(M * ksub);
+                }
+                if (local_dis.size() < static_cast<size_t>(k)) {
+                    local_dis.resize(k);
+                    local_ids.resize(k);
+                }
 
 #pragma omp for schedule(guided, 4)
                 for (idx_t q = 0; q < n; ++q) {
@@ -967,7 +1006,7 @@ void IndexIVFPQ::search(
                                     pq_scan_8bit_with_bias_impl<SL>(
                                             M,
                                             neg2_tab.data(),
-                                            all_list_bias.data() + list_ofs[l],
+                                            all_list_bias_ptr + list_ofs_ptr[l],
                                             q_cdis[ik],
                                             scodes.get(),
                                             sids.get(),
