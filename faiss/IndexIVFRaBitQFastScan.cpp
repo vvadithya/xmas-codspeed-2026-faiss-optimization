@@ -1412,84 +1412,118 @@ void IndexIVFRaBitQFastScan::search_preassigned(
                                 nlist_visited++;
                             }
 
+                            const auto* bil = dynamic_cast<
+                                    const BlockInvertedLists*>(invlists);
+                            with_simd_level([&]<SIMDLevel FSL>() {
 #pragma omp for schedule(dynamic, 4)
-                            for (int64_t q = 0; q < n; ++q) {
-                                const size_t qno = static_cast<size_t>(q);
-                                const float* xi = x + qno * d_sz;
-                                const uint8_t* q_lut =
-                                        all_q_luts_ptr + qno * dim12_2;
-                                const float q_one_a = all_q_one_a_ptr[qno];
-                                const float q_bias = all_q_bias_ptr[qno];
-                                const float q_c34 = all_q_c34_ptr[qno];
-                                const idx_t* q_ids =
-                                        assign_ptr + qno * nprobe_sz;
-                                const float* q_cd = cdis_ptr
-                                        ? (cdis_ptr + qno * nprobe_sz)
-                                        : nullptr;
+                                for (int64_t q = 0; q < n; ++q) {
+                                    const size_t qno = static_cast<size_t>(q);
+                                    const float* xi = x + qno * d_sz;
+                                    const uint8_t* q_lut =
+                                            all_q_luts_ptr + qno * dim12_2;
+                                    const float q_one_a = all_q_one_a_ptr[qno];
+                                    const float q_bias = all_q_bias_ptr[qno];
+                                    const float q_c34 = all_q_c34_ptr[qno];
+                                    const idx_t* q_ids =
+                                            assign_ptr + qno * nprobe_sz;
+                                    const float* q_cd = cdis_ptr
+                                            ? (cdis_ptr + qno * nprobe_sz)
+                                            : nullptr;
 
-                                std::fill_n(loc_dis.data(), k_sz, neutral_f32);
-                                std::fill_n(loc_ids.data(), k_sz, idx_t(-1));
+                                    std::fill_n(
+                                            loc_dis.data(), k_sz, neutral_f32);
+                                    std::fill_n(
+                                            loc_ids.data(), k_sz, idx_t(-1));
 
-                                for (size_t r = 0; r < nprobe_sz; ++r) {
-                                    const idx_t l = q_ids[r];
-                                    if (l < 0 ||
-                                        static_cast<size_t>(l) >= nlist) {
-                                        continue;
-                                    }
-                                    const size_t lu = static_cast<size_t>(l);
-                                    const size_t aux_ofs = list_aux_ofs_ptr[lu];
-                                    if (aux_ofs >= total_aux_vecs) {
-                                        continue;
-                                    }
-                                    const size_t ls = invlists->list_size(lu);
-                                    InvertedLists::ScopedCodes codes(
-                                            invlists, lu);
-                                    InvertedLists::ScopedIds ids(invlists, lu);
-                                    float qr_l2;
-                                    if (q_cd && q_cd[r] >= 0.0f) {
-                                        qr_l2 = q_cd[r];
-                                    } else {
-                                        const float* c_ptr;
-                                        if (flat_q != nullptr) {
-                                            c_ptr = flat_q->get_xb() +
-                                                    lu * d_sz;
-                                        } else {
-                                            quantizer->reconstruct(
-                                                    lu, tls_centroid.data());
-                                            c_ptr = tls_centroid.data();
+                                    for (size_t r = 0; r < nprobe_sz; ++r) {
+                                        const idx_t l = q_ids[r];
+                                        if (l < 0 ||
+                                            static_cast<size_t>(l) >= nlist) {
+                                            continue;
                                         }
-                                        qr_l2 = fvec_L2sqr(xi, c_ptr, d_sz);
+                                        const size_t lu =
+                                                static_cast<size_t>(l);
+                                        const size_t aux_ofs =
+                                                list_aux_ofs_ptr[lu];
+                                        if (aux_ofs >= total_aux_vecs) {
+                                            continue;
+                                        }
+                                        const size_t ls = bil
+                                                ? bil->ids[lu].size()
+                                                : invlists->list_size(lu);
+                                        const uint8_t* c_ptr = bil
+                                                ? bil->codes[lu].get()
+                                                : invlists->get_codes(lu);
+                                        const idx_t* i_ptr = bil
+                                                ? bil->ids[lu].data()
+                                                : invlists->get_ids(lu);
+                                        struct ListGuard {
+                                            const InvertedLists* il;
+                                            size_t l;
+                                            const uint8_t* c;
+                                            const idx_t* i;
+                                            ~ListGuard() {
+                                                if (il) {
+                                                    il->release_codes(l, c);
+                                                    il->release_ids(l, i);
+                                                }
+                                            }
+                                        } list_guard{
+                                                bil ? nullptr : invlists,
+                                                lu,
+                                                c_ptr,
+                                                i_ptr};
+                                        float qr_l2;
+                                        if (q_cd && q_cd[r] >= 0.0f) {
+                                            qr_l2 = q_cd[r];
+                                        } else {
+                                            const float* ctr_ptr;
+                                            if (flat_q != nullptr) {
+                                                ctr_ptr = flat_q->get_xb() +
+                                                        lu * d_sz;
+                                            } else {
+                                                quantizer->reconstruct(
+                                                        lu,
+                                                        tls_centroid.data());
+                                                ctr_ptr = tls_centroid.data();
+                                            }
+                                            qr_l2 = fvec_L2sqr(
+                                                    xi, ctr_ptr, d_sz);
+                                        }
+                                        pq4_scan_single_query_rabitq1_l2_impl<
+                                                FSL>(
+                                                ls,
+                                                static_cast<int>(M2),
+                                                c_ptr,
+                                                i_ptr,
+                                                q_lut,
+                                                packed_block_size,
+                                                block_stride,
+                                                q_one_a,
+                                                q_bias,
+                                                q_c34,
+                                                qr_l2,
+                                                static_cast<int>(k),
+                                                loc_dis.data(),
+                                                loc_ids.data(),
+                                                all_adj_aux_ptr + 2 * aux_ofs);
+                                        ndis += ls;
                                     }
-                                    pq4_scan_single_query_rabitq1_l2(
-                                            ls,
-                                            static_cast<int>(M2),
-                                            codes.get(),
-                                            ids.get(),
-                                            q_lut,
-                                            packed_block_size,
-                                            block_stride,
-                                            q_one_a,
-                                            q_bias,
-                                            q_c34,
-                                            qr_l2,
-                                            static_cast<int>(k),
-                                            loc_dis.data(),
-                                            loc_ids.data(),
-                                            all_adj_aux_ptr + 2 * aux_ofs);
-                                    ndis += ls;
-                                }
 
-                                heap_reorder<CMax<float, idx_t>>(
-                                        k_sz, loc_dis.data(), loc_ids.data());
-                                std::memcpy(
-                                        distances + qno * k_sz,
-                                        loc_dis.data(),
-                                        sizeof(float) * k_sz);
-                                std::memcpy(
-                                        labels + qno * k_sz,
-                                        loc_ids.data(),
-                                        sizeof(idx_t) * k_sz);
-                            }
+                                    heap_reorder<CMax<float, idx_t>>(
+                                            k_sz,
+                                            loc_dis.data(),
+                                            loc_ids.data());
+                                    std::memcpy(
+                                            distances + qno * k_sz,
+                                            loc_dis.data(),
+                                            sizeof(float) * k_sz);
+                                    std::memcpy(
+                                            labels + qno * k_sz,
+                                            loc_ids.data(),
+                                            sizeof(idx_t) * k_sz);
+                                }
+                            });
                         });
             }
             add_search_stats(n, nlist_visited, ndis);

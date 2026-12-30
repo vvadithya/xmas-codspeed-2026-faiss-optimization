@@ -25,6 +25,7 @@
 #include <faiss/impl/fast_scan/fast_scan.h>
 #include <faiss/impl/fast_scan/simd_result_handlers.h>
 #include <faiss/impl/platform_macros.h>
+#include <faiss/impl/simd_dispatch.h>
 #include <faiss/invlists/BlockInvertedLists.h>
 #include <faiss/utils/hamming.h>
 #include <faiss/utils/quantize_lut.h>
@@ -651,80 +652,476 @@ void IndexIVFFastScan::search_dispatch_implem(
         // (or single-threaded): eliminates the DRAM dis_tables allocation,
         // the separate compute_LUT_uint8 OpenMP region, global CSR sorting,
         // qsync spinlocks, and local_h_pos/resolved_hits indirection.
+        // On native AVX-512 with enough queries & low sharing, use a 2-phase
+        // lock-skipping list-major 6-query path (6x fewer code block loads).
         if (single_LUT && supports_single_query_LUT_uint8() &&
             (!high_centroid_sharing || max_nt == 1) &&
             est_code_bytes <= (64ULL << 20)) {
+            const auto* bil =
+                    dynamic_cast<const BlockInvertedLists*>(invlists);
             size_t ndis = 0;
             size_t nlist_visited = 0;
             const bool use_omp_q = (max_nt > 1 && n_sz > 1);
+            with_simd_level([&]<SIMDLevel SL>() {
+                constexpr bool is_avx512_fs =
+                        (SL == SIMDLevel::AVX512 ||
+                         SL == SIMDLevel::AVX512_SPR);
+                if constexpr (is_avx512_fs) {
+                    if (!SIMDConfig::avx512_split &&
+                        context.pq2x4_scale == 0 && (M2 & 3) == 0 &&
+                        max_nt > 1 && n_sz >= 64 && nprobe_sz >= 3 &&
+                        n_sz * nprobe_sz >= 4 * nlist &&
+                        est_code_bytes <= (32ULL << 20) && k_sz <= 256) {
+                        static thread_local AlignedTable<uint8_t> tls_all_luts;
+                        static thread_local std::vector<float> tls_norm2;
+                        static thread_local std::vector<uint16_t> tls_work_dis;
+                        static thread_local std::vector<idx_t> tls_work_ids;
+                        static thread_local std::vector<uint32_t> tls_l_counts;
+                        static thread_local std::vector<uint32_t> tls_l_pos;
+                        static thread_local std::vector<uint32_t> tls_l_queries;
+                        static thread_local std::vector<idx_t> tls_active;
+                        tls_all_luts.keep_capacity = true;
+                        tls_all_luts.resize(n_sz * dim12);
+                        if (tls_norm2.size() < 2 * n_sz) {
+                            tls_norm2.resize(2 * n_sz);
+                        }
+                        if (tls_work_dis.size() < n_sz * k_sz) {
+                            tls_work_dis.resize(n_sz * k_sz);
+                            tls_work_ids.resize(n_sz * k_sz);
+                        }
+                        tls_l_counts.assign(nlist + 1, 0);
+                        tls_active.clear();
+                        if (tls_active.capacity() < nlist) {
+                            tls_active.reserve(nlist);
+                        }
+                        struct alignas(64) QSync512 {
+                            std::atomic<uint8_t> lock{0};
+                            std::atomic<uint16_t> thr{0};
+                        };
+                        std::unique_ptr<QSync512[]> qsync(new QSync512[n_sz]);
+                        uint8_t* all_luts_ptr = tls_all_luts.get();
+                        float* norm2_ptr = tls_norm2.data();
+                        uint16_t* work_dis_ptr = tls_work_dis.data();
+                        idx_t* work_ids_ptr = tls_work_ids.data();
+                        uint32_t* lc_ptr = tls_l_counts.data();
+                        uint32_t* lp_ptr = nullptr;
+                        uint32_t* lq_ptr = nullptr;
+                        idx_t* active_ptr = nullptr;
+                        size_t n_active = 0;
+
+#pragma omp parallel num_threads(max_nt) reduction(+ : ndis, nlist_visited)
+                        {
+                            // Phase 1: build query LUTs & prewarm ranks 0..1
+#pragma omp for schedule(dynamic, 4)
+                            for (int64_t q = 0; q < static_cast<int64_t>(n_sz);
+                                 ++q) {
+                                const size_t qu = static_cast<size_t>(q);
+                                uint8_t* lut_ptr = all_luts_ptr + qu * dim12;
+                                float* n2 = norm2_ptr + 2 * qu;
+                                n2[0] = 1.0f;
+                                n2[1] = 0.0f;
+                                compute_single_query_LUT_uint8(
+                                        x + qu * d, lut_ptr, n2);
+                                uint16_t* h_dis = work_dis_ptr + qu * k_sz;
+                                idx_t* h_ids = work_ids_ptr + qu * k_sz;
+                                std::fill_n(h_dis, k_sz, neutral_u16);
+                                std::fill_n(h_ids, k_sz, idx_t(-1));
+                                const idx_t* q_ids = cq.ids + qu * nprobe_sz;
+                                for (size_t r = 0; r < 2; ++r) {
+                                    const idx_t lno = q_ids[r];
+                                    if (lno < 0 ||
+                                        static_cast<size_t>(lno) >= nlist) {
+                                        continue;
+                                    }
+                                    const size_t ls = bil
+                                            ? bil->ids[lno].size()
+                                            : invlists->list_size(lno);
+                                    if (ls == 0) {
+                                        continue;
+                                    }
+                                    const uint8_t* c_ptr = bil
+                                            ? bil->codes[lno].get()
+                                            : invlists->get_codes(lno);
+                                    const idx_t* i_ptr = bil
+                                            ? bil->ids[lno].data()
+                                            : invlists->get_ids(lno);
+                                    struct P1Guard {
+                                        const InvertedLists* il;
+                                        size_t l;
+                                        const uint8_t* c;
+                                        const idx_t* i;
+                                        ~P1Guard() {
+                                            if (il) {
+                                                il->release_codes(l, c);
+                                                il->release_ids(l, i);
+                                            }
+                                        }
+                                    } g{bil ? nullptr : invlists,
+                                        static_cast<size_t>(lno),
+                                        c_ptr,
+                                        i_ptr};
+                                    nlist_visited++;
+                                    ndis += ls;
+                                    pq4_scan_single_query_u16_impl<SL>(
+                                            ls,
+                                            static_cast<int>(M2),
+                                            c_ptr,
+                                            i_ptr,
+                                            lut_ptr,
+                                            0,
+                                            block_stride,
+                                            is_max,
+                                            static_cast<int>(k),
+                                            h_dis,
+                                            h_ids);
+                                }
+                                qsync[qu].thr.store(
+                                        h_dis[0], std::memory_order_relaxed);
+                            }
+
+#pragma omp single
+                            {
+                                for (size_t q = 0; q < n_sz; ++q) {
+                                    const idx_t* q_ids = cq.ids + q * nprobe_sz;
+                                    for (size_t r = 2; r < nprobe_sz; ++r) {
+                                        const idx_t lno = q_ids[r];
+                                        if (lno >= 0 &&
+                                            static_cast<size_t>(lno) < nlist) {
+                                            lc_ptr[static_cast<size_t>(lno) +
+                                                   1]++;
+                                        }
+                                    }
+                                }
+                                for (size_t l = 0; l < nlist; ++l) {
+                                    const size_t ls = bil
+                                            ? bil->ids[l].size()
+                                            : invlists->list_size(l);
+                                    if (lc_ptr[l + 1] > 0 && ls > 0) {
+                                        tls_active.push_back(
+                                                static_cast<idx_t>(l));
+                                    }
+                                    lc_ptr[l + 1] += lc_ptr[l];
+                                }
+                                tls_l_pos.assign(
+                                        tls_l_counts.begin(),
+                                        tls_l_counts.begin() + nlist);
+                                if (tls_l_queries.size() < lc_ptr[nlist]) {
+                                    tls_l_queries.resize(lc_ptr[nlist]);
+                                }
+                                lp_ptr = tls_l_pos.data();
+                                lq_ptr = tls_l_queries.data();
+                                for (size_t q = 0; q < n_sz; ++q) {
+                                    const idx_t* q_ids = cq.ids + q * nprobe_sz;
+                                    for (size_t r = 2; r < nprobe_sz; ++r) {
+                                        const idx_t lno = q_ids[r];
+                                        if (lno >= 0 &&
+                                            static_cast<size_t>(lno) < nlist) {
+                                            lq_ptr[lp_ptr[static_cast<size_t>(
+                                                                  lno)]++] =
+                                                    static_cast<uint32_t>(q);
+                                        }
+                                    }
+                                }
+                                std::sort(
+                                        tls_active.begin(),
+                                        tls_active.end(),
+                                        [&](idx_t a, idx_t b) {
+                                            const size_t ma = lc_ptr[a + 1] -
+                                                    lc_ptr[a];
+                                            const size_t mb = lc_ptr[b + 1] -
+                                                    lc_ptr[b];
+                                            const size_t la = bil
+                                                    ? bil->ids[a].size()
+                                                    : invlists->list_size(a);
+                                            const size_t lb = bil
+                                                    ? bil->ids[b].size()
+                                                    : invlists->list_size(b);
+                                            return ma * la > mb * lb;
+                                        });
+                                active_ptr = tls_active.data();
+                                n_active = tls_active.size();
+                            }
+
+                            // Phase 2: 6-query list-major AVX-512 scan
+                            static thread_local std::vector<uint16_t> lh_dis;
+                            static thread_local std::vector<uint32_t> lh_pos;
+                            static thread_local std::vector<uint32_t> l_push;
+                            static thread_local std::vector<
+                                    std::pair<uint16_t, idx_t>>
+                                    hits;
+                            if (lh_dis.size() < 6 * k_sz) {
+                                lh_dis.resize(6 * k_sz);
+                                lh_pos.resize(6 * k_sz);
+                            }
+                            if (l_push.size() < 6) {
+                                l_push.resize(6);
+                            }
+                            if (hits.size() < k_sz) {
+                                hits.resize(k_sz);
+                            }
+                            const uint8_t* q_luts[6];
+                            uint32_t q_map[6];
+
+#pragma omp for schedule(dynamic, 1)
+                            for (int64_t ai = 0;
+                                 ai < static_cast<int64_t>(n_active);
+                                 ++ai) {
+                                const idx_t lno = active_ptr[ai];
+                                const size_t ls = bil
+                                        ? bil->ids[lno].size()
+                                        : invlists->list_size(lno);
+                                const uint32_t beg = lc_ptr[lno];
+                                const uint32_t end = lc_ptr[lno + 1];
+                                if (ls == 0 || beg == end) {
+                                    continue;
+                                }
+                                const uint8_t* c_ptr = bil
+                                        ? bil->codes[lno].get()
+                                        : invlists->get_codes(lno);
+                                const idx_t* i_ptr = bil
+                                        ? bil->ids[lno].data()
+                                        : invlists->get_ids(lno);
+                                struct P2Guard {
+                                    const InvertedLists* il;
+                                    size_t l;
+                                    const uint8_t* c;
+                                    const idx_t* i;
+                                    ~P2Guard() {
+                                        if (il) {
+                                            il->release_codes(l, c);
+                                            il->release_ids(l, i);
+                                        }
+                                    }
+                                } g{bil ? nullptr : invlists,
+                                    static_cast<size_t>(lno),
+                                    c_ptr,
+                                    i_ptr};
+                                nlist_visited++;
+                                ndis += static_cast<size_t>(end - beg) * ls;
+
+                                for (uint32_t p0 = beg; p0 < end; p0 += 6) {
+                                    const int nc = static_cast<int>(
+                                            std::min<uint32_t>(6, end - p0));
+                                    for (int lq = 0; lq < nc; ++lq) {
+                                        const uint32_t qno = lq_ptr[p0 + lq];
+                                        q_map[lq] = qno;
+                                        q_luts[lq] = all_luts_ptr +
+                                                static_cast<size_t>(qno) *
+                                                        dim12;
+                                        lh_dis[lq * k_sz] = qsync[qno].thr.load(
+                                                std::memory_order_relaxed);
+                                        l_push[lq] = 0;
+                                    }
+                                    pq4_scan_list_major_u16_ptrs_impl<SL>(
+                                            nc,
+                                            ls,
+                                            static_cast<int>(M2),
+                                            c_ptr,
+                                            q_luts,
+                                            0,
+                                            block_stride,
+                                            is_max,
+                                            nullptr,
+                                            static_cast<int>(k),
+                                            lh_dis.data(),
+                                            lh_pos.data(),
+                                            l_push.data());
+                                    for (int lq = 0; lq < nc; ++lq) {
+                                        if (l_push[lq] == 0) {
+                                            continue;
+                                        }
+                                        const uint16_t* hd =
+                                                lh_dis.data() + lq * k_sz;
+                                        const uint32_t* hp =
+                                                lh_pos.data() + lq * k_sz;
+                                        size_t nr = 0;
+                                        for (size_t j = 0; j < k_sz; ++j) {
+                                            if (hp[j] !=
+                                                std::numeric_limits<
+                                                        uint32_t>::max()) {
+                                                hits[nr++] = {
+                                                        hd[j], i_ptr[hp[j]]};
+                                            }
+                                        }
+                                        if (nr == 0) {
+                                            continue;
+                                        }
+                                        const uint32_t qno = q_map[lq];
+                                        uint16_t* gd =
+                                                work_dis_ptr +
+                                                static_cast<size_t>(qno) * k_sz;
+                                        idx_t* gi =
+                                                work_ids_ptr +
+                                                static_cast<size_t>(qno) * k_sz;
+                                        auto& lk = qsync[qno].lock;
+                                        while (lk.exchange(
+                                                       1,
+                                                       std::memory_order_acquire) !=
+                                               0) {
+                                            while (lk.load(
+                                                           std::memory_order_relaxed) !=
+                                                   0) {
+#if defined(__x86_64__) || defined(_M_X64)
+                                                __builtin_ia32_pause();
+#endif
+                                            }
+                                        }
+                                        if (is_max) {
+                                            using C = CMax<uint16_t, idx_t>;
+                                            for (size_t j = 0; j < nr; ++j) {
+                                                if (C::cmp(gd[0],
+                                                           hits[j].first)) {
+                                                    heap_replace_top<C>(
+                                                            k_sz,
+                                                            gd,
+                                                            gi,
+                                                            hits[j].first,
+                                                            hits[j].second);
+                                                }
+                                            }
+                                        } else {
+                                            using C = CMin<uint16_t, idx_t>;
+                                            for (size_t j = 0; j < nr; ++j) {
+                                                if (C::cmp(gd[0],
+                                                           hits[j].first)) {
+                                                    heap_replace_top<C>(
+                                                            k_sz,
+                                                            gd,
+                                                            gi,
+                                                            hits[j].first,
+                                                            hits[j].second);
+                                                }
+                                            }
+                                        }
+                                        qsync[qno].thr.store(
+                                                gd[0],
+                                                std::memory_order_relaxed);
+                                        lk.store(0, std::memory_order_release);
+                                    }
+                                }
+                            }
+
+                            // Phase 3: reorder & dequantize
+#pragma omp for schedule(static)
+                            for (int64_t q = 0; q < static_cast<int64_t>(n_sz);
+                                 ++q) {
+                                const size_t qu = static_cast<size_t>(q);
+                                uint16_t* hd = work_dis_ptr + qu * k_sz;
+                                idx_t* hi = work_ids_ptr + qu * k_sz;
+                                if (is_max) {
+                                    heap_reorder<CMax<uint16_t, idx_t>>(
+                                            k_sz, hd, hi);
+                                } else {
+                                    heap_reorder<CMin<uint16_t, idx_t>>(
+                                            k_sz, hd, hi);
+                                }
+                                const float one_a = 1.0f / norm2_ptr[2 * qu];
+                                const float b = norm2_ptr[2 * qu + 1];
+                                float* out_d = distances + qu * k_sz;
+                                idx_t* out_i = labels + qu * k_sz;
+                                for (size_t j = 0; j < k_sz; ++j) {
+                                    out_d[j] =
+                                            b + static_cast<float>(hd[j]) * one_a;
+                                    out_i[j] = hi[j];
+                                }
+                            }
+                        }
+                        add_search_stats(n, nlist_visited, ndis);
+                        return;
+                    }
+                }
+
 #pragma omp parallel num_threads(max_nt) if (use_omp_q) \
         reduction(+ : ndis, nlist_visited)
-            {
-                static thread_local AlignedTable<uint8_t> tls_lut;
-                static thread_local std::vector<uint16_t> tls_h_dis;
-                static thread_local std::vector<idx_t> tls_h_ids;
-                tls_lut.keep_capacity = true;
-                tls_lut.resize(dim12);
-                if (tls_h_dis.size() < k_sz) {
-                    tls_h_dis.resize(k_sz);
-                    tls_h_ids.resize(k_sz);
-                }
-                uint8_t* lut_ptr = tls_lut.get();
-                uint16_t* h_dis = tls_h_dis.data();
-                idx_t* h_ids = tls_h_ids.data();
+                {
+                    static thread_local AlignedTable<uint8_t> tls_lut;
+                    static thread_local std::vector<uint16_t> tls_h_dis;
+                    static thread_local std::vector<idx_t> tls_h_ids;
+                    tls_lut.keep_capacity = true;
+                    tls_lut.resize(dim12);
+                    if (tls_h_dis.size() < k_sz) {
+                        tls_h_dis.resize(k_sz);
+                        tls_h_ids.resize(k_sz);
+                    }
+                    uint8_t* lut_ptr = tls_lut.get();
+                    uint16_t* h_dis = tls_h_dis.data();
+                    idx_t* h_ids = tls_h_ids.data();
 
 #pragma omp for schedule(dynamic, 4)
-                for (int64_t q = 0; q < static_cast<int64_t>(n_sz); ++q) {
-                    const size_t qu = static_cast<size_t>(q);
-                    float norm2[2] = {1.0f, 0.0f};
-                    compute_single_query_LUT_uint8(
-                            x + qu * d, lut_ptr, norm2);
-                    std::fill_n(h_dis, k_sz, neutral_u16);
-                    std::fill_n(h_ids, k_sz, idx_t(-1));
+                    for (int64_t q = 0; q < static_cast<int64_t>(n_sz); ++q) {
+                        const size_t qu = static_cast<size_t>(q);
+                        float norm2[2] = {1.0f, 0.0f};
+                        compute_single_query_LUT_uint8(
+                                x + qu * d, lut_ptr, norm2);
+                        std::fill_n(h_dis, k_sz, neutral_u16);
+                        std::fill_n(h_ids, k_sz, idx_t(-1));
 
-                    const idx_t* q_ids = cq.ids + qu * nprobe_sz;
-                    for (size_t r = 0; r < nprobe_sz; ++r) {
-                        const idx_t lno = q_ids[r];
-                        if (lno < 0 || static_cast<size_t>(lno) >= nlist) {
-                            continue;
+                        const idx_t* q_ids = cq.ids + qu * nprobe_sz;
+                        for (size_t r = 0; r < nprobe_sz; ++r) {
+                            const idx_t lno = q_ids[r];
+                            if (lno < 0 || static_cast<size_t>(lno) >= nlist) {
+                                continue;
+                            }
+                            const size_t ls = bil ? bil->ids[lno].size()
+                                                  : invlists->list_size(lno);
+                            if (ls == 0) {
+                                continue;
+                            }
+                            const uint8_t* c_ptr = bil
+                                    ? bil->codes[lno].get()
+                                    : invlists->get_codes(lno);
+                            const idx_t* i_ptr = bil ? bil->ids[lno].data()
+                                                     : invlists->get_ids(lno);
+                            struct ListGuard {
+                                const InvertedLists* il;
+                                size_t l;
+                                const uint8_t* c;
+                                const idx_t* i;
+                                ~ListGuard() {
+                                    if (il) {
+                                        il->release_codes(l, c);
+                                        il->release_ids(l, i);
+                                    }
+                                }
+                            } list_guard{
+                                    bil ? nullptr : invlists,
+                                    static_cast<size_t>(lno),
+                                    c_ptr,
+                                    i_ptr};
+                            nlist_visited++;
+                            ndis += ls;
+                            pq4_scan_single_query_u16_impl<SL>(
+                                    ls,
+                                    static_cast<int>(M2),
+                                    c_ptr,
+                                    i_ptr,
+                                    lut_ptr,
+                                    context.pq2x4_scale,
+                                    block_stride,
+                                    is_max,
+                                    static_cast<int>(k),
+                                    h_dis,
+                                    h_ids);
                         }
-                        const size_t ls = invlists->list_size(lno);
-                        if (ls == 0) {
-                            continue;
-                        }
-                        InvertedLists::ScopedCodes codes(invlists, lno);
-                        InvertedLists::ScopedIds ids(invlists, lno);
-                        nlist_visited++;
-                        ndis += ls;
-                        pq4_scan_single_query_u16(
-                                ls,
-                                static_cast<int>(M2),
-                                codes.get(),
-                                ids.get(),
-                                lut_ptr,
-                                context.pq2x4_scale,
-                                block_stride,
-                                is_max,
-                                static_cast<int>(k),
-                                h_dis,
-                                h_ids);
-                    }
 
-                    if (is_max) {
-                        heap_reorder<CMax<uint16_t, idx_t>>(k_sz, h_dis, h_ids);
-                    } else {
-                        heap_reorder<CMin<uint16_t, idx_t>>(k_sz, h_dis, h_ids);
-                    }
-                    const float one_a = 1.0f / norm2[0];
-                    const float b = norm2[1];
-                    float* out_d = distances + qu * k_sz;
-                    idx_t* out_i = labels + qu * k_sz;
-                    for (size_t j = 0; j < k_sz; ++j) {
-                        out_d[j] = b + static_cast<float>(h_dis[j]) * one_a;
-                        out_i[j] = h_ids[j];
+                        if (is_max) {
+                            heap_reorder<CMax<uint16_t, idx_t>>(
+                                    k_sz, h_dis, h_ids);
+                        } else {
+                            heap_reorder<CMin<uint16_t, idx_t>>(
+                                    k_sz, h_dis, h_ids);
+                        }
+                        const float one_a = 1.0f / norm2[0];
+                        const float b = norm2[1];
+                        float* out_d = distances + qu * k_sz;
+                        idx_t* out_i = labels + qu * k_sz;
+                        for (size_t j = 0; j < k_sz; ++j) {
+                            out_d[j] = b + static_cast<float>(h_dis[j]) * one_a;
+                            out_i[j] = h_ids[j];
+                        }
                     }
                 }
-            }
+            });
             add_search_stats(n, nlist_visited, ndis);
             return;
         }

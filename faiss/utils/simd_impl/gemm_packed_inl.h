@@ -2140,6 +2140,191 @@ void knn_L2sqr_packed_core(
     // Zero-pack direct-stream kernel (no B-pack transpose, fused y_norm2,
     // up to 32 DB-parallel threads for large ny).
     if (nx <= 24) {
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && \
+        (defined(__x86_64__) || defined(_M_X64))
+        // Direct zero-pack exact FP32 6x4 AVX-512 kernel for small-nx L2:
+        // zero packing, zero sqrt, zero Cauchy-Schwarz rescore, zero barrier.
+        // 24 ZMM accumulators + 4 y + 1 x = 29 ZMMs (zero register spills).
+        if (ny >= 512 && d >= 32 && k > 0 && k <= 256) {
+            auto micro_mx4_l2_avx512 = [](size_t m_cnt,
+                                          const float* const* xs,
+                                          const float* y0,
+                                          const float* y1,
+                                          const float* y2,
+                                          const float* y3,
+                                          size_t dim,
+                                          float out[6][4]) {
+                auto run_m = [&]<size_t M>() {
+                    __m512 acc[M][4];
+                    for (size_t i = 0; i < M; ++i) {
+                        for (size_t j = 0; j < 4; ++j) {
+                            acc[i][j] = _mm512_setzero_ps();
+                        }
+                    }
+                    size_t col = 0;
+                    for (; col + 16 <= dim; col += 16) {
+                        const __m512 vy0 = _mm512_loadu_ps(y0 + col);
+                        const __m512 vy1 = _mm512_loadu_ps(y1 + col);
+                        const __m512 vy2 = _mm512_loadu_ps(y2 + col);
+                        const __m512 vy3 = _mm512_loadu_ps(y3 + col);
+                        for (size_t i = 0; i < M; ++i) {
+                            const __m512 vx = _mm512_loadu_ps(xs[i] + col);
+                            const __m512 d0 = _mm512_sub_ps(vx, vy0);
+                            const __m512 d1 = _mm512_sub_ps(vx, vy1);
+                            const __m512 d2 = _mm512_sub_ps(vx, vy2);
+                            const __m512 d3 = _mm512_sub_ps(vx, vy3);
+                            acc[i][0] = _mm512_fmadd_ps(d0, d0, acc[i][0]);
+                            acc[i][1] = _mm512_fmadd_ps(d1, d1, acc[i][1]);
+                            acc[i][2] = _mm512_fmadd_ps(d2, d2, acc[i][2]);
+                            acc[i][3] = _mm512_fmadd_ps(d3, d3, acc[i][3]);
+                        }
+                    }
+                    if (col < dim) {
+                        const __mmask16 mk = static_cast<__mmask16>(
+                                (1u << (dim - col)) - 1u);
+                        const __m512 vy0 = _mm512_maskz_loadu_ps(mk, y0 + col);
+                        const __m512 vy1 = _mm512_maskz_loadu_ps(mk, y1 + col);
+                        const __m512 vy2 = _mm512_maskz_loadu_ps(mk, y2 + col);
+                        const __m512 vy3 = _mm512_maskz_loadu_ps(mk, y3 + col);
+                        for (size_t i = 0; i < M; ++i) {
+                            const __m512 vx =
+                                    _mm512_maskz_loadu_ps(mk, xs[i] + col);
+                            const __m512 d0 = _mm512_sub_ps(vx, vy0);
+                            const __m512 d1 = _mm512_sub_ps(vx, vy1);
+                            const __m512 d2 = _mm512_sub_ps(vx, vy2);
+                            const __m512 d3 = _mm512_sub_ps(vx, vy3);
+                            acc[i][0] = _mm512_fmadd_ps(d0, d0, acc[i][0]);
+                            acc[i][1] = _mm512_fmadd_ps(d1, d1, acc[i][1]);
+                            acc[i][2] = _mm512_fmadd_ps(d2, d2, acc[i][2]);
+                            acc[i][3] = _mm512_fmadd_ps(d3, d3, acc[i][3]);
+                        }
+                    }
+                    for (size_t i = 0; i < M; ++i) {
+                        out[i][0] = _mm512_reduce_add_ps(acc[i][0]);
+                        out[i][1] = _mm512_reduce_add_ps(acc[i][1]);
+                        out[i][2] = _mm512_reduce_add_ps(acc[i][2]);
+                        out[i][3] = _mm512_reduce_add_ps(acc[i][3]);
+                    }
+                };
+                switch (m_cnt) {
+                    case 6: run_m.template operator()<6>(); break;
+                    case 5: run_m.template operator()<5>(); break;
+                    case 4: run_m.template operator()<4>(); break;
+                    case 3: run_m.template operator()<3>(); break;
+                    case 2: run_m.template operator()<2>(); break;
+                    default: run_m.template operator()<1>(); break;
+                }
+            };
+
+            const size_t min_per_thr_512 = 256;
+            const size_t max_tiles_512 = std::min<size_t>(nt, size_t(32));
+            const size_t n_tiles_512 = std::min<size_t>(
+                    max_tiles_512,
+                    std::max<size_t>(1, ny / min_per_thr_512));
+            const size_t tile_stride_512 = std::max<size_t>(k, 16);
+            static thread_local std::vector<float> s_tdis_512;
+            static thread_local std::vector<int64_t> s_tids_512;
+            if (n_tiles_512 > 1) {
+                const size_t need = n_tiles_512 * nx * tile_stride_512;
+                if (s_tdis_512.size() < need) {
+                    s_tdis_512.resize(need);
+                    s_tids_512.resize(need);
+                }
+            }
+            float* tdis_ptr = (n_tiles_512 > 1) ? s_tdis_512.data() : nullptr;
+            int64_t* tids_ptr = (n_tiles_512 > 1) ? s_tids_512.data() : nullptr;
+
+#pragma omp parallel num_threads(static_cast<int>(n_tiles_512)) \
+        if (n_tiles_512 > 1)
+            {
+                const size_t tid = static_cast<size_t>(omp_get_thread_num());
+                const size_t j_begin = tid * ny / n_tiles_512;
+                const size_t j_end = (tid + 1) * ny / n_tiles_512;
+                float* my_dis = (n_tiles_512 == 1)
+                        ? vals
+                        : (tdis_ptr + tid * nx * tile_stride_512);
+                int64_t* my_ids = (n_tiles_512 == 1)
+                        ? ids
+                        : (tids_ptr + tid * nx * tile_stride_512);
+                const size_t my_stride =
+                        (n_tiles_512 == 1) ? k : tile_stride_512;
+
+                for (size_t i = 0; i < nx; ++i) {
+                    heap_heapify<C>(
+                            k, my_dis + i * my_stride, my_ids + i * my_stride);
+                }
+
+                size_t j = j_begin;
+                for (; j + 4 <= j_end; j += 4) {
+                    const float* y0 = y + (j + 0) * d;
+                    const float* y1 = y + (j + 1) * d;
+                    const float* y2 = y + (j + 2) * d;
+                    const float* y3 = y + (j + 3) * d;
+                    for (size_t q0 = 0; q0 < nx; q0 += 6) {
+                        const size_t m_cnt = std::min<size_t>(6, nx - q0);
+                        const float* xs[6];
+                        for (size_t u = 0; u < m_cnt; ++u) {
+                            xs[u] = x + (q0 + u) * d;
+                        }
+                        alignas(64) float out[6][4];
+                        micro_mx4_l2_avx512(m_cnt, xs, y0, y1, y2, y3, d, out);
+                        for (size_t u = 0; u < m_cnt; ++u) {
+                            float* hd = my_dis + (q0 + u) * my_stride;
+                            int64_t* hi = my_ids + (q0 + u) * my_stride;
+                            for (size_t v = 0; v < 4; ++v) {
+                                if (out[u][v] < hd[0]) {
+                                    maxheap_replace_top(
+                                            k,
+                                            hd,
+                                            hi,
+                                            out[u][v],
+                                            static_cast<int64_t>(j + v));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (; j < j_end; ++j) {
+                    const float* yj = y + j * d;
+                    for (size_t i = 0; i < nx; ++i) {
+                        const float exact = fvec_L2sqr<SL>(x + i * d, yj, d);
+                        float* hd = my_dis + i * my_stride;
+                        int64_t* hi = my_ids + i * my_stride;
+                        if (exact < hd[0]) {
+                            maxheap_replace_top(
+                                    k, hd, hi, exact, static_cast<int64_t>(j));
+                        }
+                    }
+                }
+            }
+
+            if (n_tiles_512 > 1) {
+                for (size_t i = 0; i < nx; ++i) {
+                    float* out_d = vals + i * k;
+                    int64_t* out_i = ids + i * k;
+                    heap_heapify<C>(k, out_d, out_i);
+                    for (size_t t = 0; t < n_tiles_512; ++t) {
+                        const float* td =
+                                tdis_ptr + (t * nx + i) * tile_stride_512;
+                        const int64_t* ti =
+                                tids_ptr + (t * nx + i) * tile_stride_512;
+                        for (size_t r = 0; r < k; ++r) {
+                            if (ti[r] >= 0 && td[r] < out_d[0]) {
+                                maxheap_replace_top(
+                                        k, out_d, out_i, td[r], ti[r]);
+                            }
+                        }
+                    }
+                    heap_reorder<C>(k, out_d, out_i);
+                }
+            } else {
+                for (size_t i = 0; i < nx; ++i) {
+                    heap_reorder<C>(k, vals + i * k, ids + i * k);
+                }
+            }
+            return;
+        }
+#endif
         constexpr size_t kMaxStackTiles = 8;
         constexpr size_t kMaxStackK = 64;
         const size_t min_per_thr = 1024;
