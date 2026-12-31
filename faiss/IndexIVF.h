@@ -643,6 +643,39 @@ struct InvertedListScanner {
             const idx_t* ids,
             ResultHandler& handler) const;
 
+    /// Whether this scanner benefits from inverted-list-major multi-query
+    /// scanning (streaming each inverted list once across all probing queries).
+    virtual bool supports_list_major() const {
+        return false;
+    }
+
+    /// Lightweight hit buffer for threshold-pruned multi-query list scanning.
+    struct MultiQueryHits {
+        std::vector<float> dis;
+        std::vector<idx_t> ids;
+        float threshold = 0.0f;
+        size_t k = 0;
+
+        void reset(float thr, size_t k_in = 0) {
+            dis.clear();
+            ids.clear();
+            threshold = thr;
+            k = k_in;
+        }
+    };
+
+    /// Scan one inverted list against `nq` queries that all probe `list_no`.
+    /// Appends candidates beating `hits[qi].threshold` into `hits[qi]`.
+    virtual size_t scan_codes_multi_query(
+            size_t nq,
+            const float* const* queries,
+            const float* coarse_dis,
+            idx_t list_no,
+            size_t list_size,
+            const uint8_t* codes,
+            const idx_t* ids,
+            MultiQueryHits* hits);
+
     virtual ~InvertedListScanner() {}
 };
 

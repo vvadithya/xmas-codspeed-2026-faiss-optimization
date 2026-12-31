@@ -495,7 +495,8 @@ static void search_neighbors_to_add_fixVT(
         } else {
             // a faster version
 
-            // the following version processes 4 neighbors at a time
+            // Collect unvisited neighbors first and software-pipeline vector
+            // payload prefetches 4-ahead to hide DRAM/L3 latency.
             auto update_with_candidate = [&](const HNSW::storage_idx_t idx,
                                              const float dis) {
                 if (results.size() < static_cast<size_t>(hnsw.efConstruction) ||
@@ -509,45 +510,70 @@ static void search_neighbors_to_add_fixVT(
                 }
             };
 
-            int n_buffered = 0;
-            HNSW::storage_idx_t buffered_ids[4];
+            const FlatCodesDistanceComputer* fc =
+                    dynamic_cast<const FlatCodesDistanceComputer*>(&qdis);
+            const uint8_t* fc_codes = fc ? fc->codes : nullptr;
+            const size_t fc_code_size = fc ? fc->code_size : 0;
+            auto prefetch_code = [&](HNSW::storage_idx_t id) {
+                if (fc_codes) {
+                    const uint8_t* p = fc_codes + size_t(id) * fc_code_size;
+                    const size_t lim = std::min<size_t>(fc_code_size, 384);
+                    for (size_t off = 0; off < lim; off += 64) {
+                        prefetch_L1(p + off);
+                    }
+                }
+            };
 
+            size_t jmax = begin;
             for (size_t j = begin; j < end; j++) {
                 HNSW::storage_idx_t nodeId = hnsw.neighbors[j];
                 if (nodeId < 0) {
                     break;
                 }
-                if (!vt.set(nodeId)) {
-                    continue;
-                }
+                vt.prefetch(nodeId);
+                jmax++;
+            }
 
-                buffered_ids[n_buffered] = nodeId;
-                n_buffered += 1;
-
-                if (n_buffered == 4) {
-                    float dis[4];
-                    qdis.distances_batch_4(
-                            buffered_ids[0],
-                            buffered_ids[1],
-                            buffered_ids[2],
-                            buffered_ids[3],
-                            dis[0],
-                            dis[1],
-                            dis[2],
-                            dis[3]);
-
-                    for (size_t id4 = 0; id4 < 4; id4++) {
-                        update_with_candidate(buffered_ids[id4], dis[id4]);
+            HNSW::storage_idx_t unvis_stack[128];
+            std::vector<HNSW::storage_idx_t> unvis_vec;
+            HNSW::storage_idx_t* unvis = unvis_stack;
+            if (jmax - begin > 128) {
+                unvis_vec.resize(jmax - begin);
+                unvis = unvis_vec.data();
+            }
+            size_t n_unvis = 0;
+            for (size_t j = begin; j < jmax; j++) {
+                HNSW::storage_idx_t nodeId = hnsw.neighbors[j];
+                if (vt.set(nodeId)) {
+                    unvis[n_unvis++] = nodeId;
+                    if (n_unvis <= 4) {
+                        prefetch_code(nodeId);
                     }
-
-                    n_buffered = 0;
                 }
             }
 
-            // process leftovers
-            for (int icnt = 0; icnt < n_buffered; icnt++) {
-                float dis = qdis(buffered_ids[icnt]);
-                update_with_candidate(buffered_ids[icnt], dis);
+            size_t u = 0;
+            for (; u + 4 <= n_unvis; u += 4) {
+                for (size_t p = u + 4; p < std::min(u + 8, n_unvis); ++p) {
+                    prefetch_code(unvis[p]);
+                }
+                float dis[4];
+                qdis.distances_batch_4(
+                        unvis[u + 0],
+                        unvis[u + 1],
+                        unvis[u + 2],
+                        unvis[u + 3],
+                        dis[0],
+                        dis[1],
+                        dis[2],
+                        dis[3]);
+                for (size_t id4 = 0; id4 < 4; id4++) {
+                    update_with_candidate(unvis[u + id4], dis[id4]);
+                }
+            }
+            for (; u < n_unvis; u++) {
+                float dis = qdis(unvis[u]);
+                update_with_candidate(unvis[u], dis);
             }
         }
     }
@@ -1041,8 +1067,35 @@ inline void extract_search_params(
     }
 }
 
+inline void prefetch_vector_payload(
+        const uint8_t* codes,
+        size_t code_size,
+        storage_idx_t id) {
+    if (codes) {
+        const uint8_t* p = codes + static_cast<size_t>(id) * code_size;
+        const size_t lim = std::min<size_t>(code_size, 384);
+        for (size_t off = 0; off < lim; off += 64) {
+            prefetch_L1(p + off);
+        }
+    }
+}
+
 struct DefaultCandidateDistanceEvaluator {
     DistanceComputer& qdis;
+    const uint8_t* codes = nullptr;
+    size_t code_size = 0;
+
+    explicit DefaultCandidateDistanceEvaluator(DistanceComputer& qdis_in)
+            : qdis(qdis_in) {
+        if (auto* fc = dynamic_cast<const FlatCodesDistanceComputer*>(&qdis_in)) {
+            codes = fc->codes;
+            code_size = fc->code_size;
+        }
+    }
+
+    void prefetch_id(storage_idx_t id) const {
+        prefetch_vector_payload(codes, code_size, id);
+    }
 
     template <typename GetThreshold, typename AddResult>
     size_t evaluate(
@@ -1081,6 +1134,10 @@ struct DefaultCandidateDistanceEvaluator {
 struct RaBitQCandidateDistanceEvaluator {
     RaBitQDistanceComputer& rq;
     const bool is_similarity;
+
+    void prefetch_id(storage_idx_t id) const {
+        prefetch_vector_payload(rq.codes, rq.code_size, id);
+    }
 
     template <typename GetThreshold, typename AddResult>
     size_t evaluate(
@@ -1155,10 +1212,12 @@ int search_from_candidates_fixVT(
         float d0 = 0;
         int v0 = candidates.pop_min(&d0);
 
-        if (do_dis_check) {
-            // tricky stopping condition: there are more that ef
+        if (do_dis_check && candidates.k > efSearch) {
+            // tricky stopping condition: there are more than ef
             // distances that are processed already that are smaller
-            // than d0
+            // than d0. Since d0 itself is in candidates.dis[0..k-1] and
+            // is not strictly better than d0, count_below(d0) <= k - 1,
+            // so count_below(d0) >= efSearch is impossible unless k > efSearch.
 
             int n_dis_below = candidates.count_below(d0);
             if (n_dis_below >= efSearch) {
@@ -1182,9 +1241,6 @@ int search_from_candidates_fixVT(
             jmax += 1;
         }
 
-        int counter = 0;
-        storage_idx_t saved_j[4];
-
         threshold = res.threshold;
 
         auto add_to_heap = [&](const size_t idx, const float dis) {
@@ -1199,25 +1255,42 @@ int search_from_candidates_fixVT(
             candidates.push(idx, dis);
         };
 
+        storage_idx_t unvis_stack[128];
+        std::vector<storage_idx_t> unvis_vec;
+        storage_idx_t* unvis = unvis_stack;
+        if (jmax - begin > 128) {
+            unvis_vec.resize(jmax - begin);
+            unvis = unvis_vec.data();
+        }
+        size_t n_unvis = 0;
         for (size_t j = begin; j < jmax; j++) {
             int v1 = hnsw.neighbors[j];
-
-            saved_j[counter] = v1;
-            counter += vt.set(v1) ? 1 : 0;
-
-            if (counter == 4) {
-                ndis += evaluator.evaluate(
-                        saved_j,
-                        counter,
-                        [&] { return threshold; },
-                        add_to_heap);
-                counter = 0;
+            if (vt.set(v1)) {
+                unvis[n_unvis++] = v1;
+                if (n_unvis <= 4) {
+                    evaluator.prefetch_id(v1);
+                }
             }
         }
 
-        if (counter > 0) {
+        size_t u = 0;
+        for (; u + 4 <= n_unvis; u += 4) {
+            for (size_t p = u + 4; p < std::min(u + 8, n_unvis); ++p) {
+                evaluator.prefetch_id(unvis[p]);
+            }
             ndis += evaluator.evaluate(
-                    saved_j, counter, [&] { return threshold; }, add_to_heap);
+                    unvis + u,
+                    4,
+                    [&] { return threshold; },
+                    add_to_heap);
+        }
+
+        if (u < n_unvis) {
+            ndis += evaluator.evaluate(
+                    unvis + u,
+                    static_cast<int>(n_unvis - u),
+                    [&] { return threshold; },
+                    add_to_heap);
         }
 
         nstep++;
@@ -1784,7 +1857,8 @@ HNSWStats search_impl(
 
     int ef = std::max(cur_efSearch, k);
     if (bounded_queue) {
-        MinimaxHeapT<HC_for<C>> candidates(ef);
+        static thread_local MinimaxHeapT<HC_for<C>> candidates(0);
+        candidates.reset(ef);
 
         candidates.push(nearest, d_nearest);
 
