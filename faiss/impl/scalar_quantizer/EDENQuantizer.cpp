@@ -296,6 +296,10 @@ struct EDENDistanceComputerBase : EDENFlatCodesDistanceComputer {
         FAISS_THROW_MSG("Not implemented");
     }
 
+    void set_centroid(const float* centroid_in) override {
+        centroid = centroid_in;
+    }
+
     void set_query_common(const float* x) {
         q = x;
         FAISS_ASSERT(x != nullptr);
@@ -537,6 +541,30 @@ void compute_code_dot_lut_batch_8_avx2(
         int lut_kind,
         size_t packed_size,
         float dots[8]);
+
+void compute_4bit_dots_8x1_avx2(
+        const float* q0,
+        const float* q1,
+        const float* q2,
+        const float* q3,
+        const float* q4,
+        const float* q5,
+        const float* q6,
+        const float* q7,
+        const uint8_t* c0,
+        const float* scalar_centroids,
+        size_t d,
+        float out[8]);
+
+void compute_4bit_dots_1x4_avx2(
+        const float* q0,
+        const uint8_t* c0,
+        const uint8_t* c1,
+        const uint8_t* c2,
+        const uint8_t* c3,
+        const float* scalar_centroids,
+        size_t d,
+        float out[4]);
 #endif
 
 #ifdef COMPILE_SIMD_AVX512
@@ -553,6 +581,47 @@ void compute_code_dot_lut_batch_16_avx512(
         int lut_kind,
         size_t packed_size,
         float dots[16]);
+
+void compute_4bit_dots_8x3_avx512(
+        const float* q0,
+        const float* q1,
+        const float* q2,
+        const float* q3,
+        const float* q4,
+        const float* q5,
+        const float* q6,
+        const float* q7,
+        const uint8_t* c0,
+        const uint8_t* c1,
+        const uint8_t* c2,
+        const float* scalar_centroids,
+        size_t d,
+        float out[24]);
+
+void compute_4bit_dots_8x2_avx512(
+        const float* q0,
+        const float* q1,
+        const float* q2,
+        const float* q3,
+        const float* q4,
+        const float* q5,
+        const float* q6,
+        const float* q7,
+        const uint8_t* c0,
+        const uint8_t* c1,
+        const float* scalar_centroids,
+        size_t d,
+        float out[16]);
+
+void compute_4bit_dots_1x4_avx512(
+        const float* q0,
+        const uint8_t* c0,
+        const uint8_t* c1,
+        const uint8_t* c2,
+        const uint8_t* c3,
+        const float* scalar_centroids,
+        size_t d,
+        float out[4]);
 #endif
 
 template <SIMDLevel SL>
@@ -880,6 +949,214 @@ EDENFlatCodesDistanceComputer* get_distance_computer(
                 return eden_distance::make_distance_computer_for_level<SL>(
                         metric_type, sq.d, sq.bits, scalar_centroids, centroid);
             });
+}
+
+void scan_4bit_multi_query(
+        size_t nq,
+        const float* dot_queries,
+        const float* query_bases,
+        const float* scalar_centroids,
+        size_t d,
+        size_t code_size,
+        size_t packed_size,
+        bool is_l2,
+        size_t list_size,
+        const uint8_t* codes,
+        const idx_t* ids,
+        InvertedListScanner::MultiQueryHits* hits) {
+    auto eval_push = [&](size_t qi,
+                         const EDENCodeFactors* f,
+                         float dot,
+                         idx_t id) {
+        if (is_l2) {
+            float dis = query_bases[qi] + f->l2_norm_term -
+                    2.0f * f->scale * dot;
+            if (dis < 0.0f) {
+                dis = 0.0f;
+            }
+            if (dis < hits[qi].threshold) {
+                hits[qi].dis.push_back(dis);
+                hits[qi].ids.push_back(id);
+            }
+        } else {
+            float dis = query_bases[qi] + f->scale * dot;
+            if (dis > hits[qi].threshold) {
+                hits[qi].dis.push_back(dis);
+                hits[qi].ids.push_back(id);
+            }
+        }
+    };
+
+    constexpr int LEVELS = (1 << int(SIMDLevel::NONE)) |
+            (1 << int(SIMDLevel::AVX2)) | (1 << int(SIMDLevel::AVX512));
+    with_selected_simd_levels<LEVELS>([&]<SIMDLevel SL>() {
+        size_t qi = 0;
+        if constexpr (SL == SIMDLevel::AVX512) {
+#ifdef COMPILE_SIMD_AVX512
+            for (; qi + 8 <= nq; qi += 8) {
+                const float* q0 = dot_queries + (qi + 0) * d;
+                const float* q1 = dot_queries + (qi + 1) * d;
+                const float* q2 = dot_queries + (qi + 2) * d;
+                const float* q3 = dot_queries + (qi + 3) * d;
+                const float* q4 = dot_queries + (qi + 4) * d;
+                const float* q5 = dot_queries + (qi + 5) * d;
+                const float* q6 = dot_queries + (qi + 6) * d;
+                const float* q7 = dot_queries + (qi + 7) * d;
+                size_t j = 0;
+                for (; j + 3 <= list_size; j += 3) {
+                    const uint8_t* c0 = codes + (j + 0) * code_size;
+                    const uint8_t* c1 = codes + (j + 1) * code_size;
+                    const uint8_t* c2 = codes + (j + 2) * code_size;
+                    float dots[24];
+                    eden_distance::compute_4bit_dots_8x3_avx512(
+                            q0, q1, q2, q3, q4, q5, q6, q7, c0, c1, c2,
+                            scalar_centroids, d, dots);
+                    const auto* f0 = reinterpret_cast<const EDENCodeFactors*>(
+                            c0 + packed_size);
+                    const auto* f1 = reinterpret_cast<const EDENCodeFactors*>(
+                            c1 + packed_size);
+                    const auto* f2 = reinterpret_cast<const EDENCodeFactors*>(
+                            c2 + packed_size);
+                    idx_t id0 = ids[j + 0], id1 = ids[j + 1], id2 = ids[j + 2];
+                    for (size_t q = 0; q < 8; ++q) {
+                        eval_push(qi + q, f0, dots[q * 3 + 0], id0);
+                        eval_push(qi + q, f1, dots[q * 3 + 1], id1);
+                        eval_push(qi + q, f2, dots[q * 3 + 2], id2);
+                    }
+                }
+                for (; j + 2 <= list_size; j += 2) {
+                    const uint8_t* c0 = codes + (j + 0) * code_size;
+                    const uint8_t* c1 = codes + (j + 1) * code_size;
+                    float dots[16];
+                    eden_distance::compute_4bit_dots_8x2_avx512(
+                            q0, q1, q2, q3, q4, q5, q6, q7, c0, c1,
+                            scalar_centroids, d, dots);
+                    const auto* f0 = reinterpret_cast<const EDENCodeFactors*>(
+                            c0 + packed_size);
+                    const auto* f1 = reinterpret_cast<const EDENCodeFactors*>(
+                            c1 + packed_size);
+                    idx_t id0 = ids[j + 0], id1 = ids[j + 1];
+                    for (size_t q = 0; q < 8; ++q) {
+                        eval_push(qi + q, f0, dots[q * 2 + 0], id0);
+                        eval_push(qi + q, f1, dots[q * 2 + 1], id1);
+                    }
+                }
+                for (; j < list_size; ++j) {
+                    const uint8_t* cj = codes + j * code_size;
+                    float dots[16];
+                    eden_distance::compute_4bit_dots_8x2_avx512(
+                            q0, q1, q2, q3, q4, q5, q6, q7, cj, cj,
+                            scalar_centroids, d, dots);
+                    const auto* fj = reinterpret_cast<const EDENCodeFactors*>(
+                            cj + packed_size);
+                    idx_t idj = ids[j];
+                    for (size_t q = 0; q < 8; ++q) {
+                        eval_push(qi + q, fj, dots[q * 2 + 0], idj);
+                    }
+                }
+            }
+            for (; qi < nq; ++qi) {
+                const float* q0 = dot_queries + qi * d;
+                size_t j = 0;
+                for (; j + 4 <= list_size; j += 4) {
+                    const uint8_t* c0 = codes + (j + 0) * code_size;
+                    const uint8_t* c1 = codes + (j + 1) * code_size;
+                    const uint8_t* c2 = codes + (j + 2) * code_size;
+                    const uint8_t* c3 = codes + (j + 3) * code_size;
+                    float dots[4];
+                    eden_distance::compute_4bit_dots_1x4_avx512(
+                            q0, c0, c1, c2, c3, scalar_centroids, d, dots);
+                    for (size_t v = 0; v < 4; ++v) {
+                        const auto* fv = reinterpret_cast<const EDENCodeFactors*>(
+                                codes + (j + v) * code_size + packed_size);
+                        eval_push(qi, fv, dots[v], ids[j + v]);
+                    }
+                }
+                for (; j < list_size; ++j) {
+                    const uint8_t* cj = codes + j * code_size;
+                    float dot = 0.0f;
+                    for (size_t dim = 0; dim < d; ++dim) {
+                        dot += q0[dim] *
+                                scalar_centroids[(cj[dim >> 1] >> ((dim & 1) * 4)) & 0x0f];
+                    }
+                    const auto* fj = reinterpret_cast<const EDENCodeFactors*>(
+                            cj + packed_size);
+                    eval_push(qi, fj, dot, ids[j]);
+                }
+            }
+#endif
+        } else if constexpr (SL == SIMDLevel::AVX2) {
+#ifdef COMPILE_SIMD_AVX2
+            for (; qi + 8 <= nq; qi += 8) {
+                const float* q0 = dot_queries + (qi + 0) * d;
+                const float* q1 = dot_queries + (qi + 1) * d;
+                const float* q2 = dot_queries + (qi + 2) * d;
+                const float* q3 = dot_queries + (qi + 3) * d;
+                const float* q4 = dot_queries + (qi + 4) * d;
+                const float* q5 = dot_queries + (qi + 5) * d;
+                const float* q6 = dot_queries + (qi + 6) * d;
+                const float* q7 = dot_queries + (qi + 7) * d;
+                for (size_t j = 0; j < list_size; ++j) {
+                    const uint8_t* cj = codes + j * code_size;
+                    float dots[8];
+                    eden_distance::compute_4bit_dots_8x1_avx2(
+                            q0, q1, q2, q3, q4, q5, q6, q7, cj,
+                            scalar_centroids, d, dots);
+                    const auto* fj = reinterpret_cast<const EDENCodeFactors*>(
+                            cj + packed_size);
+                    idx_t idj = ids[j];
+                    for (size_t q = 0; q < 8; ++q) {
+                        eval_push(qi + q, fj, dots[q], idj);
+                    }
+                }
+            }
+            for (; qi < nq; ++qi) {
+                const float* q0 = dot_queries + qi * d;
+                size_t j = 0;
+                for (; j + 4 <= list_size; j += 4) {
+                    const uint8_t* c0 = codes + (j + 0) * code_size;
+                    const uint8_t* c1 = codes + (j + 1) * code_size;
+                    const uint8_t* c2 = codes + (j + 2) * code_size;
+                    const uint8_t* c3 = codes + (j + 3) * code_size;
+                    float dots[4];
+                    eden_distance::compute_4bit_dots_1x4_avx2(
+                            q0, c0, c1, c2, c3, scalar_centroids, d, dots);
+                    for (size_t v = 0; v < 4; ++v) {
+                        const auto* fv = reinterpret_cast<const EDENCodeFactors*>(
+                                codes + (j + v) * code_size + packed_size);
+                        eval_push(qi, fv, dots[v], ids[j + v]);
+                    }
+                }
+                for (; j < list_size; ++j) {
+                    const uint8_t* cj = codes + j * code_size;
+                    float dot = 0.0f;
+                    for (size_t dim = 0; dim < d; ++dim) {
+                        dot += q0[dim] *
+                                scalar_centroids[(cj[dim >> 1] >> ((dim & 1) * 4)) & 0x0f];
+                    }
+                    const auto* fj = reinterpret_cast<const EDENCodeFactors*>(
+                            cj + packed_size);
+                    eval_push(qi, fj, dot, ids[j]);
+                }
+            }
+#endif
+        } else {
+            for (size_t q = 0; q < nq; ++q) {
+                const float* q0 = dot_queries + q * d;
+                for (size_t j = 0; j < list_size; ++j) {
+                    const uint8_t* cj = codes + j * code_size;
+                    float dot = 0.0f;
+                    for (size_t dim = 0; dim < d; ++dim) {
+                        dot += q0[dim] *
+                                scalar_centroids[(cj[dim >> 1] >> ((dim & 1) * 4)) & 0x0f];
+                    }
+                    const auto* fj = reinterpret_cast<const EDENCodeFactors*>(
+                            cj + packed_size);
+                    eval_push(q, fj, dot, ids[j]);
+                }
+            }
+        }
+    });
 }
 
 } // namespace eden_utils

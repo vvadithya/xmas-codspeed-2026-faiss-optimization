@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include <faiss/utils/popcount.h>
 #include <faiss/utils/simd_levels.h>
@@ -69,11 +70,459 @@ inline void bitwise_q4_batch_4(
 }
 
 template <>
+void bitwise_q4_batch_4<SIMDLevel::AVX2>(
+        const uint8_t* query,
+        const uint8_t* const* data,
+        size_t size,
+        BitwiseAndDotProductResult* results);
+
+template <>
+void bitwise_q4_batch_4<SIMDLevel::AVX512>(
+        const uint8_t* query,
+        const uint8_t* const* data,
+        size_t size,
+        BitwiseAndDotProductResult* results);
+
+template <>
 void bitwise_q4_batch_4<SIMDLevel::AVX512_VPOPCNT>(
         const uint8_t* query,
         const uint8_t* const* data,
         size_t size,
         BitwiseAndDotProductResult* results);
+
+/// Fused residual + L2sqr + min/max for query-centroid preparation.
+/// Computes out[i] = query[i] - centroid[i] (if centroid != nullptr),
+/// l2sqr = sum(out[i]^2), and optionally min/max of out[0..d-1].
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void subtract_centroid_l2_minmax(
+        const float* query,
+        const float* centroid,
+        size_t d,
+        float* out,
+        bool compute_minmax,
+        float& l2sqr,
+        float& mn,
+        float& mx) {
+    float s = 0.0f;
+    float lo = std::numeric_limits<float>::max();
+    float hi = std::numeric_limits<float>::lowest();
+    if (centroid != nullptr) {
+        for (size_t i = 0; i < d; ++i) {
+            float v = query[i] - centroid[i];
+            out[i] = v;
+            s += v * v;
+            if (compute_minmax) {
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+        }
+    } else {
+        const bool aliased = (query == out);
+        for (size_t i = 0; i < d; ++i) {
+            float v = query[i];
+            if (!aliased) {
+                out[i] = v;
+            }
+            s += v * v;
+            if (compute_minmax) {
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+        }
+    }
+    l2sqr = s;
+    if (compute_minmax) {
+        mn = lo;
+        mx = hi;
+    }
+}
+
+template <>
+void subtract_centroid_l2_minmax<SIMDLevel::AVX2>(
+        const float* query,
+        const float* centroid,
+        size_t d,
+        float* out,
+        bool compute_minmax,
+        float& l2sqr,
+        float& mn,
+        float& mx);
+
+template <>
+void subtract_centroid_l2_minmax<SIMDLevel::AVX512>(
+        const float* query,
+        const float* centroid,
+        size_t d,
+        float* out,
+        bool compute_minmax,
+        float& l2sqr,
+        float& mn,
+        float& mx);
+
+/// Fused out[i] = pre[i] + bf * ip[i] (16 floats) + min/max in registers.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void fvec_madd_minmax_16(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx) {
+    float lo = std::numeric_limits<float>::max();
+    float hi = std::numeric_limits<float>::lowest();
+    for (size_t i = 0; i < 16; ++i) {
+        float v = pre[i] + bf * ip[i];
+        out[i] = v;
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+    mn = lo;
+    mx = hi;
+}
+
+template <>
+void fvec_madd_minmax_16<SIMDLevel::AVX2>(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx);
+
+template <>
+void fvec_madd_minmax_16<SIMDLevel::AVX512>(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx);
+
+/// Direct closed-form RaBitQ FastScan subset-sum LUT quantization to uint8
+/// without materializing an intermediate float LUT table.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void rabitq_fs_build_lut_u8(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out) {
+    const float sc1 = a * c1;
+    const float sc2 = a * c2;
+    for (size_t m = 0; m < M; ++m) {
+        const size_t ds = m * 4;
+        const float sv0 = (ds + 0 < d) ? (sc1 * rqq[ds + 0] + sc2) : 0.0f;
+        const float sv1 = (ds + 1 < d) ? (sc1 * rqq[ds + 1] + sc2) : 0.0f;
+        const float sv2 = (ds + 2 < d) ? (sc1 * rqq[ds + 2] + sc2) : 0.0f;
+        const float sv3 = (ds + 3 < d) ? (sc1 * rqq[ds + 3] + sc2) : 0.0f;
+        const float base = -(std::min(0.0f, sv0) + std::min(0.0f, sv1) +
+                             std::min(0.0f, sv2) + std::min(0.0f, sv3));
+        float tmp[16];
+        tmp[0] = base;
+        tmp[1] = base + sv0;
+        tmp[2] = base + sv1;
+        tmp[3] = base + sv0 + sv1;
+        tmp[4] = base + sv2;
+        tmp[5] = base + sv0 + sv2;
+        tmp[6] = base + sv1 + sv2;
+        tmp[7] = base + sv0 + sv1 + sv2;
+        tmp[8] = base + sv3;
+        tmp[9] = base + sv0 + sv3;
+        tmp[10] = base + sv1 + sv3;
+        tmp[11] = base + sv0 + sv1 + sv3;
+        tmp[12] = base + sv2 + sv3;
+        tmp[13] = base + sv0 + sv2 + sv3;
+        tmp[14] = base + sv1 + sv2 + sv3;
+        tmp[15] = base + sv0 + sv1 + sv2 + sv3;
+        uint8_t* dst = out + m * 16;
+        for (size_t k = 0; k < 16; ++k) {
+            int iv = static_cast<int>(tmp[k] + 0.5f);
+            dst[k] = static_cast<uint8_t>(std::max(0, std::min(255, iv)));
+        }
+    }
+}
+
+template <>
+void rabitq_fs_build_lut_u8<SIMDLevel::AVX2>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out);
+
+template <>
+void rabitq_fs_build_lut_u8<SIMDLevel::AVX512>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out);
+
+/// Compute closed-form RaBitQ FastScan subset-sum bias, total span, and max
+/// 4-dim subquantizer span directly from quantized query bytes `rqq[0..d-1]`.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void rabitq_fs_minmax_span(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    float b_j = 0.0f;
+    float span_j = 0.0f;
+    float max_sp = -std::numeric_limits<float>::infinity();
+    const size_t full_M = d / 4;
+    for (size_t m = 0; m < full_M; ++m) {
+        const uint8_t* rp = rqq + m * 4;
+        const float v0 = c1 * rp[0] + c2;
+        const float v1 = c1 * rp[1] + c2;
+        const float v2 = c1 * rp[2] + c2;
+        const float v3 = c1 * rp[3] + c2;
+        const float mn = std::min(0.0f, v0) + std::min(0.0f, v1) +
+                std::min(0.0f, v2) + std::min(0.0f, v3);
+        const float sp =
+                std::abs(v0) + std::abs(v1) + std::abs(v2) + std::abs(v3);
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+    for (size_t m = full_M; m < M; ++m) {
+        const size_t ds = m * 4;
+        float mn = 0.0f;
+        float sp = 0.0f;
+        for (size_t k = 0; k < 4 && ds + k < d; ++k) {
+            const float vk = c1 * rqq[ds + k] + c2;
+            mn += std::min(0.0f, vk);
+            sp += std::abs(vk);
+        }
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+    b_out = b_j;
+    span_out = span_j;
+    max_span_out = max_sp;
+}
+
+template <>
+void rabitq_fs_minmax_span<SIMDLevel::AVX2>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out);
+
+template <>
+void rabitq_fs_minmax_span<SIMDLevel::AVX512>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out);
+
+/// Fused single-pass non-centered RaBitQFastScan query quantization + subset-sum
+/// min/span computation (reads rq[0..d-1] once, writes rqq[0..d-1], returns
+/// sum_qq, b_out, span_out, and max_span_out).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void quantize_and_minmax_span_fs(
+        const float* rq,
+        size_t d,
+        size_t M,
+        float v_min,
+        float inv_delta,
+        uint8_t max_code,
+        float c1,
+        float c2,
+        uint8_t* rqq,
+        size_t& sum_qq,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    size_t sq = 0;
+    const float max_f = static_cast<float>(max_code);
+    for (size_t i = 0; i < d; ++i) {
+        float sc = (rq[i] - v_min) * inv_delta;
+        if (sc < 0.0f) {
+            sc = 0.0f;
+        } else if (sc > max_f) {
+            sc = max_f;
+        }
+        uint8_t qv = static_cast<uint8_t>(static_cast<int>(sc + 0.5f));
+        rqq[i] = qv;
+        sq += qv;
+    }
+    sum_qq = sq;
+    rabitq_fs_minmax_span<SL>(
+            rqq, d, M, c1, c2, b_out, span_out, max_span_out);
+}
+
+template <>
+void quantize_and_minmax_span_fs<SIMDLevel::AVX2>(
+        const float* rq,
+        size_t d,
+        size_t M,
+        float v_min,
+        float inv_delta,
+        uint8_t max_code,
+        float c1,
+        float c2,
+        uint8_t* rqq,
+        size_t& sum_qq,
+        float& b_out,
+        float& span_out,
+        float& max_span_out);
+
+template <>
+void quantize_and_minmax_span_fs<SIMDLevel::AVX512>(
+        const float* rq,
+        size_t d,
+        size_t M,
+        float v_min,
+        float inv_delta,
+        uint8_t max_code,
+        float c1,
+        float c2,
+        uint8_t* rqq,
+        size_t& sum_qq,
+        float& b_out,
+        float& span_out,
+        float& max_span_out);
+
+/// Fused single-pass non-centered qb==4 RaBitQ quantization + bitplane
+/// rearrangement (reads rq[0..d-1] once, writes 4 bitplanes directly into
+/// rearranged_out[4 * ((d+7)/8)] without intermediate rqq buffer).
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline void quantize_and_rearrange_q4(
+        const float* rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* rearranged_out,
+        size_t& sum_qq) {
+    const size_t offset = (d + 7) / 8;
+    std::memset(rearranged_out, 0, offset * 4);
+    size_t acc = 0;
+    for (size_t i = 0; i < d; ++i) {
+        float scaled = (rq[i] - v_min) * inv_delta;
+        if (scaled < 0.0f) {
+            scaled = 0.0f;
+        } else if (scaled > 15.0f) {
+            scaled = 15.0f;
+        }
+        uint8_t qv = static_cast<uint8_t>(static_cast<int>(scaled + 0.5f));
+        acc += qv;
+        const size_t bi = i >> 3;
+        const uint8_t bit = static_cast<uint8_t>(1u << (i & 7));
+        if (qv & 1u) {
+            rearranged_out[0 * offset + bi] |= bit;
+        }
+        if (qv & 2u) {
+            rearranged_out[1 * offset + bi] |= bit;
+        }
+        if (qv & 4u) {
+            rearranged_out[2 * offset + bi] |= bit;
+        }
+        if (qv & 8u) {
+            rearranged_out[3 * offset + bi] |= bit;
+        }
+    }
+    sum_qq = acc;
+}
+
+template <>
+void quantize_and_rearrange_q4<SIMDLevel::AVX2>(
+        const float* rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* rearranged_out,
+        size_t& sum_qq);
+
+template <>
+void quantize_and_rearrange_q4<SIMDLevel::AVX512>(
+        const float* rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* rearranged_out,
+        size_t& sum_qq);
+
+/// Evaluate up to 32 1-bit RaBitQFastScan L2 distances from uint16 FastScan
+/// sums and packed SignBitFactors ({or_minus_c_l2sqr, dp_multiplier}),
+/// returning only lanes strictly below `thresh`.
+template <SIMDLevel SL = SINGLE_SIMD_LEVEL>
+inline int rabitq_fs_eval_32_l2(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx) {
+    int nhits = 0;
+    const float* facs = reinterpret_cast<const float*>(aux_base);
+    for (size_t j = 0; j < max_pos; ++j) {
+        const float norm_d = d32tab[j] * one_a + bias;
+        const float final_dot = norm_d - c34;
+        const float o_l2 = facs[2 * j];
+        const float dp_m = facs[2 * j + 1];
+        const float adj =
+                std::max(0.0f, o_l2 + qr_to_c - 2.0f * dp_m * final_dot);
+        if (adj < thresh) {
+            out_dis[nhits] = adj;
+            out_idx[nhits] = static_cast<uint8_t>(j);
+            nhits++;
+        }
+    }
+    return nhits;
+}
+
+template <>
+int rabitq_fs_eval_32_l2<SIMDLevel::AVX2>(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx);
+
+template <>
+int rabitq_fs_eval_32_l2<SIMDLevel::AVX512>(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx);
 
 /**
  * Compute dot product between query and binary data using popcount on XOR.

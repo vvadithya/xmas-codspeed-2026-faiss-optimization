@@ -62,10 +62,22 @@ struct MinimaxHeapT {
             if (ids[0] != -1) {
                 --nvalid;
             }
-            faiss::heap_pop<HC>(k--, dis.data(), ids.data());
+            faiss::heap_replace_top<HC>(k, dis.data(), ids.data(), v, i);
+            ++nvalid;
+            return;
         }
         faiss::heap_push<HC>(++k, dis.data(), ids.data(), v, i);
         ++nvalid;
+    }
+
+    void reset(int n_in) {
+        n = n_in;
+        k = 0;
+        nvalid = 0;
+        if (static_cast<int>(ids.size()) < n_in) {
+            ids.resize(n_in);
+            dis.resize(n_in);
+        }
     }
 
     float max() const {

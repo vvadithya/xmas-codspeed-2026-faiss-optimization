@@ -479,6 +479,532 @@ BitwiseAndDotProductResult bitwise_and_dot_product_with_popcount<
 }
 
 template <>
+void bitwise_q4_batch_4<SIMDLevel::AVX512>(
+        const uint8_t* query,
+        const uint8_t* const* data,
+        size_t size,
+        BitwiseAndDotProductResult* results) {
+    const __m512i lookup = get_lookup_512();
+    const __m512i low_mask = _mm512_set1_epi8(0x0f);
+    const __m512i zero = _mm512_setzero_si512();
+
+    auto pop_bytes = [&](__m512i v) -> __m512i {
+        const __m512i lo = _mm512_and_si512(v, low_mask);
+        const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), low_mask);
+        return _mm512_add_epi8(
+                _mm512_shuffle_epi8(lookup, lo),
+                _mm512_shuffle_epi8(lookup, hi));
+    };
+
+    __m512i dots[4] = {zero, zero, zero, zero};
+    __m512i pops[4] = {zero, zero, zero, zero};
+    for (size_t off = 0; off < size; off += 64) {
+        const size_t count = std::min(size - off, size_t(64));
+        const __mmask64 mask =
+                count == 64 ? ~__mmask64(0) : (__mmask64(1) << count) - 1;
+        __m512i x[4];
+        for (int i = 0; i < 4; ++i) {
+            x[i] = _mm512_maskz_loadu_epi8(mask, data[i] + off);
+            pops[i] = _mm512_add_epi64(
+                    pops[i], _mm512_sad_epu8(zero, pop_bytes(x[i])));
+        }
+        __m512i q3 = _mm512_maskz_loadu_epi8(mask, query + 3 * size + off);
+        __m512i q2 = _mm512_maskz_loadu_epi8(mask, query + 2 * size + off);
+        __m512i q1 = _mm512_maskz_loadu_epi8(mask, query + 1 * size + off);
+        __m512i q0 = _mm512_maskz_loadu_epi8(mask, query + 0 * size + off);
+        for (int i = 0; i < 4; ++i) {
+            __m512i acc8 = pop_bytes(_mm512_and_si512(q3, x[i]));
+            acc8 = _mm512_add_epi8(
+                    _mm512_add_epi8(acc8, acc8),
+                    pop_bytes(_mm512_and_si512(q2, x[i])));
+            acc8 = _mm512_add_epi8(
+                    _mm512_add_epi8(acc8, acc8),
+                    pop_bytes(_mm512_and_si512(q1, x[i])));
+            acc8 = _mm512_add_epi8(
+                    _mm512_add_epi8(acc8, acc8),
+                    pop_bytes(_mm512_and_si512(q0, x[i])));
+            dots[i] = _mm512_add_epi64(dots[i], _mm512_sad_epu8(zero, acc8));
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        results[i] = {
+                static_cast<uint64_t>(_mm512_reduce_add_epi64(dots[i])),
+                static_cast<uint64_t>(_mm512_reduce_add_epi64(pops[i]))};
+    }
+}
+
+template <>
+void subtract_centroid_l2_minmax<SIMDLevel::AVX512>(
+        const float* query,
+        const float* centroid,
+        size_t d,
+        float* out,
+        bool compute_minmax,
+        float& l2sqr,
+        float& mn,
+        float& mx) {
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    __m512 vmin = _mm512_set1_ps(std::numeric_limits<float>::max());
+    __m512 vmax = _mm512_set1_ps(std::numeric_limits<float>::lowest());
+    size_t i = 0;
+    if (centroid != nullptr) {
+        for (; i + 32 <= d; i += 32) {
+            __m512 v0 = _mm512_sub_ps(
+                    _mm512_loadu_ps(query + i), _mm512_loadu_ps(centroid + i));
+            __m512 v1 = _mm512_sub_ps(
+                    _mm512_loadu_ps(query + i + 16),
+                    _mm512_loadu_ps(centroid + i + 16));
+            _mm512_storeu_ps(out + i, v0);
+            _mm512_storeu_ps(out + i + 16, v1);
+            acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+            acc1 = _mm512_fmadd_ps(v1, v1, acc1);
+            if (compute_minmax) {
+                vmin = _mm512_min_ps(vmin, _mm512_min_ps(v0, v1));
+                vmax = _mm512_max_ps(vmax, _mm512_max_ps(v0, v1));
+            }
+        }
+        for (; i + 16 <= d; i += 16) {
+            __m512 v0 = _mm512_sub_ps(
+                    _mm512_loadu_ps(query + i), _mm512_loadu_ps(centroid + i));
+            _mm512_storeu_ps(out + i, v0);
+            acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+            if (compute_minmax) {
+                vmin = _mm512_min_ps(vmin, v0);
+                vmax = _mm512_max_ps(vmax, v0);
+            }
+        }
+    } else {
+        const bool aliased = (query == out);
+        for (; i + 32 <= d; i += 32) {
+            __m512 v0 = _mm512_loadu_ps(query + i);
+            __m512 v1 = _mm512_loadu_ps(query + i + 16);
+            if (!aliased) {
+                _mm512_storeu_ps(out + i, v0);
+                _mm512_storeu_ps(out + i + 16, v1);
+            }
+            acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+            acc1 = _mm512_fmadd_ps(v1, v1, acc1);
+            if (compute_minmax) {
+                vmin = _mm512_min_ps(vmin, _mm512_min_ps(v0, v1));
+                vmax = _mm512_max_ps(vmax, _mm512_max_ps(v0, v1));
+            }
+        }
+        for (; i + 16 <= d; i += 16) {
+            __m512 v0 = _mm512_loadu_ps(query + i);
+            if (!aliased) {
+                _mm512_storeu_ps(out + i, v0);
+            }
+            acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+            if (compute_minmax) {
+                vmin = _mm512_min_ps(vmin, v0);
+                vmax = _mm512_max_ps(vmax, v0);
+            }
+        }
+    }
+    float s = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+    float lo = compute_minmax ? _mm512_reduce_min_ps(vmin) : 0.0f;
+    float hi = compute_minmax ? _mm512_reduce_max_ps(vmax) : 0.0f;
+    for (; i < d; ++i) {
+        float v = centroid ? (query[i] - centroid[i]) : query[i];
+        if (centroid || query != out) {
+            out[i] = v;
+        }
+        s += v * v;
+        if (compute_minmax) {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+    }
+    l2sqr = s;
+    if (compute_minmax) {
+        mn = lo;
+        mx = hi;
+    }
+}
+
+template <>
+void fvec_madd_minmax_16<SIMDLevel::AVX512>(
+        const float* pre,
+        const float* ip,
+        float bf,
+        float* out,
+        float& mn,
+        float& mx) {
+    const __m512 v = _mm512_fmadd_ps(
+            _mm512_set1_ps(bf), _mm512_loadu_ps(ip), _mm512_loadu_ps(pre));
+    _mm512_storeu_ps(out, v);
+    mn = _mm512_reduce_min_ps(v);
+    mx = _mm512_reduce_max_ps(v);
+}
+
+template <>
+void rabitq_fs_build_lut_u8<SIMDLevel::AVX512>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float a,
+        uint8_t* out) {
+    const float sc1 = a * c1;
+    const float sc2 = a * c2;
+    const __m512 half = _mm512_set1_ps(0.5f);
+    const __m512i zero = _mm512_setzero_si512();
+    const size_t full_M = d / 4;
+    for (size_t m = 0; m < M; ++m) {
+        float sv0 = 0.0f, sv1 = 0.0f, sv2 = 0.0f, sv3 = 0.0f;
+        if (m < full_M) {
+            const uint8_t* rp = rqq + m * 4;
+            sv0 = sc1 * rp[0] + sc2;
+            sv1 = sc1 * rp[1] + sc2;
+            sv2 = sc1 * rp[2] + sc2;
+            sv3 = sc1 * rp[3] + sc2;
+        } else {
+            const size_t ds = m * 4;
+            if (ds + 0 < d) {
+                sv0 = sc1 * rqq[ds + 0] + sc2;
+            }
+            if (ds + 1 < d) {
+                sv1 = sc1 * rqq[ds + 1] + sc2;
+            }
+            if (ds + 2 < d) {
+                sv2 = sc1 * rqq[ds + 2] + sc2;
+            }
+            if (ds + 3 < d) {
+                sv3 = sc1 * rqq[ds + 3] + sc2;
+            }
+        }
+        const float base = -(std::min(0.0f, sv0) + std::min(0.0f, sv1) +
+                             std::min(0.0f, sv2) + std::min(0.0f, sv3));
+        __m512 s = _mm512_set1_ps(base);
+        s = _mm512_mask_add_ps(
+                s, static_cast<__mmask16>(0xAAAAu), s, _mm512_set1_ps(sv0));
+        s = _mm512_mask_add_ps(
+                s, static_cast<__mmask16>(0xCCCCu), s, _mm512_set1_ps(sv1));
+        s = _mm512_mask_add_ps(
+                s, static_cast<__mmask16>(0xF0F0u), s, _mm512_set1_ps(sv2));
+        s = _mm512_mask_add_ps(
+                s, static_cast<__mmask16>(0xFF00u), s, _mm512_set1_ps(sv3));
+        const __m512i rounded = _mm512_max_epi32(
+                _mm512_cvttps_epi32(_mm512_add_ps(s, half)), zero);
+        _mm_storeu_si128(
+                reinterpret_cast<__m128i*>(out + m * 16),
+                _mm512_cvtusepi32_epi8(rounded));
+    }
+}
+
+template <>
+int rabitq_fs_eval_32_l2<SIMDLevel::AVX512>(
+        const uint16_t* d32tab,
+        const uint8_t* aux_base,
+        size_t max_pos,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        float thresh,
+        float* out_dis,
+        uint8_t* out_idx) {
+    const __m512 v_one_a = _mm512_set1_ps(one_a);
+    const __m512 v_bias = _mm512_set1_ps(bias);
+    const __m512 v_c34 = _mm512_set1_ps(c34);
+    const __m512 v_qr = _mm512_set1_ps(qr_to_c);
+    const __m512 v_neg2 = _mm512_set1_ps(-2.0f);
+    const __m512 v_zero = _mm512_setzero_ps();
+    const __m512 v_thr = _mm512_set1_ps(thresh);
+    const __m512i idx_even = _mm512_setr_epi32(
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i idx_odd = _mm512_setr_epi32(
+            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const float* facs = reinterpret_cast<const float*>(aux_base);
+
+    int nhits = 0;
+    size_t j = 0;
+    for (; j + 16 <= max_pos; j += 16) {
+        const __m256i d16_u16 =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(d32tab + j));
+        const __m512 d16 = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(d16_u16));
+        const __m512 norm_d = _mm512_fmadd_ps(d16, v_one_a, v_bias);
+        const __m512 fdot = _mm512_sub_ps(norm_d, v_c34);
+
+        const __m512 p0 = _mm512_loadu_ps(facs + 2 * j);
+        const __m512 p1 = _mm512_loadu_ps(facs + 2 * j + 16);
+        const __m512 o_l2 = _mm512_permutex2var_ps(p0, idx_even, p1);
+        const __m512 dp_m = _mm512_permutex2var_ps(p0, idx_odd, p1);
+
+        const __m512 pre = _mm512_fmadd_ps(
+                _mm512_mul_ps(v_neg2, dp_m), fdot, _mm512_add_ps(o_l2, v_qr));
+        const __m512 adj = _mm512_max_ps(v_zero, pre);
+        uint32_t mask = static_cast<uint32_t>(
+                _mm512_cmp_ps_mask(adj, v_thr, _CMP_LT_OQ));
+        if (mask != 0) {
+            alignas(64) float tmp[16];
+            _mm512_store_ps(tmp, adj);
+            while (mask != 0) {
+                int bit = __builtin_ctz(mask);
+                out_dis[nhits] = tmp[bit];
+                out_idx[nhits] = static_cast<uint8_t>(j + bit);
+                nhits++;
+                mask &= mask - 1;
+            }
+        }
+    }
+    for (; j < max_pos; ++j) {
+        const float norm_d = d32tab[j] * one_a + bias;
+        const float final_dot = norm_d - c34;
+        const float adj = std::max(
+                0.0f,
+                facs[2 * j] + qr_to_c - 2.0f * facs[2 * j + 1] * final_dot);
+        if (adj < thresh) {
+            out_dis[nhits] = adj;
+            out_idx[nhits] = static_cast<uint8_t>(j);
+            nhits++;
+        }
+    }
+    return nhits;
+}
+
+template <>
+void rabitq_fs_minmax_span<SIMDLevel::AVX512>(
+        const uint8_t* rqq,
+        size_t d,
+        size_t M,
+        float c1,
+        float c2,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    const __m512 vc1 = _mm512_set1_ps(c1);
+    const __m512 vc2 = _mm512_set1_ps(c2);
+    const __m512 v_zero = _mm512_setzero_ps();
+    const __m512i v_abs_mask = _mm512_set1_epi32(0x7fffffff);
+    __m512 v_b = _mm512_setzero_ps();
+    __m512 v_span = _mm512_setzero_ps();
+    __m512 v_max_span =
+            _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+
+    const size_t full_M = d / 4;
+    const size_t d16 = (full_M / 4) * 16;
+    size_t i = 0;
+    for (; i < d16; i += 16) {
+        const __m128i b16 =
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(rqq + i));
+        const __m512 f16 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(b16));
+        const __m512 v = _mm512_fmadd_ps(vc1, f16, vc2);
+        v_b = _mm512_add_ps(v_b, _mm512_min_ps(v_zero, v));
+        const __m512 av = _mm512_castsi512_ps(
+                _mm512_and_si512(_mm512_castps_si512(v), v_abs_mask));
+        v_span = _mm512_add_ps(v_span, av);
+        const __m512 s2 = _mm512_add_ps(
+                av, _mm512_shuffle_ps(av, av, _MM_SHUFFLE(1, 0, 3, 2)));
+        const __m512 s4 = _mm512_add_ps(
+                s2, _mm512_shuffle_ps(s2, s2, _MM_SHUFFLE(2, 3, 0, 1)));
+        v_max_span = _mm512_max_ps(v_max_span, s4);
+    }
+
+    float b_j = _mm512_reduce_add_ps(v_b);
+    float span_j = _mm512_reduce_add_ps(v_span);
+    float max_sp = _mm512_reduce_max_ps(v_max_span);
+
+    for (size_t m = i / 4; m < M; ++m) {
+        const size_t ds = m * 4;
+        float mn = 0.0f;
+        float sp = 0.0f;
+        for (size_t k = 0; k < 4 && ds + k < d; ++k) {
+            const float vk = c1 * rqq[ds + k] + c2;
+            mn += std::min(0.0f, vk);
+            sp += std::abs(vk);
+        }
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+
+    b_out = b_j;
+    span_out = span_j;
+    max_span_out = max_sp;
+}
+
+template <>
+void quantize_and_minmax_span_fs<SIMDLevel::AVX512>(
+        const float* rq,
+        size_t d,
+        size_t M,
+        float v_min,
+        float inv_delta,
+        uint8_t max_code,
+        float c1,
+        float c2,
+        uint8_t* rqq,
+        size_t& sum_qq,
+        float& b_out,
+        float& span_out,
+        float& max_span_out) {
+    const __m512 inv_delta_vec = _mm512_set1_ps(inv_delta);
+    const __m512 v_min_inv = _mm512_set1_ps(v_min * inv_delta);
+    const __m512 v_zero = _mm512_setzero_ps();
+    const __m512 max_code_ps = _mm512_set1_ps(static_cast<float>(max_code));
+    const __m512 vc1 = _mm512_set1_ps(c1);
+    const __m512 vc2 = _mm512_set1_ps(c2);
+    const __m512i v_abs_mask = _mm512_set1_epi32(0x7fffffff);
+
+    __m512i v_sum = _mm512_setzero_si512();
+    __m512 v_b = _mm512_setzero_ps();
+    __m512 v_span = _mm512_setzero_ps();
+    __m512 v_max_span =
+            _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+
+    const size_t full_M = d / 4;
+    const size_t d16 = (full_M / 4) * 16;
+    size_t i = 0;
+    for (; i < d16; i += 16) {
+        const __m512 vals = _mm512_loadu_ps(rq + i);
+        __m512 scaled = _mm512_fmsub_ps(vals, inv_delta_vec, v_min_inv);
+        scaled = _mm512_min_ps(_mm512_max_ps(scaled, v_zero), max_code_ps);
+        const __m512i rounded = round_nonnegative_ps_to_i32(scaled);
+        v_sum = _mm512_add_epi32(v_sum, rounded);
+        store_i32_as_u8_16(rounded, rqq + i);
+
+        const __m512 f16 = _mm512_cvtepi32_ps(rounded);
+        const __m512 v = _mm512_fmadd_ps(vc1, f16, vc2);
+        v_b = _mm512_add_ps(v_b, _mm512_min_ps(v_zero, v));
+        const __m512 av = _mm512_castsi512_ps(
+                _mm512_and_si512(_mm512_castps_si512(v), v_abs_mask));
+        v_span = _mm512_add_ps(v_span, av);
+        const __m512 s2 = _mm512_add_ps(
+                av, _mm512_shuffle_ps(av, av, _MM_SHUFFLE(1, 0, 3, 2)));
+        const __m512 s4 = _mm512_add_ps(
+                s2, _mm512_shuffle_ps(s2, s2, _MM_SHUFFLE(2, 3, 0, 1)));
+        v_max_span = _mm512_max_ps(v_max_span, s4);
+    }
+
+    size_t sq = static_cast<size_t>(_mm512_reduce_add_epi32(v_sum));
+    float b_j = _mm512_reduce_add_ps(v_b);
+    float span_j = _mm512_reduce_add_ps(v_span);
+    float max_sp = _mm512_reduce_max_ps(v_max_span);
+
+    for (size_t k = i; k < d; ++k) {
+        float sc = (rq[k] - v_min) * inv_delta;
+        if (sc < 0.0f) {
+            sc = 0.0f;
+        } else if (sc > static_cast<float>(max_code)) {
+            sc = static_cast<float>(max_code);
+        }
+        uint8_t qv = static_cast<uint8_t>(static_cast<int>(sc + 0.5f));
+        rqq[k] = qv;
+        sq += qv;
+    }
+    for (size_t m = i / 4; m < M; ++m) {
+        const size_t ds = m * 4;
+        float mn = 0.0f;
+        float sp = 0.0f;
+        for (size_t k = 0; k < 4 && ds + k < d; ++k) {
+            const float vk = c1 * rqq[ds + k] + c2;
+            mn += std::min(0.0f, vk);
+            sp += std::abs(vk);
+        }
+        if (sp > max_sp) {
+            max_sp = sp;
+        }
+        b_j += mn;
+        span_j += sp;
+    }
+
+    sum_qq = sq;
+    b_out = b_j;
+    span_out = span_j;
+    max_span_out = max_sp;
+}
+
+template <>
+void quantize_and_rearrange_q4<SIMDLevel::AVX512>(
+        const float* rq,
+        size_t d,
+        float v_min,
+        float inv_delta,
+        uint8_t* rearranged_out,
+        size_t& sum_qq) {
+    const size_t offset = (d + 7) / 8;
+    const __m512 inv_delta_vec = _mm512_set1_ps(inv_delta);
+    const __m512 v_min_inv = _mm512_set1_ps(v_min * inv_delta);
+    const __m512 v_zero = _mm512_setzero_ps();
+    const __m512 max_code_ps = _mm512_set1_ps(15.0f);
+    const __m512i m0 = _mm512_set1_epi8(1);
+    const __m512i m1 = _mm512_set1_epi8(2);
+    const __m512i m2 = _mm512_set1_epi8(4);
+    const __m512i m3 = _mm512_set1_epi8(8);
+
+    __m512i v_sum = _mm512_setzero_si512();
+    size_t i = 0;
+    for (; i + 64 <= d; i += 64) {
+        auto quant16 = [&](size_t off) -> __m128i {
+            __m512 sc = _mm512_fmsub_ps(
+                    _mm512_loadu_ps(rq + off), inv_delta_vec, v_min_inv);
+            sc = _mm512_min_ps(_mm512_max_ps(sc, v_zero), max_code_ps);
+            __m512i r = round_nonnegative_ps_to_i32(sc);
+            v_sum = _mm512_add_epi32(v_sum, r);
+            return _mm512_cvtusepi32_epi8(r);
+        };
+        __m128i b0 = quant16(i + 0);
+        __m128i b1 = quant16(i + 16);
+        __m128i b2 = quant16(i + 32);
+        __m128i b3 = quant16(i + 48);
+        __m512i vals = _mm512_inserti32x4(
+                _mm512_inserti32x4(
+                        _mm512_inserti32x4(_mm512_castsi128_si512(b0), b1, 1),
+                        b2,
+                        2),
+                b3,
+                3);
+        const size_t boff = i >> 3;
+        __mmask64 p0 = _mm512_test_epi8_mask(vals, m0);
+        __mmask64 p1 = _mm512_test_epi8_mask(vals, m1);
+        __mmask64 p2 = _mm512_test_epi8_mask(vals, m2);
+        __mmask64 p3 = _mm512_test_epi8_mask(vals, m3);
+        std::memcpy(rearranged_out + 0 * offset + boff, &p0, 8);
+        std::memcpy(rearranged_out + 1 * offset + boff, &p1, 8);
+        std::memcpy(rearranged_out + 2 * offset + boff, &p2, 8);
+        std::memcpy(rearranged_out + 3 * offset + boff, &p3, 8);
+    }
+
+    size_t sq = static_cast<size_t>(_mm512_reduce_add_epi32(v_sum));
+    if (i < d) {
+        const size_t rem_bytes = offset - (i >> 3);
+        for (size_t bp = 0; bp < 4; ++bp) {
+            std::memset(rearranged_out + bp * offset + (i >> 3), 0, rem_bytes);
+        }
+        for (; i < d; ++i) {
+            float sc = (rq[i] - v_min) * inv_delta;
+            if (sc < 0.0f) {
+                sc = 0.0f;
+            } else if (sc > 15.0f) {
+                sc = 15.0f;
+            }
+            uint8_t qv = static_cast<uint8_t>(static_cast<int>(sc + 0.5f));
+            sq += qv;
+            const size_t bi = i >> 3;
+            const uint8_t bit = static_cast<uint8_t>(1u << (i & 7));
+            if (qv & 1u) {
+                rearranged_out[0 * offset + bi] |= bit;
+            }
+            if (qv & 2u) {
+                rearranged_out[1 * offset + bi] |= bit;
+            }
+            if (qv & 4u) {
+                rearranged_out[2 * offset + bi] |= bit;
+            }
+            if (qv & 8u) {
+                rearranged_out[3 * offset + bi] |= bit;
+            }
+        }
+    }
+    sum_qq = sq;
+}
+
+template <>
 uint64_t bitwise_xor_dot_product<SIMDLevel::AVX512>(
         const uint8_t* query,
         const uint8_t* data,
@@ -697,25 +1223,46 @@ inline float ip_bitplane_avx512(
         size_t d,
         size_t ex_bits,
         float cb) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
     const __m512 v_cb = _mm512_set1_ps(cb);
     const BitplaneTablesAVX512 tables(ex_bits);
+    const __m512 v_cb_sw = _mm512_add_ps(v_cb, tables.sign_weight);
 
     size_t i = 0;
+    for (; i + 32 <= d; i += 32) {
+        uint32_t sb32 = 0;
+        memcpy(&sb32, sign_bits + (i / 8), sizeof(uint32_t));
+        __m512 base0 = _mm512_mask_mov_ps(
+                v_cb, static_cast<__mmask16>(sb32 & 0xffffu), v_cb_sw);
+        __m512 base1 = _mm512_mask_mov_ps(
+                v_cb, static_cast<__mmask16>(sb32 >> 16), v_cb_sw);
+
+        uint64_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+        memcpy(&lo0, ex_code + (i / 8) * ex_bits, sizeof(uint64_t));
+        memcpy(&hi0, ex_code + ((i / 8) + 1) * ex_bits, sizeof(uint64_t));
+        memcpy(&lo1, ex_code + ((i / 8) + 2) * ex_bits, sizeof(uint64_t));
+        memcpy(&hi1, ex_code + ((i / 8) + 3) * ex_bits, sizeof(uint64_t));
+        __m512 recon0 = add_bitplanes_avx512(base0, lo0, hi0, tables);
+        __m512 recon1 = add_bitplanes_avx512(base1, lo1, hi1, tables);
+
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(rotated_q + i), recon0, acc0);
+        acc1 = _mm512_fmadd_ps(
+                _mm512_loadu_ps(rotated_q + i + 16), recon1, acc1);
+    }
     for (; i + 16 <= d; i += 16) {
         uint16_t sb = 0;
         memcpy(&sb, sign_bits + (i / 8), sizeof(uint16_t));
-        __m512 recon = _mm512_maskz_mov_ps(
-                static_cast<__mmask16>(sb), tables.sign_weight);
+        __m512 base = _mm512_mask_mov_ps(
+                v_cb, static_cast<__mmask16>(sb), v_cb_sw);
 
         uint64_t lo64 = 0;
         uint64_t hi64 = 0;
         memcpy(&lo64, ex_code + (i / 8) * ex_bits, sizeof(uint64_t));
         memcpy(&hi64, ex_code + ((i / 8) + 1) * ex_bits, sizeof(uint64_t));
-        recon = add_bitplanes_avx512(recon, lo64, hi64, tables);
+        __m512 recon = add_bitplanes_avx512(base, lo64, hi64, tables);
 
-        __m512 rq = _mm512_loadu_ps(rotated_q + i);
-        acc = _mm512_fmadd_ps(rq, _mm512_add_ps(recon, v_cb), acc);
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(rotated_q + i), recon, acc0);
     }
 
     // Half-width step: keeps the scalar tail under 8 dims when d is a multiple
@@ -724,20 +1271,19 @@ inline float ip_bitplane_avx512(
     // end.
     if (i + 8 <= d) {
         const __mmask16 low8 = static_cast<__mmask16>(0x00ff);
-        __m512 recon = _mm512_maskz_mov_ps(
-                static_cast<__mmask16>(sign_bits[i / 8]), tables.sign_weight);
+        __m512 base = _mm512_mask_mov_ps(
+                v_cb, static_cast<__mmask16>(sign_bits[i / 8]), v_cb_sw);
 
         uint64_t lo64 = 0;
         memcpy(&lo64, ex_code + (i / 8) * ex_bits, sizeof(uint64_t));
-        recon = add_bitplanes_avx512(recon, lo64, 0, tables);
+        __m512 recon = add_bitplanes_avx512(base, lo64, 0, tables);
 
         __m512 rq = _mm512_maskz_loadu_ps(low8, rotated_q + i);
-        acc = _mm512_fmadd_ps(
-                rq, _mm512_mask_add_ps(recon, low8, recon, v_cb), acc);
+        acc0 = _mm512_fmadd_ps(rq, recon, acc0);
         i += 8;
     }
 
-    float result = _mm512_reduce_add_ps(acc);
+    float result = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
     result += ip_scalar(sign_bits, ex_code, rotated_q, i, d, ex_bits, cb);
     return result;
 }
