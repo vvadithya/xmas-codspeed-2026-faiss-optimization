@@ -471,6 +471,184 @@ void pq4_kernel_qbs_512(
     }
 }
 
+// Zen 5 64-byte single-load AVX-512 FastScan kernel (NQ = 1..6, nsq % 4 == 0,
+// DummyScaler). Packs 4 subquantizers (64B) contiguously per query in LUT64:
+//   LUT64[(sq/4) * NQ * 64 + q * 64 + 0..63]
+// Uses ONE vmovdqu64 per query per 4-SQ (3x fewer load/combine uops than the
+// 2x32B+vinserti64x4 layout) and NQ=6 (24 accumulators + 7 temps = 31/32 ZMMs,
+// zero spills, 2x fewer passes over codes for 12 queries!).
+FAISS_PRAGMA_IMPRECISE_FUNCTION_BEGIN
+template <int NQ, class ResultHandler>
+void kernel_accumulate_block_avx512_64b(
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT64,
+        size_t q_offset,
+        ResultHandler& res) {
+    using simd32uint16 = simd32uint16_tpl<SIMDLevel::AVX512>;
+    using simd64uint8 = simd64uint8_tpl<SIMDLevel::AVX512>;
+    using simd16uint16 = simd16uint16_tpl<SIMDLevel::AVX2>;
+
+    static_assert(NQ >= 1 && NQ <= 6, "NQ must be in 1..6");
+    simd32uint16 accu[NQ][4];
+    for (int q = 0; q < NQ; q++) {
+        accu[q][0].clear();
+        accu[q][1].clear();
+        accu[q][2].clear();
+        accu[q][3].clear();
+    }
+
+    const simd64uint8 mask(0xf);
+    for (int sq = 0; sq < nsq; sq += 4) {
+        simd64uint8 c(codes);
+        codes += 64;
+
+        simd64uint8 clo = c & mask;
+        simd64uint8 chi = simd64uint8(simd32uint16(c) >> 4) & mask;
+
+        for (int q = 0; q < NQ; q++) {
+            simd64uint8 lut(LUT64);
+            LUT64 += 64;
+
+            simd64uint8 res0 = lut.lookup_4_lanes(clo);
+            simd64uint8 res1 = lut.lookup_4_lanes(chi);
+
+            accu[q][0] += simd32uint16(res0);
+            accu[q][1] += simd32uint16(res0) >> 8;
+            accu[q][2] += simd32uint16(res1);
+            accu[q][3] += simd32uint16(res1) >> 8;
+        }
+    }
+
+    for (int q = 0; q < NQ; q++) {
+        accu[q][0] -= accu[q][1] << 8;
+        simd16uint16 dis0 = combine4x2(accu[q][0], accu[q][1]);
+        accu[q][2] -= accu[q][3] << 8;
+        simd16uint16 dis1 = combine4x2(accu[q][2], accu[q][3]);
+        res.handle(q_offset + static_cast<size_t>(q), 0, dis0, dis1);
+    }
+}
+
+// Zero-pack Zen 5 AVX-512 64B single-load kernel: reads directly from each
+// query's unpacked nsq*16 LUT via q_luts[q] + sq*16 (eliminating ALL LUT
+// repacking — 4 consecutive subquantizers are already contiguous in 64 bytes!).
+template <int NQ, class ResultHandler>
+void kernel_accumulate_block_avx512_64b_ptrs(
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        size_t q_offset,
+        ResultHandler& res) {
+    using simd32uint16 = simd32uint16_tpl<SIMDLevel::AVX512>;
+    using simd64uint8 = simd64uint8_tpl<SIMDLevel::AVX512>;
+    using simd16uint16 = simd16uint16_tpl<SIMDLevel::AVX2>;
+
+    static_assert(NQ >= 1 && NQ <= 6, "NQ must be in 1..6");
+    simd32uint16 accu[NQ][4];
+    const uint8_t* lp[NQ];
+    for (int q = 0; q < NQ; q++) {
+        accu[q][0].clear();
+        accu[q][1].clear();
+        accu[q][2].clear();
+        accu[q][3].clear();
+        lp[q] = q_luts[q];
+    }
+
+    const simd64uint8 mask(0xf);
+    const size_t total_bytes = static_cast<size_t>(nsq) * 16;
+    for (size_t off = 0; off < total_bytes; off += 64) {
+        simd64uint8 c(codes);
+        codes += 64;
+
+        simd64uint8 clo = c & mask;
+        simd64uint8 chi = simd64uint8(simd32uint16(c) >> 4) & mask;
+
+        for (int q = 0; q < NQ; q++) {
+            simd64uint8 lut(lp[q] + off);
+
+            simd64uint8 res0 = lut.lookup_4_lanes(clo);
+            simd64uint8 res1 = lut.lookup_4_lanes(chi);
+
+            accu[q][0] += simd32uint16(res0);
+            accu[q][1] += simd32uint16(res0) >> 8;
+            accu[q][2] += simd32uint16(res1);
+            accu[q][3] += simd32uint16(res1) >> 8;
+        }
+    }
+
+    for (int q = 0; q < NQ; q++) {
+        accu[q][0] -= accu[q][1] << 8;
+        simd16uint16 dis0 = combine4x2(accu[q][0], accu[q][1]);
+        accu[q][2] -= accu[q][3] << 8;
+        simd16uint16 dis1 = combine4x2(accu[q][2], accu[q][3]);
+        res.handle(q_offset + static_cast<size_t>(q), 0, dis0, dis1);
+    }
+}
+
+// 2-block (64-vector) NQ=1 Zen 5 AVX-512 64B kernel: loads each 64B LUT chunk
+// once for both 32-vector blocks, doubling shuffle ILP and halving LUT loads.
+template <class ResultHandler>
+void kernel_accumulate_2blocks_avx512_64b_1q(
+        int nsq,
+        const uint8_t* codes0,
+        const uint8_t* codes1,
+        const uint8_t* lut_ptr,
+        size_t q_offset,
+        ResultHandler& res) {
+    using simd32uint16 = simd32uint16_tpl<SIMDLevel::AVX512>;
+    using simd64uint8 = simd64uint8_tpl<SIMDLevel::AVX512>;
+    using simd16uint16 = simd16uint16_tpl<SIMDLevel::AVX2>;
+
+    simd32uint16 acc0[4];
+    simd32uint16 acc1[4];
+    for (int i = 0; i < 4; i++) {
+        acc0[i].clear();
+        acc1[i].clear();
+    }
+
+    const simd64uint8 mask(0xf);
+    const size_t total_bytes = static_cast<size_t>(nsq) * 16;
+    for (size_t off = 0; off < total_bytes; off += 64) {
+        simd64uint8 lut(lut_ptr + off);
+
+        simd64uint8 c0(codes0 + off);
+        simd64uint8 c1(codes1 + off);
+
+        simd64uint8 c0_lo = c0 & mask;
+        simd64uint8 c0_hi = simd64uint8(simd32uint16(c0) >> 4) & mask;
+        simd64uint8 c1_lo = c1 & mask;
+        simd64uint8 c1_hi = simd64uint8(simd32uint16(c1) >> 4) & mask;
+
+        simd64uint8 r0_lo = lut.lookup_4_lanes(c0_lo);
+        simd64uint8 r0_hi = lut.lookup_4_lanes(c0_hi);
+        simd64uint8 r1_lo = lut.lookup_4_lanes(c1_lo);
+        simd64uint8 r1_hi = lut.lookup_4_lanes(c1_hi);
+
+        acc0[0] += simd32uint16(r0_lo);
+        acc0[1] += simd32uint16(r0_lo) >> 8;
+        acc0[2] += simd32uint16(r0_hi);
+        acc0[3] += simd32uint16(r0_hi) >> 8;
+
+        acc1[0] += simd32uint16(r1_lo);
+        acc1[1] += simd32uint16(r1_lo) >> 8;
+        acc1[2] += simd32uint16(r1_hi);
+        acc1[3] += simd32uint16(r1_hi) >> 8;
+    }
+
+    acc0[0] -= acc0[1] << 8;
+    simd16uint16 dis00 = combine4x2(acc0[0], acc0[1]);
+    acc0[2] -= acc0[3] << 8;
+    simd16uint16 dis01 = combine4x2(acc0[2], acc0[3]);
+    res.handle(q_offset, 0, dis00, dis01);
+
+    acc1[0] -= acc1[1] << 8;
+    simd16uint16 dis10 = combine4x2(acc1[0], acc1[1]);
+    acc1[2] -= acc1[3] << 8;
+    simd16uint16 dis11 = combine4x2(acc1[2], acc1[3]);
+    res.handle(q_offset, 1, dis10, dis11);
+}
+FAISS_PRAGMA_IMPRECISE_FUNCTION_END
+
 } // namespace faiss
 
 #endif // FAISS_SIMD_TU(AVX512)

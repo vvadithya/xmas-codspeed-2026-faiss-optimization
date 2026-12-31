@@ -123,6 +123,7 @@ void fvec_inner_product_batch_4<SL>(
 }
 FAISS_PRAGMA_IMPRECISE_FUNCTION_END
 
+#ifndef FAISS_CUSTOM_L2SQR_BATCH_4
 FAISS_PRAGMA_IMPRECISE_FUNCTION_BEGIN
 template <>
 void fvec_L2sqr_batch_4<SL>(
@@ -158,6 +159,7 @@ void fvec_L2sqr_batch_4<SL>(
     dis3 = d3;
 }
 FAISS_PRAGMA_IMPRECISE_FUNCTION_END
+#endif
 
 /******************************************************************
  * VectorDistance::operator() specializations — defined out-of-class
