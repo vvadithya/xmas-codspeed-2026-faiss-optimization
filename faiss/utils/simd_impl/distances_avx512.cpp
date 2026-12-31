@@ -88,7 +88,7 @@ float fvec_masked_sum<SIMDLevel::AVX512>(
 }
 
 // Internal linkage: the same template is compiled with other -m flags in
-// the other per-SIMD distances TU, and a shared symbol would let the linker
+// the other per-SIMD distances TU, and a shared symbol would let the linke
 // hand one level the other's code.
 namespace {
 
@@ -1022,7 +1022,7 @@ size_t fvec_L2sqr_ny_nearest<SIMDLevel::AVX512>(
 }
 
 // Internal linkage: the same template is compiled with other -m flags in
-// the other per-SIMD distances TU, and a shared symbol would let the linker
+// the other per-SIMD distances TU, and a shared symbol would let the linke
 // hand one level the other's code.
 namespace {
 
@@ -1039,7 +1039,7 @@ size_t fvec_L2sqr_ny_nearest_y_transposed_D(
     // Current index being processed
     size_t i = 0;
 
-    // Min distance and the index of the closest vector so far
+    // Min distance and the index of the closest vector so fa
     float current_min_distance = HUGE_VALF;
     size_t current_min_index = 0;
 
@@ -1455,6 +1455,141 @@ void exhaustive_L2sqr_blas_cmax_fp16<SIMDLevel::AVX512>(
             y_norms,
             distance_compute_blas_query_bs,
             distance_compute_blas_database_bs);
+}
+
+template <>
+void fvec_L2sqr_batch_4x4<SIMDLevel::AVX512>(
+        const float* __restrict x0,
+        const float* __restrict x1,
+        const float* __restrict x2,
+        const float* __restrict x3,
+        const float* __restrict y0,
+        const float* __restrict y1,
+        const float* __restrict y2,
+        const float* __restrict y3,
+        size_t d,
+        float out[16]) {
+    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps();
+    __m512 a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+    __m512 a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+    __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps();
+    __m512 a22 = _mm512_setzero_ps(), a23 = _mm512_setzero_ps();
+    __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps();
+    __m512 a32 = _mm512_setzero_ps(), a33 = _mm512_setzero_ps();
+
+    size_t i = 0;
+    for (; i + 16 <= d; i += 16) {
+        __m512 vx0 = _mm512_loadu_ps(x0 + i);
+        __m512 vx1 = _mm512_loadu_ps(x1 + i);
+        __m512 vx2 = _mm512_loadu_ps(x2 + i);
+        __m512 vx3 = _mm512_loadu_ps(x3 + i);
+
+        __m512 vy = _mm512_loadu_ps(y0 + i);
+        __m512 t0 = _mm512_sub_ps(vx0, vy);
+        __m512 t1 = _mm512_sub_ps(vx1, vy);
+        __m512 t2 = _mm512_sub_ps(vx2, vy);
+        __m512 t3 = _mm512_sub_ps(vx3, vy);
+        a00 = _mm512_fmadd_ps(t0, t0, a00);
+        a10 = _mm512_fmadd_ps(t1, t1, a10);
+        a20 = _mm512_fmadd_ps(t2, t2, a20);
+        a30 = _mm512_fmadd_ps(t3, t3, a30);
+
+        vy = _mm512_loadu_ps(y1 + i);
+        t0 = _mm512_sub_ps(vx0, vy);
+        t1 = _mm512_sub_ps(vx1, vy);
+        t2 = _mm512_sub_ps(vx2, vy);
+        t3 = _mm512_sub_ps(vx3, vy);
+        a01 = _mm512_fmadd_ps(t0, t0, a01);
+        a11 = _mm512_fmadd_ps(t1, t1, a11);
+        a21 = _mm512_fmadd_ps(t2, t2, a21);
+        a31 = _mm512_fmadd_ps(t3, t3, a31);
+
+        vy = _mm512_loadu_ps(y2 + i);
+        t0 = _mm512_sub_ps(vx0, vy);
+        t1 = _mm512_sub_ps(vx1, vy);
+        t2 = _mm512_sub_ps(vx2, vy);
+        t3 = _mm512_sub_ps(vx3, vy);
+        a02 = _mm512_fmadd_ps(t0, t0, a02);
+        a12 = _mm512_fmadd_ps(t1, t1, a12);
+        a22 = _mm512_fmadd_ps(t2, t2, a22);
+        a32 = _mm512_fmadd_ps(t3, t3, a32);
+
+        vy = _mm512_loadu_ps(y3 + i);
+        t0 = _mm512_sub_ps(vx0, vy);
+        t1 = _mm512_sub_ps(vx1, vy);
+        t2 = _mm512_sub_ps(vx2, vy);
+        t3 = _mm512_sub_ps(vx3, vy);
+        a03 = _mm512_fmadd_ps(t0, t0, a03);
+        a13 = _mm512_fmadd_ps(t1, t1, a13);
+        a23 = _mm512_fmadd_ps(t2, t2, a23);
+        a33 = _mm512_fmadd_ps(t3, t3, a33);
+    }
+
+    if (i < d) {
+        __mmask16 mask = static_cast<__mmask16>((1u << (d - i)) - 1u);
+        __m512 vx0 = _mm512_maskz_loadu_ps(mask, x0 + i);
+        __m512 vx1 = _mm512_maskz_loadu_ps(mask, x1 + i);
+        __m512 vx2 = _mm512_maskz_loadu_ps(mask, x2 + i);
+        __m512 vx3 = _mm512_maskz_loadu_ps(mask, x3 + i);
+
+        __m512 vy = _mm512_maskz_loadu_ps(mask, y0 + i);
+        __m512 t0 = _mm512_sub_ps(vx0, vy);
+        __m512 t1 = _mm512_sub_ps(vx1, vy);
+        __m512 t2 = _mm512_sub_ps(vx2, vy);
+        __m512 t3 = _mm512_sub_ps(vx3, vy);
+        a00 = _mm512_fmadd_ps(t0, t0, a00);
+        a10 = _mm512_fmadd_ps(t1, t1, a10);
+        a20 = _mm512_fmadd_ps(t2, t2, a20);
+        a30 = _mm512_fmadd_ps(t3, t3, a30);
+
+        vy = _mm512_maskz_loadu_ps(mask, y1 + i);
+        t0 = _mm512_sub_ps(vx0, vy);
+        t1 = _mm512_sub_ps(vx1, vy);
+        t2 = _mm512_sub_ps(vx2, vy);
+        t3 = _mm512_sub_ps(vx3, vy);
+        a01 = _mm512_fmadd_ps(t0, t0, a01);
+        a11 = _mm512_fmadd_ps(t1, t1, a11);
+        a21 = _mm512_fmadd_ps(t2, t2, a21);
+        a31 = _mm512_fmadd_ps(t3, t3, a31);
+
+        vy = _mm512_maskz_loadu_ps(mask, y2 + i);
+        t0 = _mm512_sub_ps(vx0, vy);
+        t1 = _mm512_sub_ps(vx1, vy);
+        t2 = _mm512_sub_ps(vx2, vy);
+        t3 = _mm512_sub_ps(vx3, vy);
+        a02 = _mm512_fmadd_ps(t0, t0, a02);
+        a12 = _mm512_fmadd_ps(t1, t1, a12);
+        a22 = _mm512_fmadd_ps(t2, t2, a22);
+        a32 = _mm512_fmadd_ps(t3, t3, a32);
+
+        vy = _mm512_maskz_loadu_ps(mask, y3 + i);
+        t0 = _mm512_sub_ps(vx0, vy);
+        t1 = _mm512_sub_ps(vx1, vy);
+        t2 = _mm512_sub_ps(vx2, vy);
+        t3 = _mm512_sub_ps(vx3, vy);
+        a03 = _mm512_fmadd_ps(t0, t0, a03);
+        a13 = _mm512_fmadd_ps(t1, t1, a13);
+        a23 = _mm512_fmadd_ps(t2, t2, a23);
+        a33 = _mm512_fmadd_ps(t3, t3, a33);
+    }
+
+    out[0] = _mm512_reduce_add_ps(a00);
+    out[1] = _mm512_reduce_add_ps(a01);
+    out[2] = _mm512_reduce_add_ps(a02);
+    out[3] = _mm512_reduce_add_ps(a03);
+    out[4] = _mm512_reduce_add_ps(a10);
+    out[5] = _mm512_reduce_add_ps(a11);
+    out[6] = _mm512_reduce_add_ps(a12);
+    out[7] = _mm512_reduce_add_ps(a13);
+    out[8] = _mm512_reduce_add_ps(a20);
+    out[9] = _mm512_reduce_add_ps(a21);
+    out[10] = _mm512_reduce_add_ps(a22);
+    out[11] = _mm512_reduce_add_ps(a23);
+    out[12] = _mm512_reduce_add_ps(a30);
+    out[13] = _mm512_reduce_add_ps(a31);
+    out[14] = _mm512_reduce_add_ps(a32);
+    out[15] = _mm512_reduce_add_ps(a33);
 }
 
 } // namespace faiss

@@ -111,6 +111,64 @@ void fvec_L2sqr_batch_4(
         float& dis2,
         float& dis3);
 
+/// Exact 4-query x 4-vector squared L2 distance microkernel.
+/// Writes out[q * 4 + v] = fvec_L2sqr(x_q, y_v).
+template <SIMDLevel>
+void fvec_L2sqr_batch_4x4(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y0,
+        const float* y1,
+        const float* y2,
+        const float* y3,
+        size_t d,
+        float out[16]);
+
+template <>
+void fvec_L2sqr_batch_4x4<SIMDLevel::NONE>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y0,
+        const float* y1,
+        const float* y2,
+        const float* y3,
+        size_t d,
+        float out[16]);
+
+#ifdef COMPILE_SIMD_AVX2
+template <>
+void fvec_L2sqr_batch_4x4<SIMDLevel::AVX2>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y0,
+        const float* y1,
+        const float* y2,
+        const float* y3,
+        size_t d,
+        float out[16]);
+#endif
+
+#ifdef COMPILE_SIMD_AVX512
+template <>
+void fvec_L2sqr_batch_4x4<SIMDLevel::AVX512>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y0,
+        const float* y1,
+        const float* y2,
+        const float* y3,
+        size_t d,
+        float out[16]);
+#endif
+
 /** Compute pairwise distances between sets of vectors
  *
  * @param d     dimension of the vectors
@@ -276,7 +334,7 @@ void fvec_add(size_t d, const float* a, const float* b, float* c);
 template <SIMDLevel>
 void fvec_add(size_t d, const float* a, const float* b, float* c);
 
-/** compute c := a + b for a, c vectors and b a scalar
+/** compute c := a + b for a, c vectors and b a scala
  *
  * c and a can overlap
  *
