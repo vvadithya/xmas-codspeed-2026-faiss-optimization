@@ -35,6 +35,8 @@
 #include <faiss/impl/hnsw/LockVector.h>
 #include <faiss/impl/hnsw/MinimaxHeap.h>
 #include <faiss/impl/platform_macros.h>
+#include <faiss/utils/distances_dispatch.h>
+#include <faiss/utils/prefetch.h>
 #include <faiss/utils/random.h>
 #include <faiss/utils/sorting.h>
 #include <faiss/utils/utils.h>
@@ -153,6 +155,14 @@ void hnsw_add_vertices_deterministic(
     const idx_t check_period = InterruptCallback::get_period_hint(
             max_level * d * hnsw.efConstruction);
 
+    // A reverse edge: `dest` gains an incoming link from `src`.
+    struct Edge {
+        int level;
+        HNSW::storage_idx_t dest;
+        HNSW::storage_idx_t src;
+    };
+    std::vector<Edge> reverse_edges;
+
     RandomGenerator rng2(789);
     size_t i1 = n;
 
@@ -195,13 +205,6 @@ void hnsw_add_vertices_deterministic(
             size_t e = std::min(i1, s + grow);
 
             // Phase A: compute forward links against the snapshot
-            // A reverse edge: `dest` gains an incoming link from `src`.
-            struct Edge {
-                int level;
-                HNSW::storage_idx_t dest;
-                HNSW::storage_idx_t src;
-            };
-
             // One buffer, sized to an upper bound so it never reallocates.
             // The fill order is nondeterministic but harmless: phase B
             // regroups by destination.
@@ -210,19 +213,19 @@ void hnsw_add_vertices_deterministic(
                 storage_idx_t pid = order[i];
                 cap_sum += hnsw.offsets[pid + 1] - hnsw.offsets[pid];
             }
-            // Default-initialised to skip a memset per sub-batch; safe because
-            // edge_counter only hands out slots that are written before read.
-            std::unique_ptr<Edge[]> reverse_edges(new Edge[cap_sum]);
+            if (reverse_edges.size() < cap_sum) {
+                reverse_edges.resize(cap_sum);
+            }
             std::atomic<size_t> edge_counter{0};
 
             // Thrown after the region (cannot throw out of one); the
             // unsynchronized write costs at most one extra poll.
             bool interrupt = false;
 
-#pragma omp parallel if (e - s > 100)
+#pragma omp parallel if (e - s >= 4)
             {
-                std::unique_ptr<VisitedTable> vt =
-                        VisitedTable::create(ntotal, hnsw.use_visited_hashset);
+                VisitedTable& vt = VisitedTable::get_reusable(
+                        ntotal, hnsw.use_visited_hashset);
 
                 std::unique_ptr<DistanceComputer> dis(make_distance_computer());
                 std::vector<std::pair<HNSW::storage_idx_t, int>>
@@ -243,7 +246,7 @@ void hnsw_add_vertices_deterministic(
                             *dis,
                             lvl,
                             pt_id,
-                            *vt,
+                            vt,
                             pt_reverse_edges,
                             keep_max_size_level0);
 
@@ -276,7 +279,7 @@ void hnsw_add_vertices_deterministic(
             constexpr uint32_t kBucketMask = kNumBuckets - 1;
 
             // bstart[b]..bstart[b+1] delimits bucket b after partitioning.
-            std::vector<size_t> bstart(kNumBuckets + 1, 0);
+            size_t bstart[kNumBuckets + 1] = {};
             for (size_t idx = 0; idx < total; idx++) {
                 bstart[(static_cast<uint32_t>(reverse_edges[idx].dest) &
                         kBucketMask) +
@@ -289,7 +292,8 @@ void hnsw_add_vertices_deterministic(
             // In-place partition (cycle sort): each step lands at least one
             // edge in its bucket, so O(total) with no auxiliary buffer.
             {
-                std::vector<size_t> head(bstart.begin(), bstart.end() - 1);
+                size_t head[kNumBuckets];
+                std::memcpy(head, bstart, kNumBuckets * sizeof(size_t));
                 for (uint32_t b = 0; b < kNumBuckets; b++) {
                     size_t end_b = bstart[b + 1];
                     while (head[b] < end_b) {
@@ -311,11 +315,12 @@ void hnsw_add_vertices_deterministic(
                     }
                 }
             }
-            Edge* base = reverse_edges.get();
+            Edge* base = reverse_edges.data();
 
 #pragma omp parallel if (total > 100)
             {
                 std::unique_ptr<DistanceComputer> dis(make_distance_computer());
+                std::vector<HNSW::storage_idx_t> incoming;
                 // Not schedule(dynamic): the libomp dynamic dispatcher
                 // segfaults in some build configs.
 #pragma omp for schedule(static)
@@ -333,7 +338,6 @@ void hnsw_add_vertices_deterministic(
                         }
                         return a.dest < c.dest;
                     });
-                    std::vector<HNSW::storage_idx_t> incoming;
                     size_t g = 0;
                     while (g < m) {
                         size_t h = g + 1;
@@ -462,6 +466,8 @@ void hnsw_search(
             } catch (...) {
                 omp_capture_exception(ex, [&] { interrupt = true; });
             }
+            auto* rq = dis ? dynamic_cast<RaBitQDistanceComputer*>(dis.get())
+                           : nullptr;
 
 #pragma omp for reduction(                                               \
                 + : n1, n2, ndis, nhops, n_rabitq_1bit, n_rabitq_refine) \
@@ -473,7 +479,6 @@ void hnsw_search(
                 try {
                     res->begin(i);
                     dis->set_query(x + i * index->d);
-                    auto* rq = dynamic_cast<RaBitQDistanceComputer*>(dis.get());
                     if (rq) {
                         rq->stats.reset();
                     }
@@ -507,6 +512,721 @@ void hnsw_search(
     }
 }
 
+template <bool IsL2>
+struct SortedCandidatePool {
+    struct Entry {
+        float dis;
+        storage_idx_t id; // >= 0: unexpanded, < 0: expanded (~id)
+    };
+
+    std::vector<Entry> entries;
+    int cap = 0;
+    int sz = 0;
+    int cursor = 0;
+
+    static constexpr float worst_val() {
+        return IsL2 ? std::numeric_limits<float>::infinity()
+                    : -std::numeric_limits<float>::infinity();
+    }
+
+    static inline bool better(float a, float b) {
+        if constexpr (IsL2) {
+            return a < b;
+        } else {
+            return a > b;
+        }
+    }
+
+    void reset(int ef) {
+        cap = ef;
+        sz = 0;
+        cursor = 0;
+        if (static_cast<int>(entries.size()) < ef) {
+            entries.resize(ef);
+        }
+    }
+
+    inline void push(storage_idx_t id, float d) {
+        if (std::isnan(d)) {
+            d = worst_val();
+        }
+        Entry* __restrict arr = entries.data();
+        if (sz == cap && !better(d, arr[cap - 1].dis)) {
+            return;
+        }
+        int lo = 0;
+        int hi = sz;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (better(d, arr[mid].dis)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        const int move_end = (sz < cap) ? sz : (cap - 1);
+        if (move_end > lo) {
+            std::memmove(
+                    arr + lo + 1,
+                    arr + lo,
+                    static_cast<size_t>(move_end - lo) * sizeof(Entry));
+        }
+        arr[lo] = {d, id};
+        if (sz < cap) {
+            ++sz;
+        }
+        if (lo < cursor) {
+            cursor = lo;
+        }
+    }
+
+    // Returns popped node id and its distance, or -1 if exhausted.
+    // Also returns the index of the popped element in `entries` via pop_idx.
+    inline storage_idx_t pop_min(float& d0, int& pop_idx) {
+        Entry* __restrict arr = entries.data();
+        while (cursor < sz && arr[cursor].id < 0) {
+            ++cursor;
+        }
+        if (cursor >= sz) {
+            return -1;
+        }
+        pop_idx = cursor;
+        storage_idx_t v0 = arr[cursor].id;
+        d0 = arr[cursor].dis;
+        arr[cursor].id = ~v0;
+        ++cursor;
+        return v0;
+    }
+
+    inline storage_idx_t peek_min() const {
+        const Entry* __restrict arr = entries.data();
+        for (int i = cursor; i < sz; ++i) {
+            if (arr[i].id >= 0) {
+                return arr[i].id;
+            }
+        }
+        return -1;
+    }
+
+    inline bool has_unexpanded() const {
+        return peek_min() >= 0;
+    }
+
+    inline bool count_below_at_least(float d0, int pop_idx, int efSearch) const {
+        if (pop_idx < efSearch) {
+            return false;
+        }
+        return better(entries[efSearch - 1].dis, d0);
+    }
+};
+
+struct FastVisitedBitset {
+    std::vector<uint64_t> words;
+
+    void init(size_t ntotal) {
+        size_t nwords = (ntotal + 63) >> 6;
+        if (words.size() < nwords) {
+            words.resize(nwords, 0);
+        }
+    }
+
+    inline void clear() {
+        std::memset(words.data(), 0, words.size() * sizeof(uint64_t));
+    }
+
+    inline bool set(storage_idx_t id) {
+        const size_t w = static_cast<size_t>(id) >> 6;
+        const uint64_t mask = uint64_t(1) << (id & 63);
+        uint64_t prev = words[w];
+        if (prev & mask) {
+            return false;
+        }
+        words[w] = prev | mask;
+        return true;
+    }
+};
+
+inline void prefetch_flat_vec(const float* p, size_t d, size_t max_bytes = 256) {
+    const char* cp = reinterpret_cast<const char*>(p);
+    const size_t bytes = std::min<size_t>(d * sizeof(float), max_bytes);
+    for (size_t off = 0; off < bytes; off += 64) {
+        prefetch_L1(cp + off);
+    }
+}
+
+template <SIMDLevel SL, bool IsL2>
+inline float flat_dist_1(const float* q, const float* y, size_t d) {
+    if constexpr (IsL2) {
+        return fvec_L2sqr<SL>(q, y, d);
+    } else {
+        return fvec_inner_product<SL>(q, y, d);
+    }
+}
+
+template <SIMDLevel SL, bool IsL2>
+inline void flat_dist_4(
+        const float* q,
+        const float* y0,
+        const float* y1,
+        const float* y2,
+        const float* y3,
+        size_t d,
+        float& d0,
+        float& d1,
+        float& d2,
+        float& d3) {
+    if constexpr (IsL2) {
+        fvec_L2sqr_batch_4<SL>(q, y0, y1, y2, y3, d, d0, d1, d2, d3);
+    } else {
+        fvec_inner_product_batch_4<SL>(q, y0, y1, y2, y3, d, d0, d1, d2, d3);
+    }
+}
+
+template <SIMDLevel SL, bool IsL2>
+void hnsw_flat_search_amac_impl(
+        const IndexHNSW* index,
+        const float* xb,
+        idx_t n,
+        const float* x,
+        idx_t k,
+        float* distances,
+        idx_t* labels,
+        int efSearch,
+        bool do_dis_check) {
+    const HNSW& hnsw = index->hnsw;
+    const size_t d = static_cast<size_t>(index->d);
+    const size_t ntotal = static_cast<size_t>(index->ntotal);
+    const int ef = std::max<int>(efSearch, static_cast<int>(k));
+    const storage_idx_t* __restrict neigh_base = hnsw.neighbors.data();
+    const size_t* __restrict offsets = hnsw.offsets.data();
+    const size_t M0 = hnsw.cum_nneighbor_per_level[1];
+    const size_t M0_bytes = M0 * sizeof(storage_idx_t);
+
+    // Exact monotonic L2 prefix pruning for clustered/real embeddings:
+    // test first d_pre floats (256B = 4 cache lines) before streaming full
+    // vector; auto-disables after 16 full-pool probes if < 25% pruned so
+    // isotropic data incurs <2% probe overhead.
+    const bool allow_prefix = IsL2 && d >= 128;
+    const size_t d_pre = (d >= 256) ? 64 : ((d / 4) & ~size_t(15));
+    const size_t pre_bytes = d_pre * sizeof(float);
+
+    size_t n1 = 0, n2 = 0, ndis_tot = 0, nhops_tot = 0;
+
+    idx_t check_period = InterruptCallback::get_period_hint(
+            hnsw.max_level * index->d * efSearch);
+    check_period *= omp_get_max_threads();
+
+    // Q = 2 keeps both 12.5 KB bitsets (25 KB) + pools + queries inside 48 KB
+    // L1D cache while hiding DRAM/L3 neighbor and vector fetch latency.
+    constexpr int Q = 2;
+
+    for (idx_t i0 = 0; i0 < n; i0 += check_period) {
+        const idx_t i1 = std::min(i0 + check_period, n);
+        const idx_t n_sub = i1 - i0;
+        const idx_t n_batches = (n_sub + Q - 1) / Q;
+
+#pragma omp parallel if (n_sub > 1)
+        {
+            enum class SlotState : uint8_t {
+                SCAN_VT,
+                SCREEN_PREFIX,
+                EVAL_BATCH,
+                DONE,
+            };
+
+            struct QuerySlot {
+                idx_t qidx = 0;
+                const float* q = nullptr;
+                SortedCandidatePool<IsL2> pool;
+                FastVisitedBitset vt;
+                std::vector<storage_idx_t> unvis;
+                std::vector<storage_idx_t> surv;
+                std::vector<float> surv_pre;
+                const storage_idx_t* nb_ptr = nullptr;
+                int n_unvis = 0;
+                int n_surv = 0;
+                int u_pos = 0;
+                int nstep = 0;
+                int pre_tested = 0;
+                int pre_pruned = 0;
+                bool use_prefix = false;
+                bool eval_is_tail = false;
+                SlotState state = SlotState::DONE;
+            };
+
+            QuerySlot slots[Q];
+            for (int s = 0; s < Q; ++s) {
+                slots[s].pool.reset(ef);
+                slots[s].vt.init(ntotal);
+                slots[s].unvis.resize(M0 + 1);
+                slots[s].surv.resize(M0 + 1);
+                slots[s].surv_pre.resize(M0 + 1);
+            }
+
+            size_t loc_n1 = 0, loc_n2 = 0, loc_ndis = 0, loc_nhops = 0;
+
+            auto write_slot_results = [&](const QuerySlot& slot) {
+                float* __restrict d_out = distances + slot.qidx * k;
+                idx_t* __restrict l_out = labels + slot.qidx * k;
+                const int ncopy = std::min<int>(static_cast<int>(k), slot.pool.sz);
+                for (int j = 0; j < ncopy; ++j) {
+                    d_out[j] = slot.pool.entries[j].dis;
+                    const storage_idx_t raw_id = slot.pool.entries[j].id;
+                    l_out[j] = (raw_id < 0) ? static_cast<idx_t>(~raw_id)
+                                            : static_cast<idx_t>(raw_id);
+                }
+                for (int j = ncopy; j < k; ++j) {
+                    d_out[j] = SortedCandidatePool<IsL2>::worst_val();
+                    l_out[j] = -1;
+                }
+            };
+
+            auto pop_and_prefetch_nb = [&](QuerySlot& slot) -> bool {
+                float d0 = 0.0f;
+                int pop_idx = 0;
+                const storage_idx_t v0 = slot.pool.pop_min(d0, pop_idx);
+                if (v0 < 0) {
+                    loc_n1 += 1;
+                    loc_n2 += 1;
+                    loc_nhops += slot.nstep;
+                    write_slot_results(slot);
+                    slot.state = SlotState::DONE;
+                    return false;
+                }
+                if (do_dis_check && slot.pool.sz > efSearch &&
+                    slot.pool.count_below_at_least(d0, pop_idx, efSearch)) {
+                    loc_n1 += 1;
+                    if (!slot.pool.has_unexpanded()) {
+                        loc_n2 += 1;
+                    }
+                    loc_nhops += slot.nstep;
+                    write_slot_results(slot);
+                    slot.state = SlotState::DONE;
+                    return false;
+                }
+                const storage_idx_t* nb =
+                        neigh_base + offsets[static_cast<size_t>(v0)];
+                slot.nb_ptr = nb;
+                const char* nbp = reinterpret_cast<const char*>(nb);
+                for (size_t off = 0; off < M0_bytes; off += 64) {
+                    prefetch_L1(nbp + off);
+                }
+                slot.state = SlotState::SCAN_VT;
+                return true;
+            };
+
+            auto finish_hop = [&](QuerySlot& slot, int& active) {
+                slot.nstep += 1;
+                if (!do_dis_check && slot.nstep > efSearch) {
+                    loc_n1 += 1;
+                    if (!slot.pool.has_unexpanded()) {
+                        loc_n2 += 1;
+                    }
+                    loc_nhops += slot.nstep;
+                    write_slot_results(slot);
+                    slot.state = SlotState::DONE;
+                    --active;
+                } else if (!pop_and_prefetch_nb(slot)) {
+                    --active;
+                }
+            };
+
+#pragma omp for schedule(dynamic, 1) nowait
+            for (idx_t b = 0; b < n_batches; ++b) {
+                const idx_t q_start = i0 + b * Q;
+                const int bsize = static_cast<int>(
+                        std::min<idx_t>(Q, i1 - q_start));
+
+                int active = 0;
+                for (int s = 0; s < bsize; ++s) {
+                    QuerySlot& slot = slots[s];
+                    slot.qidx = q_start + s;
+                    slot.q = x + static_cast<size_t>(slot.qidx) * d;
+                    slot.pool.reset(ef);
+                    slot.vt.clear();
+                    slot.n_unvis = 0;
+                    slot.n_surv = 0;
+                    slot.u_pos = 0;
+                    slot.nstep = 0;
+                    slot.pre_tested = 0;
+                    slot.pre_pruned = 0;
+                    slot.use_prefix = allow_prefix;
+                    slot.eval_is_tail = false;
+
+                    storage_idx_t nearest = hnsw.entry_point;
+                    float d_nearest = flat_dist_1<SL, IsL2>(
+                            slot.q, xb + static_cast<size_t>(nearest) * d, d);
+
+                    for (int level = hnsw.max_level; level >= 1; --level) {
+                        for (;;) {
+                            storage_idx_t prev_nearest = nearest;
+                            size_t begin, end;
+                            hnsw.neighbor_range(nearest, level, &begin, &end);
+
+                            size_t ndis_lvl = 0;
+                            storage_idx_t buf[4];
+                            int nb_cnt = 0;
+                            for (size_t j = begin; j < end; ++j) {
+                                storage_idx_t v = neigh_base[j];
+                                if (v < 0) {
+                                    break;
+                                }
+                                ++ndis_lvl;
+                                buf[nb_cnt++] = v;
+                                if (nb_cnt == 4) {
+                                    float ds[4];
+                                    flat_dist_4<SL, IsL2>(
+                                            slot.q,
+                                            xb + static_cast<size_t>(buf[0]) * d,
+                                            xb + static_cast<size_t>(buf[1]) * d,
+                                            xb + static_cast<size_t>(buf[2]) * d,
+                                            xb + static_cast<size_t>(buf[3]) * d,
+                                            d,
+                                            ds[0],
+                                            ds[1],
+                                            ds[2],
+                                            ds[3]);
+                                    for (int u = 0; u < 4; ++u) {
+                                        if (SortedCandidatePool<IsL2>::better(
+                                                    ds[u], d_nearest)) {
+                                            nearest = buf[u];
+                                            d_nearest = ds[u];
+                                        }
+                                    }
+                                    nb_cnt = 0;
+                                }
+                            }
+                            for (int u = 0; u < nb_cnt; ++u) {
+                                float dis = flat_dist_1<SL, IsL2>(
+                                        slot.q,
+                                        xb + static_cast<size_t>(buf[u]) * d,
+                                        d);
+                                if (SortedCandidatePool<IsL2>::better(
+                                            dis, d_nearest)) {
+                                    nearest = buf[u];
+                                    d_nearest = dis;
+                                }
+                            }
+
+                            loc_ndis += ndis_lvl;
+                            loc_nhops += 1;
+                            if (nearest == prev_nearest) {
+                                break;
+                            }
+                        }
+                    }
+
+                    slot.pool.push(nearest, d_nearest);
+                    slot.vt.set(nearest);
+                    if (pop_and_prefetch_nb(slot)) {
+                        ++active;
+                    }
+                }
+
+                // AMAC interleaved level-0 traversal across the batch.
+                while (active > 0) {
+                    for (int s = 0; s < bsize; ++s) {
+                        QuerySlot& slot = slots[s];
+                        if (slot.state == SlotState::DONE) {
+                            continue;
+                        }
+                        if (slot.state == SlotState::SCAN_VT) {
+                            const storage_idx_t* __restrict nb = slot.nb_ptr;
+                            storage_idx_t* __restrict unvis = slot.unvis.data();
+                            uint64_t* __restrict words = slot.vt.words.data();
+                            int nu = 0;
+                            for (size_t j = 0; j < M0; ++j) {
+                                const storage_idx_t v1 = nb[j];
+                                if (v1 < 0) {
+                                    break;
+                                }
+                                const size_t w = static_cast<size_t>(v1) >> 6;
+                                const uint64_t mask = uint64_t(1) << (v1 & 63);
+                                const uint64_t prev = words[w];
+                                const uint64_t next = prev | mask;
+                                words[w] = next;
+                                unvis[nu] = v1;
+                                nu += (prev != next);
+                            }
+                            if (nu == 0) {
+                                finish_hop(slot, active);
+                            } else {
+                                slot.n_unvis = nu;
+                                slot.u_pos = 0;
+                                if (IsL2 && slot.use_prefix &&
+                                    slot.pool.sz == ef) {
+                                    const int npref = std::min(8, nu);
+                                    for (int p = 0; p < npref; ++p) {
+                                        prefetch_flat_vec(
+                                                xb + static_cast<size_t>(unvis[p]) *
+                                                                d,
+                                                d,
+                                                pre_bytes);
+                                    }
+                                    slot.n_surv = 0;
+                                    slot.state = SlotState::SCREEN_PREFIX;
+                                } else {
+                                    const int npref = std::min(4, nu);
+                                    for (int p = 0; p < npref; ++p) {
+                                        prefetch_flat_vec(
+                                                xb + static_cast<size_t>(unvis[p]) *
+                                                                d,
+                                                d,
+                                                256);
+                                    }
+                                    slot.eval_is_tail = false;
+                                    slot.state = SlotState::EVAL_BATCH;
+                                }
+                            }
+                        } else if (slot.state == SlotState::SCREEN_PREFIX) {
+                            const storage_idx_t* __restrict unvis =
+                                    slot.unvis.data();
+                            storage_idx_t* __restrict surv = slot.surv.data();
+                            float* __restrict surv_pre = slot.surv_pre.data();
+                            const int nu = slot.n_unvis;
+                            const float cutoff = slot.pool.entries[ef - 1].dis;
+                            const float prune_thr = cutoff * (1.0f + 1e-5f);
+                            int ns = 0;
+                            int u = 0;
+                            for (; u + 4 <= nu; u += 4) {
+                                if (u + 8 < nu) {
+                                    const int pe = std::min(u + 12, nu);
+                                    for (int p = u + 8; p < pe; ++p) {
+                                        prefetch_flat_vec(
+                                                xb + static_cast<size_t>(unvis[p]) *
+                                                                d,
+                                                d,
+                                                pre_bytes);
+                                    }
+                                }
+                                float ps[4];
+                                flat_dist_4<SL, true>(
+                                        slot.q,
+                                        xb + static_cast<size_t>(unvis[u]) * d,
+                                        xb + static_cast<size_t>(unvis[u + 1]) * d,
+                                        xb + static_cast<size_t>(unvis[u + 2]) * d,
+                                        xb + static_cast<size_t>(unvis[u + 3]) * d,
+                                        d_pre,
+                                        ps[0],
+                                        ps[1],
+                                        ps[2],
+                                        ps[3]);
+                                for (int j = 0; j < 4; ++j) {
+                                    if (ps[j] < prune_thr) {
+                                        surv[ns] = unvis[u + j];
+                                        surv_pre[ns] = ps[j];
+                                        ++ns;
+                                    }
+                                }
+                            }
+                            for (; u < nu; ++u) {
+                                float p0 = flat_dist_1<SL, true>(
+                                        slot.q,
+                                        xb + static_cast<size_t>(unvis[u]) * d,
+                                        d_pre);
+                                if (p0 < prune_thr) {
+                                    surv[ns] = unvis[u];
+                                    surv_pre[ns] = p0;
+                                    ++ns;
+                                }
+                            }
+
+                            const int n_pruned = nu - ns;
+                            loc_ndis += static_cast<size_t>(n_pruned);
+
+                            if (slot.pre_tested < 16) {
+                                slot.pre_tested += nu;
+                                slot.pre_pruned += n_pruned;
+                                if (slot.pre_tested >= 16 &&
+                                    slot.pre_pruned * 4 < slot.pre_tested) {
+                                    slot.use_prefix = false;
+                                }
+                            }
+
+                            if (ns == 0) {
+                                finish_hop(slot, active);
+                            } else {
+                                slot.n_surv = ns;
+                                slot.u_pos = 0;
+                                slot.eval_is_tail = true;
+                                const int npref = std::min(4, ns);
+                                for (int p = 0; p < npref; ++p) {
+                                    prefetch_flat_vec(
+                                            xb + static_cast<size_t>(surv[p]) *
+                                                            d +
+                                                    d_pre,
+                                            d - d_pre,
+                                            256);
+                                }
+                                slot.state = SlotState::EVAL_BATCH;
+                            }
+                        } else {
+                            // State::EVAL_BATCH
+                            const bool is_tail = slot.eval_is_tail;
+                            const storage_idx_t* __restrict ids = is_tail
+                                    ? slot.surv.data()
+                                    : slot.unvis.data();
+                            const int total =
+                                    is_tail ? slot.n_surv : slot.n_unvis;
+                            const int u = slot.u_pos;
+                            const int rem = total - u;
+                            const int cnt = std::min(4, rem);
+                            const size_t off_dim = is_tail ? d_pre : 0;
+                            const size_t eval_d = d - off_dim;
+
+                            if (u + 4 < total) {
+                                const int p_end = std::min(u + 8, total);
+                                for (int p = u + 4; p < p_end; ++p) {
+                                    prefetch_flat_vec(
+                                            xb + static_cast<size_t>(ids[p]) *
+                                                            d +
+                                                    off_dim,
+                                            eval_d,
+                                            256);
+                                }
+                            }
+
+                            if (cnt == 4) {
+                                float ds[4];
+                                flat_dist_4<SL, IsL2>(
+                                        slot.q + off_dim,
+                                        xb + static_cast<size_t>(ids[u]) * d +
+                                                off_dim,
+                                        xb + static_cast<size_t>(ids[u + 1]) * d +
+                                                off_dim,
+                                        xb + static_cast<size_t>(ids[u + 2]) * d +
+                                                off_dim,
+                                        xb + static_cast<size_t>(ids[u + 3]) * d +
+                                                off_dim,
+                                        eval_d,
+                                        ds[0],
+                                        ds[1],
+                                        ds[2],
+                                        ds[3]);
+                                if (is_tail) {
+                                    for (int j = 0; j < 4; ++j) {
+                                        slot.pool.push(
+                                                ids[u + j],
+                                                slot.surv_pre[u + j] + ds[j]);
+                                    }
+                                } else {
+                                    for (int j = 0; j < 4; ++j) {
+                                        slot.pool.push(ids[u + j], ds[j]);
+                                    }
+                                }
+                            } else {
+                                for (int j = 0; j < cnt; ++j) {
+                                    float dis = flat_dist_1<SL, IsL2>(
+                                            slot.q + off_dim,
+                                            xb + static_cast<size_t>(ids[u + j]) *
+                                                            d +
+                                                    off_dim,
+                                            eval_d);
+                                    if (is_tail) {
+                                        dis += slot.surv_pre[u + j];
+                                    }
+                                    slot.pool.push(ids[u + j], dis);
+                                }
+                            }
+
+                            loc_ndis += static_cast<size_t>(cnt);
+                            slot.u_pos = u + cnt;
+
+                            if (slot.u_pos >= total) {
+                                finish_hop(slot, active);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (get_search_stats_enabled()) {
+#pragma omp atomic
+                n1 += loc_n1;
+#pragma omp atomic
+                n2 += loc_n2;
+#pragma omp atomic
+                ndis_tot += loc_ndis;
+#pragma omp atomic
+                nhops_tot += loc_nhops;
+            }
+        }
+        InterruptCallback::check();
+    }
+
+    if (get_search_stats_enabled()) {
+        hnsw_stats.combine_atomic({n1, n2, ndis_tot, nhops_tot});
+    }
+}
+
+bool try_hnsw_flat_search_fast(
+        const IndexHNSW* index,
+        idx_t n,
+        const float* x,
+        idx_t k,
+        float* distances,
+        idx_t* labels,
+        const SearchParameters* params) {
+    if (n < 4 || index->storage == nullptr) {
+        return false;
+    }
+    const HNSW& hnsw = index->hnsw;
+    if (hnsw.entry_point < 0 || hnsw.entry_point >= index->ntotal ||
+        hnsw.search_method != HNSW::SM_DEFAULT ||
+        hnsw.cum_nneighbor_per_level.size() < 2) {
+        return false;
+    }
+    if (hnsw.use_visited_hashset.value_or(false) ||
+        static_cast<size_t>(index->ntotal) > (size_t(1) << 22)) {
+        return false;
+    }
+    bool bounded_queue = hnsw.search_bounded_queue;
+    bool do_dis_check = hnsw.check_relative_distance;
+    int efSearch = hnsw.efSearch;
+    if (params) {
+        if (params->sel != nullptr) {
+            return false;
+        }
+        if (const auto* hp =
+                    dynamic_cast<const SearchParametersHNSW*>(params)) {
+            bounded_queue = hp->bounded_queue;
+            do_dis_check = hp->check_relative_distance;
+            efSearch = hp->efSearch;
+        }
+    }
+    if (!bounded_queue) {
+        return false;
+    }
+    const auto* flat = dynamic_cast<const IndexFlat*>(index->storage);
+    if (flat == nullptr) {
+        return false;
+    }
+    if (flat->metric_type != METRIC_L2 &&
+        flat->metric_type != METRIC_INNER_PRODUCT) {
+        return false;
+    }
+    if (flat->metric_type != index->metric_type ||
+        flat->d != index->d ||
+        flat->code_size != static_cast<size_t>(flat->d) * sizeof(float) ||
+        flat->codes.size() <
+                static_cast<size_t>(index->ntotal) * flat->code_size) {
+        return false;
+    }
+    const float* xb = flat->get_xb();
+    if (flat->metric_type == METRIC_L2) {
+        with_simd_level_with_sve([&]<SIMDLevel SL>() {
+            hnsw_flat_search_amac_impl<SL, true>(
+                    index, xb, n, x, k, distances, labels, efSearch, do_dis_check);
+        });
+    } else {
+        with_simd_level_with_sve([&]<SIMDLevel SL>() {
+            hnsw_flat_search_amac_impl<SL, false>(
+                    index, xb, n, x, k, distances, labels, efSearch, do_dis_check);
+        });
+    }
+    return true;
+}
+
 } // anonymous namespace
 
 void IndexHNSW::search(
@@ -517,6 +1237,10 @@ void IndexHNSW::search(
         idx_t* labels,
         const SearchParameters* params) const {
     FAISS_THROW_IF_NOT(k > 0);
+
+    if (try_hnsw_flat_search_fast(this, n, x, k, distances, labels, params)) {
+        return;
+    }
 
     if (is_similarity_metric(this->metric_type)) {
         using RH = HeapBlockResultHandler<HNSW::C_similarity>;

@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFRaBitQFastScan.h>
 
 #include <algorithm>
@@ -618,6 +619,200 @@ void IndexIVFRaBitQFastScan::compute_LUT_uint8(
     // Allocate only the uint8 output table (no full float table)
     dis_tables.resize(n * cur_nprobe * dim12_2);
     biases.resize(n * cur_nprobe);
+
+    // Fast closed-form path for non-centered RaBitQ FastScan:
+    // avoids materializing the 196 KB/query float subset-sum LUT completely by
+    // computing exact subset-sum min/span directly from quantized query bytes
+    // (mn = sum min(0, v_k), span = sum |v_k|) and building uint8 LUTs directly
+    // in SIMD registers.
+    const IndexFlat* flat_q = dynamic_cast<const IndexFlat*>(quantizer);
+    if (!used_centered) {
+        const size_t d_sz = static_cast<size_t>(d);
+        const float inv_d_sqrt = 1.0f / std::sqrt(static_cast<float>(d_sz));
+        const uint8_t max_code = static_cast<uint8_t>((1u << used_qb) - 1u);
+        const bool is_ip = (metric_type == MetricType::METRIC_INNER_PRODUCT);
+        const bool is_multibit = (rabitq.nb_bits > 1);
+#pragma omp parallel if (n > 1)
+        {
+            std::vector<float> rotated_q(d_sz);
+            std::vector<float> centroid_buf(d_sz);
+            std::vector<uint8_t> probe_rqq(cur_nprobe * d_sz);
+            std::vector<float> probe_c1(cur_nprobe);
+            std::vector<float> probe_c2(cur_nprobe);
+            std::vector<float> probe_b(cur_nprobe);
+            std::vector<float> probe_span(cur_nprobe);
+
+            with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
+                    [&]<SIMDLevel SL>() {
+#pragma omp for schedule(FAISS_OMP_DYNAMIC)
+                        for (int64_t i = 0; i < static_cast<int64_t>(n); i++) {
+                            const float* xi = x + i * d;
+                            const float q_norm_ip =
+                                    is_ip ? fvec_norm_L2sqr(xi, d_sz) : 0.0f;
+                            float glob_max_span = -HUGE_VAL;
+                            float glob_b = HUGE_VAL;
+
+                            for (size_t j = 0; j < cur_nprobe; j++) {
+                                const size_t ij = i * cur_nprobe + j;
+                                const idx_t cij = cq.ids[ij];
+                                if (cij >= 0) {
+                                    const float* c_ptr;
+                                    if (flat_q != nullptr) {
+                                        c_ptr = flat_q->get_xb() +
+                                                static_cast<size_t>(cij) * d_sz;
+                                    } else {
+                                        quantizer->reconstruct(
+                                                cij, centroid_buf.data());
+                                        c_ptr = centroid_buf.data();
+                                    }
+
+                                    // Direct SIMD residual + L2 + minmax +
+                                    // quantization directly into probe_rqq
+                                    // (zero compute_query_factors dispatch,
+                                    // zero tmp_rqq memcpy).
+                                    float qr_l2 = 0.0f;
+                                    float v_min = 0.0f;
+                                    float v_max = 0.0f;
+                                    rabitq::subtract_centroid_l2_minmax<SL>(
+                                            xi,
+                                            c_ptr,
+                                            d_sz,
+                                            rotated_q.data(),
+                                            true,
+                                            qr_l2,
+                                            v_min,
+                                            v_max);
+                                    uint8_t* rqq_j =
+                                            probe_rqq.data() + j * d_sz;
+                                    const float delta =
+                                            (v_max - v_min) / max_code;
+                                    size_t sum_qq = 0;
+                                    int64_t dummy_sum2 = 0;
+                                    if (delta <= 0.0f) {
+                                        std::memset(rqq_j, 0, d_sz);
+                                    } else {
+                                        rabitq::quantize_query_values<SL>(
+                                                rotated_q.data(),
+                                                d_sz,
+                                                v_min,
+                                                1.0f / delta,
+                                                max_code,
+                                                false,
+                                                rqq_j,
+                                                sum_qq,
+                                                dummy_sum2);
+                                    }
+                                    const float c1 = 2.0f * delta * inv_d_sqrt;
+                                    const float c2 = 2.0f * v_min * inv_d_sqrt;
+                                    const float c34 = inv_d_sqrt *
+                                            (delta * sum_qq + d_sz * v_min);
+                                    probe_c1[j] = c1;
+                                    probe_c2[j] = c2;
+
+                                    if (is_multibit &&
+                                        context.rotated_q != nullptr) {
+                                        std::memcpy(
+                                                context.rotated_q + ij * d_sz,
+                                                rotated_q.data(),
+                                                d_sz * sizeof(float));
+                                    }
+                                    if (context.query_factors != nullptr) {
+                                        auto& qf = context.query_factors[ij];
+                                        qf.c1 = c1;
+                                        qf.c2 = c2;
+                                        qf.c34 = c34;
+                                        qf.qr_to_c_L2sqr = qr_l2;
+                                        qf.g_error = std::sqrt(qr_l2);
+                                        qf.int_dot_scale = 1.0f;
+                                        qf.qr_norm_L2sqr = q_norm_ip;
+                                        qf.q_dot_c = is_ip
+                                                ? fvec_inner_product(
+                                                          xi, c_ptr, d_sz)
+                                                : 0.0f;
+                                        if (is_multibit &&
+                                            context.rotated_q == nullptr) {
+                                            qf.rotated_q = rotated_q;
+                                        }
+                                    }
+
+                                    // Vectorized closed-form min & span of
+                                    // 4-dim subset-sum LUTs (AVX-512 / AVX2).
+                                    float b_j = 0.0f;
+                                    float span_j = 0.0f;
+                                    float max_sp_j = -HUGE_VAL;
+                                    rabitq::rabitq_fs_minmax_span<SL>(
+                                            rqq_j,
+                                            d_sz,
+                                            M,
+                                            c1,
+                                            c2,
+                                            b_j,
+                                            span_j,
+                                            max_sp_j);
+                                    if (max_sp_j > glob_max_span) {
+                                        glob_max_span = max_sp_j;
+                                    }
+                                    probe_b[j] = b_j;
+                                    probe_span[j] = span_j;
+                                    if (b_j < glob_b) {
+                                        glob_b = b_j;
+                                    }
+                                } else {
+                                    probe_c1[j] = 0.0f;
+                                    probe_c2[j] = 0.0f;
+                                    probe_b[j] = 0.0f;
+                                    probe_span[j] = 0.0f;
+                                    if (0.0f > glob_max_span) {
+                                        glob_max_span = 0.0f;
+                                    }
+                                    if (0.0f < glob_b) {
+                                        glob_b = 0.0f;
+                                    }
+                                }
+                            }
+
+                            float glob_max_dis = -HUGE_VAL;
+                            for (size_t j2 = 0; j2 < cur_nprobe; j2++) {
+                                glob_max_dis = std::max(
+                                        glob_max_dis,
+                                        probe_span[j2] + probe_b[j2] - glob_b);
+                            }
+
+                            const float a = quantize_lut::fastscan_lut_scale(
+                                    glob_max_span, glob_max_dis, M + 1);
+                            uint8_t* out_base = dis_tables.get() +
+                                    i * cur_nprobe * dim12_2;
+                            uint16_t* bq = biases.get() + i * cur_nprobe;
+                            for (size_t j2 = 0; j2 < cur_nprobe; j2++) {
+                                uint8_t* out_j = out_base + j2 * dim12_2;
+                                if (cq.ids[i * cur_nprobe + j2] >= 0) {
+                                    rabitq::rabitq_fs_build_lut_u8<SL>(
+                                            probe_rqq.data() + j2 * d_sz,
+                                            d_sz,
+                                            M,
+                                            probe_c1[j2],
+                                            probe_c2[j2],
+                                            a,
+                                            out_j);
+                                } else {
+                                    std::memset(out_j, 0, M * ksub);
+                                }
+                                if (M2 > M) {
+                                    std::memset(
+                                            out_j + M * ksub,
+                                            0,
+                                            (M2 - M) * ksub);
+                                }
+                                bq[j2] = round_nonnegative_to_uint16(
+                                        a * (probe_b[j2] - glob_b));
+                            }
+                            normalizers[2 * i] = a;
+                            normalizers[2 * i + 1] = glob_b;
+                        }
+                    });
+        }
+        return;
+    }
 
 #pragma omp parallel if (n > 1)
     {

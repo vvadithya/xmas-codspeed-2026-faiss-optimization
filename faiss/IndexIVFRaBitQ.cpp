@@ -14,6 +14,7 @@
 #include <memory>
 #include <vector>
 
+#include <faiss/IndexFlat.h>
 #include <faiss/impl/FaissAssert.h>
 #include <faiss/impl/RaBitQUtils.h>
 #include <faiss/impl/RaBitQuantizer.h>
@@ -157,12 +158,15 @@ namespace {
 struct RaBitInvertedListScanner : InvertedListScanner {
     using InvertedListScanner::scan_codes;
     const IndexIVFRaBitQ& ivf_rabitq;
+    const IndexFlat* flat_quantizer = nullptr;
 
     std::vector<float> reconstructed_centroid;
-    std::vector<float> query_vector;
+    const float* centroid_ptr = nullptr;
+    const float* query_ptr = nullptr;
+    mutable bool dc_dirty = false;
 
-    std::unique_ptr<FlatCodesDistanceComputer> dc;
-    RaBitQDistanceComputer* rabitq_dc = nullptr;
+    mutable std::unique_ptr<FlatCodesDistanceComputer> dc;
+    mutable RaBitQDistanceComputer* rabitq_dc = nullptr;
 
     uint8_t qb = 0;
     bool centered = false;
@@ -175,6 +179,8 @@ struct RaBitInvertedListScanner : InvertedListScanner {
             bool centered_in = false)
             : InvertedListScanner(store_pairs_in, sel_in),
               ivf_rabitq{ivf_rabitq_in},
+              flat_quantizer(
+                      dynamic_cast<const IndexFlat*>(ivf_rabitq_in.quantizer)),
               qb{qb_in},
               centered(centered_in) {
         keep_max = is_similarity_metric(ivf_rabitq.metric_type);
@@ -183,24 +189,29 @@ struct RaBitInvertedListScanner : InvertedListScanner {
 
     /// from now on we handle this query.
     void set_query(const float* query_vector_in) override {
-        query_vector.assign(query_vector_in, query_vector_in + ivf_rabitq.d);
-
-        internal_try_setup_dc();
+        query_ptr = query_vector_in;
+        dc_dirty = true;
     }
 
     /// following codes come from this inverted list
     void set_list(idx_t list_no_in, float /*coarse_dis*/) override {
         this->list_no = list_no_in;
 
-        reconstructed_centroid.resize(ivf_rabitq.d);
-        ivf_rabitq.quantizer->reconstruct(
-                list_no_in, reconstructed_centroid.data());
-
-        internal_try_setup_dc();
+        if (flat_quantizer != nullptr) {
+            centroid_ptr = flat_quantizer->get_xb() +
+                    static_cast<size_t>(list_no_in) * ivf_rabitq.d;
+        } else {
+            reconstructed_centroid.resize(ivf_rabitq.d);
+            ivf_rabitq.quantizer->reconstruct(
+                    list_no_in, reconstructed_centroid.data());
+            centroid_ptr = reconstructed_centroid.data();
+        }
+        dc_dirty = true;
     }
 
     /// compute a single query-to-code distance
     float distance_to_code(const uint8_t* code) const final {
+        ensure_dc_ready();
         return dc->distance_to_code(code);
     }
 
@@ -209,6 +220,7 @@ struct RaBitInvertedListScanner : InvertedListScanner {
             const uint8_t* codes,
             const idx_t* ids,
             ResultHandler& handler) const override {
+        ensure_dc_ready();
         if (qb == 0 && ivf_rabitq.rabitq.nb_bits == 1) {
             return run_scan_codes(*this, list_size, codes, ids, handler);
         }
@@ -225,17 +237,20 @@ struct RaBitInvertedListScanner : InvertedListScanner {
                 handler);
     }
 
-    void internal_try_setup_dc() {
-        if (!query_vector.empty() && !reconstructed_centroid.empty()) {
-            // both query_vector and centroid are available
+    void ensure_dc_ready() const {
+        if (!dc_dirty) {
+            return;
+        }
+        if (query_ptr != nullptr && centroid_ptr != nullptr) {
             if (!dc) {
                 dc.reset(ivf_rabitq.rabitq.get_distance_computer(
                         qb, nullptr, centered));
                 rabitq_dc = dynamic_cast<RaBitQDistanceComputer*>(dc.get());
                 FAISS_THROW_IF_NOT(rabitq_dc);
             }
-            rabitq_dc->set_centroid(reconstructed_centroid.data());
-            dc->set_query(query_vector.data());
+            rabitq_dc->set_centroid(centroid_ptr);
+            dc->set_query(query_ptr);
+            dc_dirty = false;
         }
     }
 };
