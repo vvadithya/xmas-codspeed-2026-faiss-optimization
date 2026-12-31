@@ -98,6 +98,149 @@ void bitwise_q4_batch_4<SIMDLevel::AVX512_VPOPCNT>(
     }
 }
 
+template <>
+void bitwise_q4_dots_compact<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* query_planes,
+        const uint8_t* compact_signs,
+        size_t sign_stride,
+        size_t list_size,
+        uint32_t* dots_out) {
+    if (sign_stride == 64) {
+        const __m512i q0 = _mm512_loadu_si512(query_planes + 0);
+        const __m512i q1 = _mm512_loadu_si512(query_planes + 64);
+        const __m512i q2 = _mm512_loadu_si512(query_planes + 128);
+        const __m512i q3 = _mm512_loadu_si512(query_planes + 192);
+        size_t j = 0;
+        for (; j + 4 <= list_size; j += 4) {
+            const __m512i x0 = _mm512_loadu_si512(compact_signs + (j + 0) * 64);
+            const __m512i x1 = _mm512_loadu_si512(compact_signs + (j + 1) * 64);
+            const __m512i x2 = _mm512_loadu_si512(compact_signs + (j + 2) * 64);
+            const __m512i x3 = _mm512_loadu_si512(compact_signs + (j + 3) * 64);
+
+            __m512i s0 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x0));
+            __m512i s1 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x1));
+            __m512i s2 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x2));
+            __m512i s3 = _mm512_popcnt_epi64(_mm512_and_si512(q0, x3));
+
+            s0 = _mm512_add_epi64(
+                    s0,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x0)), 1));
+            s1 = _mm512_add_epi64(
+                    s1,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x1)), 1));
+            s2 = _mm512_add_epi64(
+                    s2,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x2)), 1));
+            s3 = _mm512_add_epi64(
+                    s3,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x3)), 1));
+
+            s0 = _mm512_add_epi64(
+                    s0,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x0)), 2));
+            s1 = _mm512_add_epi64(
+                    s1,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x1)), 2));
+            s2 = _mm512_add_epi64(
+                    s2,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x2)), 2));
+            s3 = _mm512_add_epi64(
+                    s3,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x3)), 2));
+
+            s0 = _mm512_add_epi64(
+                    s0,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x0)), 3));
+            s1 = _mm512_add_epi64(
+                    s1,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x1)), 3));
+            s2 = _mm512_add_epi64(
+                    s2,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x2)), 3));
+            s3 = _mm512_add_epi64(
+                    s3,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x3)), 3));
+
+            dots_out[j + 0] = static_cast<uint32_t>(_mm512_reduce_add_epi64(s0));
+            dots_out[j + 1] = static_cast<uint32_t>(_mm512_reduce_add_epi64(s1));
+            dots_out[j + 2] = static_cast<uint32_t>(_mm512_reduce_add_epi64(s2));
+            dots_out[j + 3] = static_cast<uint32_t>(_mm512_reduce_add_epi64(s3));
+        }
+        for (; j < list_size; ++j) {
+            const __m512i x = _mm512_loadu_si512(compact_signs + j * 64);
+            __m512i s = _mm512_popcnt_epi64(_mm512_and_si512(q0, x));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q1, x)), 1));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q2, x)), 2));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(q3, x)), 3));
+            dots_out[j] = static_cast<uint32_t>(_mm512_reduce_add_epi64(s));
+        }
+        return;
+    }
+
+    for (size_t j = 0; j < list_size; ++j) {
+        const uint8_t* xp = compact_signs + j * sign_stride;
+        __m512i s = _mm512_setzero_si512();
+        for (size_t off = 0; off < sign_stride; off += 64) {
+            const __m512i x = _mm512_loadu_si512(xp + off);
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_popcnt_epi64(_mm512_and_si512(
+                            _mm512_loadu_si512(
+                                    query_planes + 0 * sign_stride + off),
+                            x)));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(
+                                    _mm512_loadu_si512(
+                                            query_planes + 1 * sign_stride +
+                                            off),
+                                    x)),
+                            1));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(
+                                    _mm512_loadu_si512(
+                                            query_planes + 2 * sign_stride +
+                                            off),
+                                    x)),
+                            2));
+            s = _mm512_add_epi64(
+                    s,
+                    _mm512_slli_epi64(
+                            _mm512_popcnt_epi64(_mm512_and_si512(
+                                    _mm512_loadu_si512(
+                                            query_planes + 3 * sign_stride +
+                                            off),
+                                    x)),
+                            3));
+        }
+        dots_out[j] = static_cast<uint32_t>(_mm512_reduce_add_epi64(s));
+    }
+}
+
 namespace {
 
 // 512-bit popcount using AVX-512 VPOPCNTDQ (vpopcntq).
@@ -464,6 +607,27 @@ float compute_inner_product<SIMDLevel::AVX512_VPOPCNT>(
         float cb) {
     return compute_inner_product<SIMDLevel::AVX512>(
             sign_bits, ex_code, rotated_q, d, ex_bits, cb);
+}
+
+template <>
+void compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float* out);
+
+template <>
+void compute_ip_3exbit_batch_4<SIMDLevel::AVX512_VPOPCNT>(
+        const uint8_t* const* sign_ptrs,
+        const uint8_t* const* ex_ptrs,
+        const float* __restrict rotated_q,
+        size_t d,
+        float cb,
+        float* out) {
+    compute_ip_3exbit_batch_4<SIMDLevel::AVX512>(
+            sign_ptrs, ex_ptrs, rotated_q, d, cb, out);
 }
 
 } // namespace faiss::rabitq::multibit

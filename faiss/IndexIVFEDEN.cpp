@@ -169,7 +169,9 @@ struct EDENInvertedListScanner : InvertedListScanner {
     const IndexIVFEDEN& ivf_eden;
     std::vector<float> reconstructed_centroid;
     std::vector<float> query_vector;
-    std::unique_ptr<FlatCodesDistanceComputer> dc;
+    std::unique_ptr<EDENFlatCodesDistanceComputer> dc;
+    std::vector<float> multi_dot_queries;
+    std::vector<float> multi_query_bases;
 
     explicit EDENInvertedListScanner(
             const IndexIVFEDEN& ivf_eden_in,
@@ -183,7 +185,9 @@ struct EDENInvertedListScanner : InvertedListScanner {
 
     void set_query(const float* query_vector_in) override {
         query_vector.assign(query_vector_in, query_vector_in + ivf_eden.d);
-        internal_try_setup_dc();
+        if (!reconstructed_centroid.empty()) {
+            internal_try_setup_dc();
+        }
     }
 
     void set_list(idx_t list_no_in, float /*coarse_dis*/) override {
@@ -204,16 +208,109 @@ struct EDENInvertedListScanner : InvertedListScanner {
             const uint8_t* codes,
             const idx_t* ids,
             ResultHandler& handler) const override {
+        if (!sel && !store_pairs && list_size >= 16) {
+            dc->codes = codes;
+            dc->code_size = code_size;
+            size_t j = 0;
+            float dis16[16];
+            for (; j + 16 <= list_size; j += 16) {
+                dc->consecutive_distances_batch_16(static_cast<idx_t>(j), dis16);
+                for (size_t v = 0; v < 16; ++v) {
+                    if ((!keep_max && dis16[v] < handler.threshold) ||
+                        (keep_max && dis16[v] > handler.threshold)) {
+                        handler.add_result(dis16[v], ids[j + v]);
+                    }
+                }
+            }
+            for (; j < list_size; ++j) {
+                float dis = dc->distance_to_code(codes + j * code_size);
+                if ((!keep_max && dis < handler.threshold) ||
+                    (keep_max && dis > handler.threshold)) {
+                    handler.add_result(dis, ids[j]);
+                }
+            }
+            handler.stats.scan_cnt += list_size;
+            return handler.stats.nheap_updates;
+        }
         return run_scan_codes(*this, list_size, codes, ids, handler);
+    }
+
+    bool supports_list_major() const override {
+        return !sel && !store_pairs && ivf_eden.sq.bits == 4 &&
+                (ivf_eden.metric_type == METRIC_L2 ||
+                 ivf_eden.metric_type == METRIC_INNER_PRODUCT);
+    }
+
+    size_t scan_codes_multi_query(
+            size_t nq,
+            const float* const* queries,
+            const float* /*coarse_dis*/,
+            idx_t list_no_in,
+            size_t list_size,
+            const uint8_t* codes,
+            const idx_t* ids,
+            MultiQueryHits* hits) override {
+        this->list_no = list_no_in;
+        const size_t d = ivf_eden.d;
+        const size_t packed_size = eden_utils::packed_code_size(d, 4);
+        const float* scalar_centroids = ivf_eden.sq.trained.data();
+        const bool is_l2 = (ivf_eden.metric_type == METRIC_L2);
+
+        reconstructed_centroid.resize(d);
+        ivf_eden.quantizer->reconstruct(
+                list_no_in, reconstructed_centroid.data());
+        const float* cptr = reconstructed_centroid.data();
+
+        multi_dot_queries.resize(nq * d);
+        multi_query_bases.resize(nq);
+        for (size_t qi = 0; qi < nq; ++qi) {
+            const float* q = queries[qi];
+            float* dq = multi_dot_queries.data() + qi * d;
+            if (is_l2) {
+                float qb = 0.0f;
+                for (size_t dim = 0; dim < d; ++dim) {
+                    float diff = q[dim] - cptr[dim];
+                    dq[dim] = diff;
+                    qb += diff * diff;
+                }
+                multi_query_bases[qi] = qb;
+            } else {
+                float qb = 0.0f;
+                for (size_t dim = 0; dim < d; ++dim) {
+                    dq[dim] = q[dim];
+                    qb += q[dim] * cptr[dim];
+                }
+                multi_query_bases[qi] = qb;
+            }
+        }
+
+        eden_utils::scan_4bit_multi_query(
+                nq,
+                multi_dot_queries.data(),
+                multi_query_bases.data(),
+                scalar_centroids,
+                d,
+                code_size,
+                packed_size,
+                is_l2,
+                list_size,
+                codes,
+                ids,
+                hits);
+        return nq * list_size;
     }
 
     void internal_try_setup_dc() {
         if (!query_vector.empty() && !reconstructed_centroid.empty()) {
-            dc.reset(
-                    eden_utils::get_distance_computer(
-                            ivf_eden.sq,
-                            ivf_eden.metric_type,
-                            reconstructed_centroid.data()));
+            if (!dc) {
+                dc.reset(
+                        eden_utils::get_distance_computer(
+                                ivf_eden.sq,
+                                ivf_eden.metric_type,
+                                reconstructed_centroid.data()));
+            } else {
+                dc->set_centroid(reconstructed_centroid.data());
+            }
             dc->set_query(query_vector.data());
         }
     }
