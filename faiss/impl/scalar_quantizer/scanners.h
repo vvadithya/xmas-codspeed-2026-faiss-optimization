@@ -52,11 +52,17 @@ constexpr bool sq_batch_4_is_exact() {
  *******************************************************************/
 
 template <class DCClass>
+struct IVFSQ8IPMultiQuery {
+    static constexpr bool enabled = false;
+};
+
+template <class DCClass>
 struct IVFSQScannerIP : InvertedListScanner {
     DCClass dc;
     bool by_residual;
 
     float accu0; /// added to all distances
+    IVFSQ8IPMultiQuery<DCClass> mq;
 
     IVFSQScannerIP(
             int d,
@@ -70,6 +76,9 @@ struct IVFSQScannerIP : InvertedListScanner {
         this->sel = sel_in;
         this->code_size = code_size_in;
         this->keep_max = true;
+        if constexpr (IVFSQ8IPMultiQuery<DCClass>::enabled) {
+            mq.init(static_cast<size_t>(d), trained);
+        }
     }
 
     void set_query(const float* query) override {
@@ -115,6 +124,52 @@ struct IVFSQScannerIP : InvertedListScanner {
                     *this, list_size, codes, ids, handler);
         }
     }
+
+    bool supports_list_major() const override {
+        if constexpr (IVFSQ8IPMultiQuery<DCClass>::enabled) {
+            return sel == nullptr && !store_pairs;
+        } else {
+            return false;
+        }
+    }
+
+    size_t scan_codes_multi_query(
+            size_t nq,
+            const float* const* queries,
+            const float* coarse_dis,
+            idx_t list_no_in,
+            size_t list_size,
+            const uint8_t* codes,
+            const idx_t* ids,
+            MultiQueryHits* hits) override {
+        if constexpr (IVFSQ8IPMultiQuery<DCClass>::enabled) {
+            if (sel == nullptr && !store_pairs) {
+                return mq.scan_list(
+                        by_residual,
+                        nq,
+                        queries,
+                        coarse_dis,
+                        list_size,
+                        codes,
+                        ids,
+                        hits);
+            }
+        }
+        return InvertedListScanner::scan_codes_multi_query(
+                nq,
+                queries,
+                coarse_dis,
+                list_no_in,
+                list_size,
+                codes,
+                ids,
+                hits);
+    }
+};
+
+template <class DCClass>
+struct IVFSQ8L2MultiQuery {
+    static constexpr bool enabled = false;
 };
 
 template <class DCClass>
@@ -126,6 +181,7 @@ struct IVFSQScannerL2 : InvertedListScanner {
     const float* x; /// current query
 
     std::vector<float> tmp;
+    IVFSQ8L2MultiQuery<DCClass> mq;
 
     IVFSQScannerL2(
             int d,
@@ -143,6 +199,9 @@ struct IVFSQScannerL2 : InvertedListScanner {
         this->store_pairs = store_pairs_in;
         this->sel = sel_in;
         this->code_size = code_size_in;
+        if constexpr (IVFSQ8L2MultiQuery<DCClass>::enabled) {
+            mq.init(static_cast<size_t>(d), trained);
+        }
     }
 
     void set_query(const float* query) override {
@@ -191,6 +250,50 @@ struct IVFSQScannerL2 : InvertedListScanner {
             return run_scan_codes_fix_C<CMax<float, idx_t>>(
                     *this, list_size, codes, ids, handler);
         }
+    }
+
+    bool supports_list_major() const override {
+        if constexpr (IVFSQ8L2MultiQuery<DCClass>::enabled) {
+            return sel == nullptr && !store_pairs &&
+                    (!by_residual || quantizer != nullptr);
+        } else {
+            return false;
+        }
+    }
+
+    size_t scan_codes_multi_query(
+            size_t nq,
+            const float* const* queries,
+            const float* coarse_dis,
+            idx_t list_no_in,
+            size_t list_size,
+            const uint8_t* codes,
+            const idx_t* ids,
+            MultiQueryHits* hits) override {
+        if constexpr (IVFSQ8L2MultiQuery<DCClass>::enabled) {
+            if (sel == nullptr && !store_pairs &&
+                (!by_residual || quantizer != nullptr)) {
+                return mq.scan_list(
+                        quantizer,
+                        by_residual,
+                        nq,
+                        queries,
+                        list_no_in,
+                        list_size,
+                        codes,
+                        ids,
+                        hits);
+            }
+        }
+        return InvertedListScanner::scan_codes_multi_query(
+                nq,
+                queries,
+                coarse_dis,
+                list_no_in,
+                list_size,
+                codes,
+                ids,
+                hits);
     }
 };
 
