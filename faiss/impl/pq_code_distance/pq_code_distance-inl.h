@@ -392,6 +392,87 @@ void pq_scan_8bit_impl(
         int64_t* heap_ids,
         bool max_heap);
 
+template <SIMDLevel SL>
+void pq_distances_8bit_impl(
+        size_t M,
+        const float* dis_table,
+        const uint8_t* codes,
+        size_t ncodes,
+        float* out_dis);
+
+template <SIMDLevel SL>
+size_t pq_scan_8bit_with_bias_impl(
+        size_t M,
+        const float* dis_table,
+        const float* code_bias,
+        float dis0,
+        const uint8_t* codes,
+        const int64_t* ids,
+        size_t ncodes,
+        size_t k,
+        float* heap_dis,
+        int64_t* heap_ids);
+
+template <SIMDLevel SL>
+void pq_compute_neg2_ip_table_impl(
+        size_t M,
+        size_t dsub,
+        const float* centroids,
+        const float* xq,
+        float* neg2_tab);
+
+template <SIMDLevel SL>
+constexpr size_t pq_group_width() {
+    if constexpr (
+            SL == SIMDLevel::AVX512 || SL == SIMDLevel::AVX512_VPOPCNT ||
+            SL == SIMDLevel::AVX512_SPR) {
+        return 16;
+    } else if constexpr (SL == SIMDLevel::AVX2) {
+        return 8;
+    } else {
+        return 1;
+    }
+}
+
+template <SIMDLevel SL>
+void pq_compute_neg2_ip_table_group_impl(
+        size_t M,
+        size_t dsub,
+        const float* centroids,
+        size_t nq_g,
+        const float* const* qs,
+        float* T_out);
+
+template <SIMDLevel SL>
+size_t pq_scan_8bit_group_with_bias_impl(
+        size_t M,
+        const float* T_lut,
+        const float* code_bias,
+        const float* cdis_vec,
+        uint32_t qmask,
+        const uint8_t* codes,
+        const int64_t* ids,
+        size_t ncodes,
+        size_t k,
+        float* const* heap_dis_ptrs,
+        int64_t* const* heap_ids_ptrs);
+
+/// Transposed W-wide SIMD flat 8-bit PQ scan (W=16 on AVX-512, W=8 on AVX2)
+/// for nq_g <= W queries sharing the same code array (supports both L2
+/// max_heap=true and IP max_heap=false, plus id_offset for DB tiling).
+template <SIMDLevel SL>
+void pq_scan_8bit_group_flat_impl(
+        size_t M,
+        const float* T_lut,
+        size_t nq_g,
+        const uint8_t* codes,
+        size_t ncodes,
+        int64_t id_offset,
+        size_t k,
+        float* const* heap_dis_ptrs,
+        int64_t* const* heap_ids_ptrs,
+        bool max_heap);
+
 /// Scan all ncodes 8-bit PQ codes, dispatching to the best SIMD level.
 /// max_heap=true for L2 (CMax), false for IP (CMin).
 FAISS_API void pq_scan_8bit(

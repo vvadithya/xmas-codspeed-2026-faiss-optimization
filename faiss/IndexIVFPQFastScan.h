@@ -86,6 +86,15 @@ struct IndexIVFPQFastScan : IndexIVFFastScan {
             AlignedTable<float>& biases,
             const FastScanDistancePostProcessing& context) const override;
 
+    void compute_LUT_uint8(
+            size_t n,
+            const float* x,
+            const CoarseQuantized& cq,
+            AlignedTable<uint8_t>& dis_tables,
+            AlignedTable<uint16_t>& biases,
+            float* normalizers,
+            const FastScanDistancePostProcessing& context) const override;
+
     InvertedListScanner* get_InvertedListScanner(
             bool store_pairs,
             const IDSelector* sel,

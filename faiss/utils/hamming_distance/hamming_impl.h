@@ -41,6 +41,8 @@
 #include <memory>
 #include <vector>
 
+#include <omp.h>
+
 #include <faiss/impl/AuxIndexStructures.h>
 #include <faiss/impl/FaissAssert.h>
 #include <faiss/impl/IDSelector.h>
@@ -75,6 +77,191 @@ void hammings_knn_hc_impl(
     size_t k = ha->k;
     if (init_heap) {
         ha->heapify();
+    }
+
+    // Fast path for exact top-k without selector:
+    // 1) DB-parallel when ha->nh < max_threads and n2 >= 8192 (so nq=1..15 uses
+    //    all cores instead of 1 thread!).
+    // 2) 4-query blocking per DB vector so bs2 is streamed 4x fewer times from
+    //    DRAM/L3 with 4x popcnt ILP!
+    if (!sel && approx_topk_mode == ApproxTopK_mode_t::EXACT_TOPK && k > 0 &&
+        ha->nh > 0 && n2 > 0) {
+        const size_t na = ha->nh;
+        const size_t nt =
+                static_cast<size_t>(std::max(1, omp_get_max_threads()));
+        const size_t n_qgroups = (na + 3) / 4;
+
+        if (nt > 1 && n_qgroups < nt &&
+            n2 * static_cast<size_t>(bytes_per_code) >= (8ULL << 20) &&
+            na * k <= (1ULL << 16)) {
+            const size_t dtiles = std::min<size_t>(
+                    (nt + n_qgroups - 1) / n_qgroups,
+                    std::max<size_t>(1, n2 / 4096));
+            std::vector<hamdis_t> t_val(dtiles * na * k);
+            std::vector<int64_t> t_ids(dtiles * na * k);
+            const size_t n_tasks = n_qgroups * dtiles;
+
+#pragma omp parallel for schedule(static) num_threads(std::min<int>(static_cast<int>(nt), static_cast<int>(n_tasks)))
+            for (int64_t tid = 0; tid < static_cast<int64_t>(n_tasks); ++tid) {
+                const size_t g = static_cast<size_t>(tid) / dtiles;
+                const size_t dt = static_cast<size_t>(tid) % dtiles;
+                const size_t q0 = g * 4;
+                const size_t nq_g = std::min<size_t>(4, na - q0);
+                const size_t j_begin = dt * n2 / dtiles;
+                const size_t j_end = (dt + 1) * n2 / dtiles;
+                for (size_t u = 0; u < nq_g; ++u) {
+                    heap_heapify<CMax<hamdis_t, int64_t>>(
+                            k,
+                            t_val.data() + (dt * na + q0 + u) * k,
+                            t_ids.data() + (dt * na + q0 + u) * k);
+                }
+                const uint8_t* __restrict bs2_ = bs2 + j_begin * bytes_per_code;
+                if (nq_g == 4) {
+                    HammingComputer hc0(bs1 + (q0 + 0) * bytes_per_code, bytes_per_code);
+                    HammingComputer hc1(bs1 + (q0 + 1) * bytes_per_code, bytes_per_code);
+                    HammingComputer hc2(bs1 + (q0 + 2) * bytes_per_code, bytes_per_code);
+                    HammingComputer hc3(bs1 + (q0 + 3) * bytes_per_code, bytes_per_code);
+                    hamdis_t* __restrict v0 = t_val.data() + (dt * na + q0 + 0) * k;
+                    hamdis_t* __restrict v1 = t_val.data() + (dt * na + q0 + 1) * k;
+                    hamdis_t* __restrict v2 = t_val.data() + (dt * na + q0 + 2) * k;
+                    hamdis_t* __restrict v3 = t_val.data() + (dt * na + q0 + 3) * k;
+                    int64_t* __restrict i0 = t_ids.data() + (dt * na + q0 + 0) * k;
+                    int64_t* __restrict i1 = t_ids.data() + (dt * na + q0 + 1) * k;
+                    int64_t* __restrict i2 = t_ids.data() + (dt * na + q0 + 2) * k;
+                    int64_t* __restrict i3 = t_ids.data() + (dt * na + q0 + 3) * k;
+                    hamdis_t t0 = v0[0], t1 = v1[0], t2 = v2[0], t3 = v3[0];
+                    for (size_t j = j_begin; j < j_end; j++, bs2_ += bytes_per_code) {
+                        const hamdis_t d0 = hc0.hamming(bs2_);
+                        const hamdis_t d1 = hc1.hamming(bs2_);
+                        const hamdis_t d2 = hc2.hamming(bs2_);
+                        const hamdis_t d3 = hc3.hamming(bs2_);
+                        if (d0 < t0) {
+                            faiss::maxheap_replace_top<hamdis_t>(k, v0, i0, d0, j);
+                            t0 = v0[0];
+                        }
+                        if (d1 < t1) {
+                            faiss::maxheap_replace_top<hamdis_t>(k, v1, i1, d1, j);
+                            t1 = v1[0];
+                        }
+                        if (d2 < t2) {
+                            faiss::maxheap_replace_top<hamdis_t>(k, v2, i2, d2, j);
+                            t2 = v2[0];
+                        }
+                        if (d3 < t3) {
+                            faiss::maxheap_replace_top<hamdis_t>(k, v3, i3, d3, j);
+                            t3 = v3[0];
+                        }
+                    }
+                } else {
+                    for (size_t u = 0; u < nq_g; ++u) {
+                        HammingComputer hc(
+                                bs1 + (q0 + u) * bytes_per_code, bytes_per_code);
+                        hamdis_t* __restrict vu =
+                                t_val.data() + (dt * na + q0 + u) * k;
+                        int64_t* __restrict iu =
+                                t_ids.data() + (dt * na + q0 + u) * k;
+                        hamdis_t tu = vu[0];
+                        const uint8_t* p = bs2_;
+                        for (size_t j = j_begin; j < j_end;
+                             j++, p += bytes_per_code) {
+                            const hamdis_t d = hc.hamming(p);
+                            if (d < tu) {
+                                faiss::maxheap_replace_top<hamdis_t>(
+                                        k, vu, iu, d, j);
+                                tu = vu[0];
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t q = 0; q < na; ++q) {
+                hamdis_t* out_v = ha->val + q * k;
+                int64_t* out_i = ha->ids + q * k;
+                for (size_t dt = 0; dt < dtiles; ++dt) {
+                    const hamdis_t* tv = t_val.data() + (dt * na + q) * k;
+                    const int64_t* ti = t_ids.data() + (dt * na + q) * k;
+                    for (size_t r = 0; r < k; ++r) {
+                        if (ti[r] >= 0 && tv[r] < out_v[0]) {
+                            faiss::maxheap_replace_top<hamdis_t>(
+                                    k, out_v, out_i, tv[r], ti[r]);
+                        }
+                    }
+                }
+            }
+            if (order) {
+                ha->reorder();
+            }
+            return;
+        }
+
+        const size_t block_size = hamming_batch_size;
+        for (size_t j0 = 0; j0 < n2; j0 += block_size) {
+            const size_t j1 = std::min(j0 + block_size, n2);
+#pragma omp parallel for schedule(static) if (n_qgroups > 1)
+            for (int64_t g = 0; g < static_cast<int64_t>(n_qgroups); ++g) {
+                const size_t q0 = static_cast<size_t>(g) * 4;
+                const size_t nq_g = std::min<size_t>(4, na - q0);
+                const uint8_t* __restrict bs2_ = bs2 + j0 * bytes_per_code;
+                if (nq_g == 4) {
+                    HammingComputer hc0(bs1 + (q0 + 0) * bytes_per_code, bytes_per_code);
+                    HammingComputer hc1(bs1 + (q0 + 1) * bytes_per_code, bytes_per_code);
+                    HammingComputer hc2(bs1 + (q0 + 2) * bytes_per_code, bytes_per_code);
+                    HammingComputer hc3(bs1 + (q0 + 3) * bytes_per_code, bytes_per_code);
+                    hamdis_t* __restrict v0 = ha->val + (q0 + 0) * k;
+                    hamdis_t* __restrict v1 = ha->val + (q0 + 1) * k;
+                    hamdis_t* __restrict v2 = ha->val + (q0 + 2) * k;
+                    hamdis_t* __restrict v3 = ha->val + (q0 + 3) * k;
+                    int64_t* __restrict i0 = ha->ids + (q0 + 0) * k;
+                    int64_t* __restrict i1 = ha->ids + (q0 + 1) * k;
+                    int64_t* __restrict i2 = ha->ids + (q0 + 2) * k;
+                    int64_t* __restrict i3 = ha->ids + (q0 + 3) * k;
+                    hamdis_t t0 = v0[0], t1 = v1[0], t2 = v2[0], t3 = v3[0];
+                    for (size_t j = j0; j < j1; j++, bs2_ += bytes_per_code) {
+                        const hamdis_t d0 = hc0.hamming(bs2_);
+                        const hamdis_t d1 = hc1.hamming(bs2_);
+                        const hamdis_t d2 = hc2.hamming(bs2_);
+                        const hamdis_t d3 = hc3.hamming(bs2_);
+                        if (d0 < t0) {
+                            faiss::maxheap_replace_top<hamdis_t>(k, v0, i0, d0, j);
+                            t0 = v0[0];
+                        }
+                        if (d1 < t1) {
+                            faiss::maxheap_replace_top<hamdis_t>(k, v1, i1, d1, j);
+                            t1 = v1[0];
+                        }
+                        if (d2 < t2) {
+                            faiss::maxheap_replace_top<hamdis_t>(k, v2, i2, d2, j);
+                            t2 = v2[0];
+                        }
+                        if (d3 < t3) {
+                            faiss::maxheap_replace_top<hamdis_t>(k, v3, i3, d3, j);
+                            t3 = v3[0];
+                        }
+                    }
+                } else {
+                    for (size_t u = 0; u < nq_g; ++u) {
+                        HammingComputer hc(
+                                bs1 + (q0 + u) * bytes_per_code, bytes_per_code);
+                        hamdis_t* __restrict vu = ha->val + (q0 + u) * k;
+                        int64_t* __restrict iu = ha->ids + (q0 + u) * k;
+                        hamdis_t tu = vu[0];
+                        const uint8_t* p = bs2_;
+                        for (size_t j = j0; j < j1; j++, p += bytes_per_code) {
+                            const hamdis_t d = hc.hamming(p);
+                            if (d < tu) {
+                                faiss::maxheap_replace_top<hamdis_t>(
+                                        k, vu, iu, d, j);
+                                tu = vu[0];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (order) {
+            ha->reorder();
+        }
+        return;
     }
 
     const size_t block_size = hamming_batch_size;
