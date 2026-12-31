@@ -62,6 +62,334 @@ void IndexScalarQuantizer::search(
     FAISS_THROW_IF_NOT(
             metric_type == METRIC_L2 || metric_type == METRIC_INNER_PRODUCT);
 
+    if (n == 0) {
+        return;
+    }
+
+    const bool is_sim = (metric_type == METRIC_INNER_PRODUCT);
+    const int max_nt = omp_get_max_threads();
+
+    // Fast Path 1: Multi-query K4-packed VNNI (AVX-512) / u8*i8 (AVX2)
+    // micro-GEMM for QT_8bit (both L2 and IP!) via our list-major SQ8 scanner.
+    // Avoids reading the entire code matrix n times from DRAM!
+    if (!sel && n >= 4 && ntotal >= 64) {
+        std::unique_ptr<InvertedListScanner> probe_scanner(
+                sq.select_InvertedListScanner(
+                        metric_type, nullptr, false, nullptr));
+        if (probe_scanner && probe_scanner->supports_list_major()) {
+            const size_t n_sz = static_cast<size_t>(n);
+            const size_t k_sz = static_cast<size_t>(k);
+            const size_t nt_sz = static_cast<size_t>(ntotal);
+            constexpr size_t kTile = 2048;
+            constexpr size_t kQChunk = 48;
+
+            const bool use_db_par =
+                    (max_nt > 1 && n_sz <= 64 && nt_sz >= 2048);
+            if (use_db_par) {
+                const int use_nt = std::min<int>(
+                        max_nt,
+                        std::max<int>(1, static_cast<int>(nt_sz / 1024)));
+                std::vector<float> thr_dis(
+                        static_cast<size_t>(use_nt) * n_sz * k_sz);
+                std::vector<idx_t> thr_ids(
+                        static_cast<size_t>(use_nt) * n_sz * k_sz);
+
+#pragma omp parallel num_threads(use_nt)
+                {
+                    const int tid = omp_get_thread_num();
+                    const size_t j_begin =
+                            static_cast<size_t>(tid) * nt_sz / use_nt;
+                    const size_t j_end =
+                            static_cast<size_t>(tid + 1) * nt_sz / use_nt;
+                    float* my_dis =
+                            thr_dis.data() + static_cast<size_t>(tid) * n_sz * k_sz;
+                    idx_t* my_ids =
+                            thr_ids.data() + static_cast<size_t>(tid) * n_sz * k_sz;
+                    for (size_t q = 0; q < n_sz; ++q) {
+                        if (is_sim) {
+                            minheap_heapify(k_sz, my_dis + q * k_sz, my_ids + q * k_sz);
+                        } else {
+                            maxheap_heapify(k_sz, my_dis + q * k_sz, my_ids + q * k_sz);
+                        }
+                    }
+
+                    std::unique_ptr<InvertedListScanner> scanner(
+                            sq.select_InvertedListScanner(
+                                    metric_type, nullptr, false, nullptr));
+                    std::vector<const float*> q_ptrs(kQChunk);
+                    std::vector<float> q_cdis(kQChunk, 0.0f);
+                    std::vector<InvertedListScanner::MultiQueryHits> hits(kQChunk);
+                    std::vector<idx_t> tile_ids(kTile);
+
+                    for (size_t j0 = j_begin; j0 < j_end; j0 += kTile) {
+                        const size_t bny = std::min(kTile, j_end - j0);
+                        for (size_t r = 0; r < bny; ++r) {
+                            tile_ids[r] = static_cast<idx_t>(j0 + r);
+                        }
+                        const uint8_t* tile_codes =
+                                codes.data() + j0 * code_size;
+                        for (size_t q0 = 0; q0 < n_sz; q0 += kQChunk) {
+                            const size_t chunk = std::min(kQChunk, n_sz - q0);
+                            for (size_t u = 0; u < chunk; ++u) {
+                                q_ptrs[u] = x + (q0 + u) * d;
+                                hits[u].reset(my_dis[(q0 + u) * k_sz], k_sz);
+                            }
+                            scanner->scan_codes_multi_query(
+                                    chunk,
+                                    q_ptrs.data(),
+                                    q_cdis.data(),
+                                    0,
+                                    bny,
+                                    tile_codes,
+                                    tile_ids.data(),
+                                    hits.data());
+                            for (size_t u = 0; u < chunk; ++u) {
+                                const size_t nh = hits[u].ids.size();
+                                if (nh == 0) {
+                                    continue;
+                                }
+                                float* hd = my_dis + (q0 + u) * k_sz;
+                                idx_t* hi = my_ids + (q0 + u) * k_sz;
+                                const float* src_d = hits[u].dis.data();
+                                const idx_t* src_i = hits[u].ids.data();
+                                if (is_sim) {
+                                    for (size_t r = 0; r < nh; ++r) {
+                                        if (src_d[r] > hd[0]) {
+                                            minheap_replace_top(
+                                                    k_sz, hd, hi, src_d[r], src_i[r]);
+                                        }
+                                    }
+                                } else {
+                                    for (size_t r = 0; r < nh; ++r) {
+                                        if (src_d[r] < hd[0]) {
+                                            maxheap_replace_top(
+                                                    k_sz, hd, hi, src_d[r], src_i[r]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (size_t q = 0; q < n_sz; ++q) {
+                    float* D = distances + q * k_sz;
+                    idx_t* I = labels + q * k_sz;
+                    if (is_sim) {
+                        minheap_heapify(k_sz, D, I);
+                    } else {
+                        maxheap_heapify(k_sz, D, I);
+                    }
+                    for (int t = 0; t < use_nt; ++t) {
+                        const float* td =
+                                thr_dis.data() + (static_cast<size_t>(t) * n_sz + q) * k_sz;
+                        const idx_t* ti =
+                                thr_ids.data() + (static_cast<size_t>(t) * n_sz + q) * k_sz;
+                        if (is_sim) {
+                            for (size_t r = 0; r < k_sz; ++r) {
+                                if (ti[r] >= 0 && td[r] > D[0]) {
+                                    minheap_replace_top(k_sz, D, I, td[r], ti[r]);
+                                }
+                            }
+                        } else {
+                            for (size_t r = 0; r < k_sz; ++r) {
+                                if (ti[r] >= 0 && td[r] < D[0]) {
+                                    maxheap_replace_top(k_sz, D, I, td[r], ti[r]);
+                                }
+                            }
+                        }
+                    }
+                    if (is_sim) {
+                        minheap_reorder(k_sz, D, I);
+                    } else {
+                        maxheap_reorder(k_sz, D, I);
+                    }
+                }
+            } else {
+                const size_t n_qchunks = (n_sz + kQChunk - 1) / kQChunk;
+#pragma omp parallel if (max_nt > 1 && n_qchunks > 1)
+                {
+                    std::unique_ptr<InvertedListScanner> scanner(
+                            sq.select_InvertedListScanner(
+                                    metric_type, nullptr, false, nullptr));
+                    std::vector<const float*> q_ptrs(kQChunk);
+                    std::vector<float> q_cdis(kQChunk, 0.0f);
+                    std::vector<InvertedListScanner::MultiQueryHits> hits(kQChunk);
+                    std::vector<idx_t> tile_ids(kTile);
+
+#pragma omp for schedule(dynamic, 1)
+                    for (int64_t qc = 0;
+                         qc < static_cast<int64_t>(n_qchunks);
+                         ++qc) {
+                        const size_t q0 = static_cast<size_t>(qc) * kQChunk;
+                        const size_t chunk = std::min(kQChunk, n_sz - q0);
+                        for (size_t u = 0; u < chunk; ++u) {
+                            if (is_sim) {
+                                minheap_heapify(
+                                        k_sz,
+                                        distances + (q0 + u) * k_sz,
+                                        labels + (q0 + u) * k_sz);
+                            } else {
+                                maxheap_heapify(
+                                        k_sz,
+                                        distances + (q0 + u) * k_sz,
+                                        labels + (q0 + u) * k_sz);
+                            }
+                            q_ptrs[u] = x + (q0 + u) * d;
+                        }
+                        for (size_t j0 = 0; j0 < nt_sz; j0 += kTile) {
+                            const size_t bny = std::min(kTile, nt_sz - j0);
+                            for (size_t r = 0; r < bny; ++r) {
+                                tile_ids[r] = static_cast<idx_t>(j0 + r);
+                            }
+                            for (size_t u = 0; u < chunk; ++u) {
+                                hits[u].reset(
+                                        distances[(q0 + u) * k_sz], k_sz);
+                            }
+                            scanner->scan_codes_multi_query(
+                                    chunk,
+                                    q_ptrs.data(),
+                                    q_cdis.data(),
+                                    0,
+                                    bny,
+                                    codes.data() + j0 * code_size,
+                                    tile_ids.data(),
+                                    hits.data());
+                            for (size_t u = 0; u < chunk; ++u) {
+                                const size_t nh = hits[u].ids.size();
+                                if (nh == 0) {
+                                    continue;
+                                }
+                                float* hd = distances + (q0 + u) * k_sz;
+                                idx_t* hi = labels + (q0 + u) * k_sz;
+                                const float* src_d = hits[u].dis.data();
+                                const idx_t* src_i = hits[u].ids.data();
+                                if (is_sim) {
+                                    for (size_t r = 0; r < nh; ++r) {
+                                        if (src_d[r] > hd[0]) {
+                                            minheap_replace_top(
+                                                    k_sz, hd, hi, src_d[r], src_i[r]);
+                                        }
+                                    }
+                                } else {
+                                    for (size_t r = 0; r < nh; ++r) {
+                                        if (src_d[r] < hd[0]) {
+                                            maxheap_replace_top(
+                                                    k_sz, hd, hi, src_d[r], src_i[r]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (size_t u = 0; u < chunk; ++u) {
+                            if (is_sim) {
+                                minheap_reorder(
+                                        k_sz,
+                                        distances + (q0 + u) * k_sz,
+                                        labels + (q0 + u) * k_sz);
+                            } else {
+                                maxheap_reorder(
+                                        k_sz,
+                                        distances + (q0 + u) * k_sz,
+                                        labels + (q0 + u) * k_sz);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // Fast Path 2: DB-parallel scan for small n < max_threads across ALL
+    // ScalarQuantizer types (SQ8, SQ4, SQ6, SQfp16, SQbf16, SQ8_uniform, etc.)
+    if (!sel && max_nt > 1 && n < max_nt && ntotal >= 2048 &&
+        static_cast<size_t>(n) * static_cast<size_t>(k) <= (1ULL << 16)) {
+        const size_t n_sz = static_cast<size_t>(n);
+        const size_t k_sz = static_cast<size_t>(k);
+        const size_t nt_sz = static_cast<size_t>(ntotal);
+        const int use_nt = std::min<int>(
+                max_nt, std::max<int>(1, static_cast<int>(nt_sz / 1024)));
+        std::vector<float> thr_dis(static_cast<size_t>(use_nt) * n_sz * k_sz);
+        std::vector<idx_t> thr_ids(static_cast<size_t>(use_nt) * n_sz * k_sz);
+
+#pragma omp parallel num_threads(use_nt)
+        {
+            const int tid = omp_get_thread_num();
+            const size_t j_begin = static_cast<size_t>(tid) * nt_sz / use_nt;
+            const size_t j_end = static_cast<size_t>(tid + 1) * nt_sz / use_nt;
+            const size_t local_n = j_end - j_begin;
+            float* my_dis =
+                    thr_dis.data() + static_cast<size_t>(tid) * n_sz * k_sz;
+            idx_t* my_ids =
+                    thr_ids.data() + static_cast<size_t>(tid) * n_sz * k_sz;
+
+            std::unique_ptr<InvertedListScanner> scanner(
+                    sq.select_InvertedListScanner(
+                            metric_type, nullptr, true, nullptr));
+            scanner->list_no = 0;
+            for (size_t q = 0; q < n_sz; ++q) {
+                float* D = my_dis + q * k_sz;
+                idx_t* I = my_ids + q * k_sz;
+                if (is_sim) {
+                    minheap_heapify(k_sz, D, I);
+                } else {
+                    maxheap_heapify(k_sz, D, I);
+                }
+                if (local_n > 0) {
+                    scanner->set_query(x + q * d);
+                    scanner->scan_codes(
+                            local_n,
+                            codes.data() + j_begin * code_size,
+                            nullptr,
+                            D,
+                            I,
+                            k_sz);
+                    for (size_t r = 0; r < k_sz; ++r) {
+                        if (I[r] >= 0) {
+                            I[r] += static_cast<idx_t>(j_begin);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (size_t q = 0; q < n_sz; ++q) {
+            float* D = distances + q * k_sz;
+            idx_t* I = labels + q * k_sz;
+            if (is_sim) {
+                minheap_heapify(k_sz, D, I);
+            } else {
+                maxheap_heapify(k_sz, D, I);
+            }
+            for (int t = 0; t < use_nt; ++t) {
+                const float* td =
+                        thr_dis.data() + (static_cast<size_t>(t) * n_sz + q) * k_sz;
+                const idx_t* ti =
+                        thr_ids.data() + (static_cast<size_t>(t) * n_sz + q) * k_sz;
+                if (is_sim) {
+                    for (size_t r = 0; r < k_sz; ++r) {
+                        if (ti[r] >= 0 && td[r] > D[0]) {
+                            minheap_replace_top(k_sz, D, I, td[r], ti[r]);
+                        }
+                    }
+                } else {
+                    for (size_t r = 0; r < k_sz; ++r) {
+                        if (ti[r] >= 0 && td[r] < D[0]) {
+                            maxheap_replace_top(k_sz, D, I, td[r], ti[r]);
+                        }
+                    }
+                }
+            }
+            if (is_sim) {
+                minheap_reorder(k_sz, D, I);
+            } else {
+                maxheap_reorder(k_sz, D, I);
+            }
+        }
+        return;
+    }
+
 #pragma omp parallel
     {
         std::unique_ptr<InvertedListScanner> scanner(

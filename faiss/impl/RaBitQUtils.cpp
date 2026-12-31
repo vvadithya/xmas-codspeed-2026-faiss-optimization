@@ -156,15 +156,6 @@ QueryFactorsData compute_query_factors(
 
     QueryFactorsData query_factors;
 
-    // Compute distance from query to centroid
-    if (centroid != nullptr) {
-        query_factors.qr_to_c_L2sqr = fvec_L2sqr(query, centroid, d);
-    } else {
-        query_factors.qr_to_c_L2sqr = fvec_norm_L2sqr(query, d);
-    }
-    query_factors.g_error = std::sqrt(query_factors.qr_to_c_L2sqr);
-
-    // Rotate the query (subtract centroid)
     // Save aliasing state before resize(), which may reallocate the buffer.
     const bool query_aliased = (query == rotated_q.data());
     FAISS_THROW_IF_NOT_MSG(
@@ -172,23 +163,12 @@ QueryFactorsData compute_query_factors(
             "query aliasing is only supported in the IVF residual path "
             "(centroid == nullptr)");
     rotated_q.resize(d);
-    if (centroid == nullptr) {
-        // Caller may pass query == rotated_q.data() (IVF residual path);
-        // memcpy with overlapping src/dst is UB, so skip the copy in that case.
-        if (!query_aliased) {
-            memcpy(rotated_q.data(), query, d * sizeof(float));
-        }
-    } else {
-        for (size_t i = 0; i < d; i++) {
-            rotated_q[i] = query[i] - centroid[i];
-        }
-    }
 
     const float inv_d_sqrt = 1.0f / std::sqrt(static_cast<float>(d));
 
-    const float* rq = rotated_q.data();
-    float v_min;
-    float v_max;
+    float* rq = rotated_q.data();
+    float v_min = std::numeric_limits<float>::max();
+    float v_max = std::numeric_limits<float>::lowest();
     float delta;
     size_t sum_qq = 0;
     int64_t sum2_signed_odd_int = 0;
@@ -196,20 +176,26 @@ QueryFactorsData compute_query_factors(
     rotated_qq.resize(d);
     uint8_t* rqq = rotated_qq.data();
 
-    // Select the SIMD implementation once for both range computation and
-    // quantization. This function runs once per query/probe pair.
+    // Select the SIMD implementation once for residual subtraction, L2 norm,
+    // range computation, and quantization in a single fused pass.
     with_selected_simd_levels<rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
             [&]<SIMDLevel SL>() {
+                rabitq::subtract_centroid_l2_minmax<SL>(
+                        query,
+                        centroid,
+                        d,
+                        rq,
+                        !centered,
+                        query_factors.qr_to_c_L2sqr,
+                        v_min,
+                        v_max);
+                query_factors.g_error = std::sqrt(query_factors.qr_to_c_L2sqr);
                 if (centered) {
                     const float z_max = Z_MAX_BY_QB[qb - 1];
                     const float v_radius =
                             z_max * std::sqrt(query_factors.qr_to_c_L2sqr / d);
                     v_min = -v_radius;
                     v_max = v_radius;
-                } else {
-                    v_min = std::numeric_limits<float>::max();
-                    v_max = std::numeric_limits<float>::lowest();
-                    rabitq::minmax_values<SL>(rq, d, v_min, v_max);
                 }
 
                 delta = (v_max - v_min) / max_code;
