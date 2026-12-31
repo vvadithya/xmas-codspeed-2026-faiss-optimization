@@ -7,6 +7,7 @@
 
 // -*- c++ -*-
 
+#include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFPQ.h>
 
 #include <cinttypes>
@@ -17,6 +18,8 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 
 #include <faiss/utils/distances_dispatch.h>
 #include <faiss/utils/utils.h>
@@ -520,6 +523,523 @@ void IndexIVFPQ::precompute_table() {
             precomputed_table,
             by_residual,
             verbose);
+}
+
+void IndexIVFPQ::search(
+        idx_t n,
+        const float* x,
+        idx_t k,
+        float* distances,
+        idx_t* labels,
+        const SearchParameters* params_in) const {
+    if (n == 0) {
+        return;
+    }
+    const IVFSearchParameters* params = nullptr;
+    if (params_in) {
+        params = dynamic_cast<const IVFSearchParameters*>(params_in);
+        FAISS_THROW_IF_NOT_MSG(
+                params, "IndexIVFPQ params have incorrect type");
+    }
+    const size_t cur_nprobe =
+            std::min(nlist, params ? params->nprobe : this->nprobe);
+    const idx_t cur_max_codes = params ? params->max_codes : this->max_codes;
+    const bool ensure_topk_full = params ? params->ensure_topk_full : false;
+    const IDSelector* sel = params ? params->sel : nullptr;
+    int eff_polysemous_ht = polysemous_ht;
+    if (auto ivfpq_params =
+                dynamic_cast<const IVFPQSearchParameters*>(params)) {
+        eff_polysemous_ht = ivfpq_params->polysemous_ht;
+    }
+
+    // Fast path for L2 + by_residual + precomputed_table type 1 + 8-bit PQ:
+    // Algebraically separate each code's list-dependent bias
+    //   list_bias[L, j] = sum_m precomputed_table[L, m, c[j, m]]
+    // (computed ONCE per active list across all queries, ~400 KB for 100k vecs)
+    // from the query-dependent table -2 * <q, c_pq> (49 KB, stays hot in each
+    // core's private L2 across all nprobe lists, scanned in L1-hot 8-subquantizer
+    // blocks with zero per-list sim_table synthesis).
+    const bool eligible = is_trained && metric_type == METRIC_L2 &&
+            by_residual && use_precomputed_table == 1 && pq.nbits == 8 &&
+            pq.M >= 4 && !invlists->use_iterator &&
+            (parallel_mode & ~PARALLEL_MODE_NO_HEAP_INIT) == 0 && n >= 8 &&
+            k > 0 && cur_nprobe > 0 && cur_max_codes == 0 &&
+            !ensure_topk_full && sel == nullptr && eff_polysemous_ht == 0 &&
+            nlist > 0 && precomputed_table.size() >= nlist * pq.M * 256 &&
+            static_cast<size_t>(n) * cur_nprobe >= 2 * nlist;
+
+    if (!eligible) {
+        IndexIVF::search(n, x, k, distances, labels, params_in);
+        return;
+    }
+
+    const size_t M = pq.M;
+    constexpr size_t ksub = 256;
+    const bool do_heap_init = !(parallel_mode & PARALLEL_MODE_NO_HEAP_INIT);
+    void* inverted_list_context =
+            params ? params->inverted_list_context : nullptr;
+
+    std::unique_ptr<idx_t[]> idx(new idx_t[static_cast<size_t>(n) * cur_nprobe]);
+    std::unique_ptr<float[]> coarse_dis(
+            new float[static_cast<size_t>(n) * cur_nprobe]);
+
+    double t0 = getmillisecs();
+    // Stage 1: For Flat L2/IP coarse quantizers, run a single-team parallel
+    // Zen 5 BF16 / AVX2 micro-GEMM once (zero OpenBLAS contention).
+    const bool flat_fast_q =
+            (quantizer->metric_type == METRIC_L2 ||
+             quantizer->metric_type == METRIC_INNER_PRODUCT) &&
+            quantizer->ntotal >= 256 && d >= 32 &&
+            dynamic_cast<const IndexFlat*>(quantizer) != nullptr;
+    if (flat_fast_q) {
+        quantizer->search(
+                n,
+                x,
+                cur_nprobe,
+                coarse_dis.get(),
+                idx.get(),
+                params ? params->quantizer_params : nullptr);
+    } else {
+        constexpr idx_t kCoarseChunk = 16;
+        const idx_t nchunks = (n + kCoarseChunk - 1) / kCoarseChunk;
+        std::exception_ptr ex;
+#pragma omp parallel for schedule(dynamic, 1) if (nchunks > 1)
+        for (idx_t c = 0; c < nchunks; ++c) {
+            try {
+                idx_t i0 = c * kCoarseChunk;
+                idx_t i1 = std::min(n, i0 + kCoarseChunk);
+                quantizer->search(
+                        i1 - i0,
+                        x + static_cast<size_t>(i0) * d,
+                        cur_nprobe,
+                        coarse_dis.get() +
+                                static_cast<size_t>(i0) * cur_nprobe,
+                        idx.get() + static_cast<size_t>(i0) * cur_nprobe,
+                        params ? params->quantizer_params : nullptr);
+            } catch (...) {
+                omp_capture_exception(ex);
+            }
+        }
+        omp_rethrow_if_exception(ex);
+    }
+    double t1 = getmillisecs();
+
+    // Stage 2: Identify active lists and compute list_bias ONCE per active
+    // code (reading precomputed_table once sequentially instead of nprobe*n
+    // times randomly).
+    static thread_local std::vector<uint8_t> active;
+    active.assign(nlist, 0);
+    const size_t total_probes = static_cast<size_t>(n) * cur_nprobe;
+    for (size_t p = 0; p < total_probes; ++p) {
+        idx_t key = idx[p];
+        if (key >= 0) {
+            FAISS_THROW_IF_NOT_FMT(
+                    key < static_cast<idx_t>(nlist),
+                    "Invalid key=%" PRId64 " nlist=%zd\n",
+                    key,
+                    nlist);
+            active[key] = 1;
+        }
+    }
+
+    static thread_local std::vector<size_t> list_ofs;
+    list_ofs.assign(nlist + 1, 0);
+    static thread_local std::vector<idx_t> active_lists;
+    active_lists.clear();
+    if (active_lists.capacity() < nlist) {
+        active_lists.reserve(nlist);
+    }
+    size_t total_active_codes = 0;
+    for (size_t l = 0; l < nlist; ++l) {
+        list_ofs[l] = total_active_codes;
+        if (active[l] && !invlists->is_empty(l, inverted_list_context)) {
+            size_t ls = invlists->list_size(l);
+            if (ls > 0) {
+                active_lists.push_back(static_cast<idx_t>(l));
+                total_active_codes += ls;
+            }
+        }
+    }
+    list_ofs[nlist] = total_active_codes;
+
+    // Memory safety guard for huge indexes (>64 MB of bias floats).
+    if (total_active_codes > (16ULL << 20)) {
+        search_preassigned(
+                n,
+                x,
+                k,
+                idx.get(),
+                coarse_dis.get(),
+                distances,
+                labels,
+                false,
+                params);
+        return;
+    }
+
+    static thread_local std::vector<float> all_list_bias;
+    if (all_list_bias.size() < total_active_codes) {
+        all_list_bias.resize(total_active_codes);
+    }
+    const idx_t* active_lists_ptr = active_lists.data();
+    const size_t n_active_lists = active_lists.size();
+    const size_t* list_ofs_ptr = list_ofs.data();
+    float* all_list_bias_ptr = all_list_bias.data();
+    const float* pre_base = precomputed_table.data();
+    const size_t pre_list_stride = M * ksub;
+
+    size_t nlistv = 0, ndis = 0, nheap = 0;
+    std::exception_ptr ex;
+    std::atomic<bool> interrupt{false};
+
+    with_simd_level([&]<SIMDLevel SL>() {
+        constexpr size_t W = pq_code_distance::pq_group_width<SL>();
+        const bool can_transpose =
+                (W >= 8 && static_cast<size_t>(n) >= W &&
+                 M * ksub * W * sizeof(float) <= (4ULL << 20));
+        bool use_transposed_groups = false;
+        static thread_local std::vector<uint32_t> cnt;
+        static thread_local std::vector<idx_t> q_ord;
+        if (can_transpose) {
+            cnt.assign(nlist + 2, 0);
+            for (idx_t q = 0; q < n; ++q) {
+                idx_t c0 = idx[static_cast<size_t>(q) * cur_nprobe];
+                size_t b = (c0 >= 0 && c0 < static_cast<idx_t>(nlist))
+                        ? static_cast<size_t>(c0) + 1
+                        : 0;
+                cnt[b + 1]++;
+            }
+            size_t n_unique_c0 = 0;
+            for (size_t b = 1; b <= nlist; ++b) {
+                if (cnt[b + 1] > 0) {
+                    n_unique_c0++;
+                }
+            }
+            // Only use W-wide transposed groups when queries share primary
+            // centroids; on uniform/isotropic data most W lanes are wasted and
+            // L2 thrashes on the transposed LUT.
+            use_transposed_groups =
+                    (n_unique_c0 > 0 && static_cast<size_t>(n) * 2 >= n_unique_c0 * 5);
+        }
+
+        // Sort queries by primary coarse centroid idx[q, 0] (tie-broken by
+        // idx[q, 1]) so consecutive groups of W queries share 70-95% of their
+        // nprobe lists, turning scalar 4-byte gathers into aligned W-wide
+        // SIMD vaddps (16 queries/instruction on AVX-512, 8 on AVX2)!
+        if (use_transposed_groups) {
+            if (q_ord.size() < static_cast<size_t>(n)) {
+                q_ord.resize(n);
+            }
+            for (size_t b = 0; b <= nlist; ++b) {
+                cnt[b + 1] += cnt[b];
+            }
+            static thread_local std::vector<uint32_t> pos;
+            pos.assign(cnt.begin(), cnt.begin() + nlist + 1);
+            for (idx_t q = 0; q < n; ++q) {
+                idx_t c0 = idx[static_cast<size_t>(q) * cur_nprobe];
+                size_t b = (c0 >= 0 && c0 < static_cast<idx_t>(nlist))
+                        ? static_cast<size_t>(c0) + 1
+                        : 0;
+                q_ord[pos[b]++] = q;
+            }
+            if (cur_nprobe >= 2) {
+                for (size_t b = 1; b <= nlist; ++b) {
+                    const uint32_t s = cnt[b], e = cnt[b + 1];
+                    if (e - s > 1) {
+                        std::sort(
+                                q_ord.begin() + s,
+                                q_ord.begin() + e,
+                                [&](idx_t a, idx_t c) {
+                                    return idx[static_cast<size_t>(a) *
+                                                       cur_nprobe +
+                                               1] <
+                                            idx[static_cast<size_t>(c) *
+                                                        cur_nprobe +
+                                                1];
+                                });
+                    }
+                }
+            }
+        }
+
+        const idx_t* q_ord_ptr = q_ord.data();
+
+        // Single OpenMP parallel region fusing Stage 2 (list_bias) and Stage 3
+        // (centroid-clustered W-wide transposed SIMD scan).
+#pragma omp parallel reduction(+ : nlistv, ndis, nheap)
+        {
+#pragma omp for schedule(dynamic, 16)
+            for (int64_t ai = 0; ai < static_cast<int64_t>(n_active_lists);
+                 ++ai) {
+                const idx_t l = active_lists_ptr[ai];
+                const size_t ls = invlists->list_size(l);
+                InvertedLists::ScopedCodes scodes(invlists, l);
+                pq_code_distance::pq_distances_8bit_impl<SL>(
+                        M,
+                        pre_base + static_cast<size_t>(l) * pre_list_stride,
+                        scodes.get(),
+                        ls,
+                        all_list_bias_ptr + list_ofs_ptr[l]);
+            }
+
+            if (use_transposed_groups) {
+                struct GroupList {
+                    idx_t l;
+                    uint32_t qmask;
+                    float cdis[W];
+                };
+                static thread_local std::vector<float> tls_T_lut;
+                const size_t lut_floats = M * ksub * W + 16;
+                if (tls_T_lut.size() < lut_floats) {
+                    tls_T_lut.resize(lut_floats);
+                }
+                float* T_lut = reinterpret_cast<float*>(
+                        (reinterpret_cast<uintptr_t>(tls_T_lut.data()) + 63) &
+                        ~uintptr_t(63));
+
+                std::vector<float> local_dis(W * k);
+                std::vector<idx_t> local_ids(W * k);
+                std::vector<int32_t> list_to_slot(nlist, -1);
+                std::vector<GroupList> glists;
+                glists.reserve(W * cur_nprobe);
+
+                const idx_t n_groups =
+                        (n + static_cast<idx_t>(W) - 1) / static_cast<idx_t>(W);
+
+#pragma omp for schedule(guided, 1)
+                for (idx_t g = 0; g < n_groups; ++g) {
+                    if (interrupt.load(std::memory_order_relaxed)) {
+                        continue;
+                    }
+                    try {
+                        const size_t g_start = static_cast<size_t>(g) * W;
+                        const size_t nq_g =
+                                std::min<size_t>(W, static_cast<size_t>(n) - g_start);
+                        const float* qs[W];
+                        float* hd_ptrs[W];
+                        int64_t* hi_ptrs[W];
+                        idx_t qids[W];
+
+                        for (size_t u = 0; u < nq_g; ++u) {
+                            const idx_t q = q_ord_ptr[g_start + u];
+                            qids[u] = q;
+                            qs[u] = x + static_cast<size_t>(q) * d;
+                            hd_ptrs[u] = local_dis.data() + u * k;
+                            hi_ptrs[u] = local_ids.data() + u * k;
+                            if (do_heap_init) {
+                                heap_heapify<CMax<float, idx_t>>(
+                                        k, hd_ptrs[u], hi_ptrs[u]);
+                            } else {
+                                std::memcpy(
+                                        hd_ptrs[u],
+                                        distances + static_cast<size_t>(q) * k,
+                                        sizeof(float) * k);
+                                std::memcpy(
+                                        hi_ptrs[u],
+                                        labels + static_cast<size_t>(q) * k,
+                                        sizeof(idx_t) * k);
+                            }
+                        }
+
+                        // Fused GEMM directly into L2-hot T_lut[M][256][W].
+                        pq_code_distance::pq_compute_neg2_ip_table_group_impl<
+                                SL>(
+                                M, pq.dsub, pq.centroids.data(), nq_g, qs, T_lut);
+
+                        // Deduplicate union of probed lists for this W-query group.
+                        glists.clear();
+                        for (size_t u = 0; u < nq_g; ++u) {
+                            const idx_t q = qids[u];
+                            const idx_t* q_keys =
+                                    idx.get() + static_cast<size_t>(q) * cur_nprobe;
+                            const float* q_cdis = coarse_dis.get() +
+                                    static_cast<size_t>(q) * cur_nprobe;
+                            const uint32_t bit = uint32_t(1) << u;
+                            for (size_t ik = 0; ik < cur_nprobe; ++ik) {
+                                const idx_t l = q_keys[ik];
+                                if (l < 0 ||
+                                    invlists->is_empty(
+                                            l, inverted_list_context)) {
+                                    continue;
+                                }
+                                int32_t slot = list_to_slot[l];
+                                if (slot < 0) {
+                                    slot = static_cast<int32_t>(glists.size());
+                                    list_to_slot[l] = slot;
+                                    GroupList gl;
+                                    gl.l = l;
+                                    gl.qmask = bit;
+                                    std::memset(gl.cdis, 0, sizeof(gl.cdis));
+                                    gl.cdis[u] = q_cdis[ik];
+                                    glists.push_back(gl);
+                                } else if ((glists[slot].qmask & bit) == 0) {
+                                    glists[slot].qmask |= bit;
+                                    glists[slot].cdis[u] = q_cdis[ik];
+                                } else {
+                                    // Duplicate probe by same query: separate entry.
+                                    GroupList gl;
+                                    gl.l = l;
+                                    gl.qmask = bit;
+                                    std::memset(gl.cdis, 0, sizeof(gl.cdis));
+                                    gl.cdis[u] = q_cdis[ik];
+                                    glists.push_back(gl);
+                                }
+                            }
+                        }
+
+                        for (const auto& gl : glists) {
+                            list_to_slot[gl.l] = -1;
+                        }
+
+                        // Scan primary shared lists first so all W query
+                        // thresholds tighten before sparse lists.
+                        std::sort(
+                                glists.begin(),
+                                glists.end(),
+                                [](const GroupList& a, const GroupList& b) {
+                                    return __builtin_popcount(a.qmask) >
+                                            __builtin_popcount(b.qmask);
+                                });
+
+                        for (const auto& gl : glists) {
+                            const size_t ls = invlists->list_size(gl.l);
+                            if (ls == 0) {
+                                continue;
+                            }
+                            const size_t pop =
+                                    static_cast<size_t>(__builtin_popcount(gl.qmask));
+                            nlistv += pop;
+                            ndis += ls * pop;
+
+                            InvertedLists::ScopedCodes scodes(invlists, gl.l);
+                            InvertedLists::ScopedIds sids(invlists, gl.l);
+                            nheap += pq_code_distance::
+                                    pq_scan_8bit_group_with_bias_impl<SL>(
+                                            M,
+                                            T_lut,
+                                            all_list_bias_ptr +
+                                                    list_ofs_ptr[gl.l],
+                                            gl.cdis,
+                                            gl.qmask,
+                                            scodes.get(),
+                                            sids.get(),
+                                            ls,
+                                            k,
+                                            hd_ptrs,
+                                            hi_ptrs);
+                        }
+
+                        for (size_t u = 0; u < nq_g; ++u) {
+                            const idx_t q = qids[u];
+                            if (do_heap_init) {
+                                heap_reorder<CMax<float, idx_t>>(
+                                        k, hd_ptrs[u], hi_ptrs[u]);
+                            }
+                            std::memcpy(
+                                    distances + static_cast<size_t>(q) * k,
+                                    hd_ptrs[u],
+                                    sizeof(float) * k);
+                            std::memcpy(
+                                    labels + static_cast<size_t>(q) * k,
+                                    hi_ptrs[u],
+                                    sizeof(idx_t) * k);
+                        }
+                        InterruptCallback::check();
+                    } catch (...) {
+                        omp_capture_exception(ex, [&] { interrupt = true; });
+                    }
+                }
+            } else {
+                static thread_local std::vector<float> neg2_tab;
+                static thread_local std::vector<float> local_dis;
+                static thread_local std::vector<idx_t> local_ids;
+                if (neg2_tab.size() < M * ksub) {
+                    neg2_tab.resize(M * ksub);
+                }
+                if (local_dis.size() < static_cast<size_t>(k)) {
+                    local_dis.resize(k);
+                    local_ids.resize(k);
+                }
+
+#pragma omp for schedule(guided, 4)
+                for (idx_t q = 0; q < n; ++q) {
+                    if (interrupt.load(std::memory_order_relaxed)) {
+                        continue;
+                    }
+                    try {
+                        float* out_dis = distances + static_cast<size_t>(q) * k;
+                        idx_t* out_ids = labels + static_cast<size_t>(q) * k;
+                        float* simi = local_dis.data();
+                        idx_t* idxi = local_ids.data();
+                        if (do_heap_init) {
+                            heap_heapify<CMax<float, idx_t>>(k, simi, idxi);
+                        } else {
+                            std::memcpy(simi, out_dis, sizeof(float) * k);
+                            std::memcpy(idxi, out_ids, sizeof(idx_t) * k);
+                        }
+
+                        const float* xq = x + static_cast<size_t>(q) * d;
+                        pq_code_distance::pq_compute_neg2_ip_table_impl<SL>(
+                                M, pq.dsub, pq.centroids.data(), xq, neg2_tab.data());
+
+                        const idx_t* q_keys =
+                                idx.get() + static_cast<size_t>(q) * cur_nprobe;
+                        const float* q_cdis = coarse_dis.get() +
+                                static_cast<size_t>(q) * cur_nprobe;
+
+                        for (size_t ik = 0; ik < cur_nprobe; ++ik) {
+                            const idx_t l = q_keys[ik];
+                            if (l < 0 ||
+                                invlists->is_empty(l, inverted_list_context)) {
+                                continue;
+                            }
+                            const size_t ls = invlists->list_size(l);
+                            if (ls == 0) {
+                                continue;
+                            }
+                            nlistv++;
+                            ndis += ls;
+
+                            InvertedLists::ScopedCodes scodes(invlists, l);
+                            InvertedLists::ScopedIds sids(invlists, l);
+                            nheap += pq_code_distance::
+                                    pq_scan_8bit_with_bias_impl<SL>(
+                                            M,
+                                            neg2_tab.data(),
+                                            all_list_bias_ptr + list_ofs_ptr[l],
+                                            q_cdis[ik],
+                                            scodes.get(),
+                                            sids.get(),
+                                            ls,
+                                            k,
+                                            simi,
+                                            idxi);
+                        }
+
+                        if (do_heap_init) {
+                            heap_reorder<CMax<float, idx_t>>(k, simi, idxi);
+                        }
+                        std::memcpy(out_dis, simi, sizeof(float) * k);
+                        std::memcpy(out_ids, idxi, sizeof(idx_t) * k);
+                        InterruptCallback::check();
+                    } catch (...) {
+                        omp_capture_exception(ex, [&] { interrupt = true; });
+                    }
+                }
+            }
+        }
+    });
+    omp_rethrow_if_exception(ex);
+
+    double t2 = getmillisecs();
+    IndexIVFStats search_stats;
+    search_stats.nq = n;
+    search_stats.nlist = nlistv;
+    search_stats.ndis = ndis;
+    search_stats.nheap_updates = nheap;
+    search_stats.quantization_time = t1 - t0;
+    search_stats.search_time = t2 - t0;
+    indexIVF_stats.add(search_stats);
 }
 
 InvertedListScanner* IndexIVFPQ::get_InvertedListScanner(
