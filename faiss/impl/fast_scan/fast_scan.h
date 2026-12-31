@@ -381,4 +381,226 @@ std::unique_ptr<FastScanCodeScanner> rabitq_ivf_make_knn_scanner(
         const FastScanDistancePostProcessing* context,
         bool multi_bit);
 
+/***************************************************************
+ * Zero-allocation list-major FastScan kernels (bbs == 32).
+ *
+ * Scans one inverted list against a batch of queries (described by
+ * qbs, max 12 queries) using a stack-resident non-virtual handler
+ * that maintains per-local-query top-k heaps initialized from each
+ * query's current global threshold.
+ ***************************************************************/
+
+template <SIMDLevel SL>
+void pq4_scan_list_major_u16_impl(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        const uint16_t* dbias,
+        int k,
+        uint16_t* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed);
+
+void pq4_scan_list_major_u16(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        const uint16_t* dbias,
+        int k,
+        uint16_t* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed);
+
+template <SIMDLevel SL>
+void pq4_scan_list_major_rabitq1_l2_impl(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        size_t packed_block_size,
+        size_t block_stride,
+        const float* one_a,
+        const float* bias,
+        const float* c34,
+        const float* qr_to_c,
+        int k,
+        float* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed);
+
+void pq4_scan_list_major_rabitq1_l2(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        size_t packed_block_size,
+        size_t block_stride,
+        const float* one_a,
+        const float* bias,
+        const float* c34,
+        const float* qr_to_c,
+        int k,
+        float* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed);
+
+template <SIMDLevel SL>
+void pq4_scan_list_major_u16_ptrs_impl(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        const uint16_t* dbias,
+        int k,
+        uint16_t* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed);
+
+void pq4_scan_list_major_u16_ptrs(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        const uint16_t* dbias,
+        int k,
+        uint16_t* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed);
+
+template <SIMDLevel SL>
+void pq4_scan_list_major_rabitq1_l2_ptrs_impl(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        size_t packed_block_size,
+        size_t block_stride,
+        const float* one_a,
+        const float* bias,
+        const float* c34,
+        const float* qr_to_c,
+        int k,
+        float* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed,
+        const float* flat_aux = nullptr);
+
+void pq4_scan_list_major_rabitq1_l2_ptrs(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        size_t packed_block_size,
+        size_t block_stride,
+        const float* one_a,
+        const float* bias,
+        const float* c34,
+        const float* qr_to_c,
+        int k,
+        float* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed,
+        const float* flat_aux = nullptr);
+
+template <SIMDLevel SL>
+void pq4_scan_1q_u16_list_impl(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* lut,
+        size_t block_stride,
+        uint16_t* u16_out);
+
+void pq4_scan_1q_u16_list(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* lut,
+        size_t block_stride,
+        uint16_t* u16_out);
+
+template <SIMDLevel SL>
+void pq4_scan_single_query_u16_impl(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        int k,
+        uint16_t* h_dis,
+        int64_t* h_ids);
+
+void pq4_scan_single_query_u16(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        int k,
+        uint16_t* h_dis,
+        int64_t* h_ids);
+
+template <SIMDLevel SL>
+void pq4_scan_single_query_rabitq1_l2_impl(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        size_t packed_block_size,
+        size_t block_stride,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        int k,
+        float* h_dis,
+        int64_t* h_ids,
+        const float* flat_aux = nullptr);
+
+void pq4_scan_single_query_rabitq1_l2(
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const int64_t* ids_ptr,
+        const uint8_t* lut,
+        size_t packed_block_size,
+        size_t block_stride,
+        float one_a,
+        float bias,
+        float c34,
+        float qr_to_c,
+        int k,
+        float* h_dis,
+        int64_t* h_ids,
+        const float* flat_aux = nullptr);
+
 } // namespace faiss
