@@ -37,10 +37,15 @@
 #error "Define THE_LEVEL_TO_DISPATCH before including this header"
 #endif
 
+#include <algorithm>
+#include <bit>
 #include <memory>
+#include <type_traits>
 
 #include <faiss/impl/fast_scan/accumulate_loops.h>
 #include <faiss/impl/fast_scan/fast_scan.h>
+#include <faiss/utils/Heap.h>
+#include <faiss/utils/rabitq_simd.h>
 #include <faiss/utils/simd_levels.h>
 
 #if FAISS_SIMD_TU(AVX512)
@@ -304,6 +309,433 @@ std::unique_ptr<FastScanCodeScanner> make_partial_range_scanner_impl<
                 PartialRangeHandler<C, true, THE_LEVEL_TO_DISPATCH>>>(
                 pres, radius, ntotal, q0, q1, sel);
     }
+}
+
+/***************************************************************
+ * Zero-allocation list-major FastScan kernels (bbs == 32).
+ ***************************************************************/
+
+namespace {
+
+template <bool IsMax>
+struct ListMajorU16Handler {
+    size_t ntotal = 0;
+    size_t j0 = 0;
+    const uint16_t* dbias = nullptr;
+    int k = 0;
+    uint16_t* local_heap_dis = nullptr;
+    uint32_t* local_heap_pos = nullptr;
+    uint32_t* local_n_pushed = nullptr;
+
+    void set_block_origin(size_t /*i0*/, size_t j0_in) {
+        j0 = j0_in;
+    }
+
+    template <typename Simd16>
+    void handle(size_t q, size_t b, Simd16 d0, Simd16 d1) {
+        if (dbias) {
+            Simd16 b16(dbias[q]);
+            d0 += b16;
+            d1 += b16;
+        }
+        uint16_t* const h_dis = local_heap_dis + q * static_cast<size_t>(k);
+        const Simd16 thr16(h_dis[0]);
+        uint32_t mask = IsMax ? ~cmp_ge32(d0, d1, thr16)
+                              : ~cmp_le32(d0, d1, thr16);
+        if (mask == 0) {
+            return;
+        }
+        const uint64_t idx = j0 + b * 32;
+        if (idx + 32 > ntotal) {
+            if (idx >= ntotal) {
+                return;
+            }
+            const int nbit = static_cast<int>(ntotal - idx);
+            mask &= (uint32_t(1) << nbit) - 1;
+            if (mask == 0) {
+                return;
+            }
+        }
+        ALIGNED(32) uint16_t d32tab[32];
+        d0.store(d32tab);
+        d1.store(d32tab + 16);
+
+        uint32_t* const h_pos = local_heap_pos + q * static_cast<size_t>(k);
+        using C = std::conditional_t<
+                IsMax,
+                CMax<uint16_t, uint32_t>,
+                CMin<uint16_t, uint32_t>>;
+        if (k == 1) {
+            uint16_t best_d = h_dis[0];
+            uint32_t best_p = h_pos[0];
+            while (mask) {
+                const int j = std::countr_zero(mask);
+                mask &= mask - 1;
+                const uint16_t d = d32tab[j];
+                if (C::cmp(best_d, d)) {
+                    best_d = d;
+                    best_p = static_cast<uint32_t>(idx + j);
+                    local_n_pushed[q] = 1;
+                }
+            }
+            h_dis[0] = best_d;
+            h_pos[0] = best_p;
+        } else {
+            while (mask) {
+                const int j = std::countr_zero(mask);
+                mask &= mask - 1;
+                const uint16_t d = d32tab[j];
+                if (C::cmp(h_dis[0], d)) {
+                    heap_replace_top<C>(
+                            k,
+                            h_dis,
+                            h_pos,
+                            d,
+                            static_cast<uint32_t>(idx + j));
+                    local_n_pushed[q]++;
+                }
+            }
+        }
+    }
+};
+
+template <SIMDLevel EvalSL>
+struct ListMajorRaBitQ1L2Handler {
+    size_t ntotal = 0;
+    size_t j0 = 0;
+    const uint8_t* list_codes_ptr = nullptr;
+    size_t packed_block_size = 0;
+    size_t full_block_size = 0;
+    const float* one_a = nullptr;
+    const float* bias = nullptr;
+    const float* c34 = nullptr;
+    const float* qr_to_c = nullptr;
+    int k = 0;
+    float* local_heap_dis = nullptr;
+    uint32_t* local_heap_pos = nullptr;
+    uint32_t* local_n_pushed = nullptr;
+
+    void set_block_origin(size_t /*i0*/, size_t j0_in) {
+        j0 = j0_in;
+    }
+
+    template <typename Simd16>
+    void handle(size_t q, size_t b, Simd16 d0, Simd16 d1) {
+        const uint64_t idx_base = j0 + b * 32;
+        if (idx_base >= ntotal) {
+            return;
+        }
+        const size_t max_pos = std::min<size_t>(32, ntotal - idx_base);
+        ALIGNED(32) uint16_t d32tab[32];
+        d0.store(d32tab);
+        d1.store(d32tab + 16);
+
+        const uint8_t* aux_base = list_codes_ptr +
+                (idx_base / 32) * full_block_size + packed_block_size;
+        float* const h_dis = local_heap_dis + q * static_cast<size_t>(k);
+        float hit_dis[32];
+        uint8_t hit_idx[32];
+        const int nhits = rabitq::rabitq_fs_eval_32_l2<EvalSL>(
+                d32tab,
+                aux_base,
+                max_pos,
+                one_a[q],
+                bias[q],
+                c34[q],
+                qr_to_c[q],
+                h_dis[0],
+                hit_dis,
+                hit_idx);
+        if (nhits == 0) {
+            return;
+        }
+        uint32_t* const h_pos = local_heap_pos + q * static_cast<size_t>(k);
+        if (k == 1) {
+            float best_d = h_dis[0];
+            uint32_t best_p = h_pos[0];
+            for (int h = 0; h < nhits; ++h) {
+                if (hit_dis[h] < best_d) {
+                    best_d = hit_dis[h];
+                    best_p = static_cast<uint32_t>(idx_base + hit_idx[h]);
+                    local_n_pushed[q] = 1;
+                }
+            }
+            h_dis[0] = best_d;
+            h_pos[0] = best_p;
+        } else {
+            for (int h = 0; h < nhits; ++h) {
+                const float ad = hit_dis[h];
+                if (ad < h_dis[0]) {
+                    heap_replace_top<CMax<float, uint32_t>>(
+                            k,
+                            h_dis,
+                            h_pos,
+                            ad,
+                            static_cast<uint32_t>(idx_base + hit_idx[h]));
+                    local_n_pushed[q]++;
+                }
+            }
+        }
+    }
+};
+
+template <class Handler>
+void run_qbs_list_major(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        int pq2x4_scale,
+        size_t block_stride,
+        Handler& handler) {
+#if FAISS_SIMD_TU(AVX512)
+    constexpr bool use_avx512_qbs =
+            (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512 ||
+             THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512_SPR);
+#else
+    constexpr bool use_avx512_qbs = false;
+#endif
+    if constexpr (use_avx512_qbs) {
+        if (SIMDConfig::avx512_split) {
+            if (pq2x4_scale) {
+                NormTableScaler<THE_LEVEL_TO_DISPATCH> scaler(pq2x4_scale);
+                pq4_accumulate_loop_qbs_fixed_scaler_simd<SIMDLevel::AVX2>(
+                        qbs, nb, nsq, codes, LUT, handler, scaler, block_stride);
+            } else {
+                DummyScaler<THE_LEVEL_TO_DISPATCH> dummy;
+                pq4_accumulate_loop_qbs_fixed_scaler_simd<SIMDLevel::AVX2>(
+                        qbs, nb, nsq, codes, LUT, handler, dummy, block_stride);
+            }
+        } else if (pq2x4_scale) {
+            NormTableScaler<THE_LEVEL_TO_DISPATCH> scaler(pq2x4_scale);
+            pq4_accumulate_loop_qbs_fixed_scaler_512(
+                    qbs, nb, nsq, codes, LUT, handler, scaler, block_stride);
+        } else {
+#if FAISS_SIMD_TU(AVX512)
+            // Zen 5 NQ<=6 64B single-load path: repack LUT chunks into 64B
+            // (4-SQ) contiguous blocks per query in L1D, then scan up to 6
+            // queries per pass (2x fewer codes reads + 3x fewer LUT load uops).
+            if ((nsq & 3) == 0 && nb >= 64) {
+                int chunks[8];
+                int nchunks = 0;
+                int nq_tot = 0;
+                int qi = qbs;
+                while (qi && nchunks < 8) {
+                    int c = qi & 15;
+                    qi >>= 4;
+                    chunks[nchunks++] = c;
+                    nq_tot += c;
+                }
+                if (qi == 0 && nq_tot >= 2 && nq_tot <= 12) {
+                    const int nsq4 = nsq >> 2;
+                    static thread_local std::vector<uint8_t> tls_lut64;
+                    const size_t need =
+                            static_cast<size_t>(nq_tot) * nsq * 16 + 64;
+                    if (tls_lut64.size() < need) {
+                        tls_lut64.resize(need);
+                    }
+                    uint8_t* lut64_base = reinterpret_cast<uint8_t*>(
+                            (reinterpret_cast<uintptr_t>(tls_lut64.data()) +
+                             63) &
+                            ~uintptr_t(63));
+
+                    // Build per-query pointers into the 32B-packed input LUT.
+                    const uint8_t* q_chunk_base[12];
+                    int q_chunk_nq[12];
+                    int q_in_chunk[12];
+                    int q_cur = 0;
+                    const uint8_t* lut_ptr = LUT;
+                    for (int ci = 0; ci < nchunks; ++ci) {
+                        const int nc = chunks[ci];
+                        for (int u = 0; u < nc; ++u) {
+                            q_chunk_base[q_cur] = lut_ptr;
+                            q_chunk_nq[q_cur] = nc;
+                            q_in_chunk[q_cur] = u;
+                            q_cur++;
+                        }
+                        lut_ptr += static_cast<size_t>(nc) * nsq * 16;
+                    }
+
+                    const int g0 = std::min(6, nq_tot);
+                    const int g1 = nq_tot - g0;
+                    auto pack_group = [&](int q_start, int g, uint8_t* dst) {
+                        for (int s4 = 0; s4 < nsq4; ++s4) {
+                            const size_t s2_a = static_cast<size_t>(s4) * 2;
+                            const size_t s2_b = s2_a + 1;
+                            uint8_t* d_grp =
+                                    dst + static_cast<size_t>(s4) * g * 64;
+                            for (int u = 0; u < g; ++u) {
+                                const int qid = q_start + u;
+                                const uint8_t* cb = q_chunk_base[qid];
+                                const size_t stride32 =
+                                        static_cast<size_t>(q_chunk_nq[qid]) *
+                                        32;
+                                const size_t qoff32 =
+                                        static_cast<size_t>(q_in_chunk[qid]) *
+                                        32;
+                                memcpy(d_grp + u * 64,
+                                       cb + s2_a * stride32 + qoff32,
+                                       32);
+                                memcpy(d_grp + u * 64 + 32,
+                                       cb + s2_b * stride32 + qoff32,
+                                       32);
+                            }
+                        }
+                    };
+
+                    uint8_t* lut64_0 = lut64_base;
+                    uint8_t* lut64_1 =
+                            lut64_base + static_cast<size_t>(g0) * nsq * 16;
+                    pack_group(0, g0, lut64_0);
+                    if (g1 > 0) {
+                        pack_group(g0, g1, lut64_1);
+                    }
+
+                    auto dispatch_64b = [&](int g,
+                                            const uint8_t* block_codes,
+                                            const uint8_t* lut_g,
+                                            size_t q_off) {
+                        switch (g) {
+                            case 1:
+                                kernel_accumulate_block_avx512_64b<1>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 2:
+                                kernel_accumulate_block_avx512_64b<2>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 3:
+                                kernel_accumulate_block_avx512_64b<3>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 4:
+                                kernel_accumulate_block_avx512_64b<4>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 5:
+                                kernel_accumulate_block_avx512_64b<5>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                            case 6:
+                                kernel_accumulate_block_avx512_64b<6>(
+                                        nsq, block_codes, lut_g, q_off, handler);
+                                break;
+                        }
+                    };
+
+                    const uint8_t* c_ptr = codes;
+                    for (size_t j0 = 0; j0 < nb; j0 += 32) {
+                        handler.set_block_origin(0, j0);
+                        dispatch_64b(g0, c_ptr, lut64_0, 0);
+                        if (g1 > 0) {
+                            dispatch_64b(
+                                    g1, c_ptr, lut64_1, static_cast<size_t>(g0));
+                        }
+                        c_ptr += block_stride;
+                    }
+                    return;
+                }
+            }
+#endif
+            DummyScaler<THE_LEVEL_TO_DISPATCH> dummy;
+            pq4_accumulate_loop_qbs_fixed_scaler_512(
+                    qbs, nb, nsq, codes, LUT, handler, dummy, block_stride);
+        }
+    } else {
+        if (pq2x4_scale) {
+            NormTableScaler<THE_LEVEL_TO_DISPATCH> scaler(pq2x4_scale);
+            pq4_accumulate_loop_qbs_fixed_scaler_simd<THE_LEVEL_TO_DISPATCH>(
+                    qbs, nb, nsq, codes, LUT, handler, scaler, block_stride);
+        } else {
+            DummyScaler<THE_LEVEL_TO_DISPATCH> dummy;
+            pq4_accumulate_loop_qbs_fixed_scaler_simd<THE_LEVEL_TO_DISPATCH>(
+                    qbs, nb, nsq, codes, LUT, handler, dummy, block_stride);
+        }
+    }
+}
+
+} // namespace
+
+template <>
+void pq4_scan_list_major_u16_impl<THE_LEVEL_TO_DISPATCH>(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        const uint16_t* dbias,
+        int k,
+        uint16_t* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed) {
+    if (is_max) {
+        ListMajorU16Handler<true> handler{
+                nb,
+                0,
+                dbias,
+                k,
+                local_heap_dis,
+                local_heap_pos,
+                local_n_pushed};
+        run_qbs_list_major(
+                qbs, nb, nsq, codes, LUT, pq2x4_scale, block_stride, handler);
+    } else {
+        ListMajorU16Handler<false> handler{
+                nb,
+                0,
+                dbias,
+                k,
+                local_heap_dis,
+                local_heap_pos,
+                local_n_pushed};
+        run_qbs_list_major(
+                qbs, nb, nsq, codes, LUT, pq2x4_scale, block_stride, handler);
+    }
+}
+
+template <>
+void pq4_scan_list_major_rabitq1_l2_impl<THE_LEVEL_TO_DISPATCH>(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        size_t packed_block_size,
+        size_t block_stride,
+        const float* one_a,
+        const float* bias,
+        const float* c34,
+        const float* qr_to_c,
+        int k,
+        float* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed) {
+    constexpr SIMDLevel eval_sl =
+            (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512 ||
+             THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX512_SPR)
+            ? SIMDLevel::AVX512
+            : (THE_LEVEL_TO_DISPATCH == SIMDLevel::AVX2 ? SIMDLevel::AVX2
+                                                        : SIMDLevel::NONE);
+    ListMajorRaBitQ1L2Handler<eval_sl> handler{
+            nb,
+            0,
+            codes,
+            packed_block_size,
+            block_stride,
+            one_a,
+            bias,
+            c34,
+            qr_to_c,
+            k,
+            local_heap_dis,
+            local_heap_pos,
+            local_n_pushed};
+    run_qbs_list_major(
+            qbs, nb, nsq, codes, LUT, 0, block_stride, handler);
 }
 
 } // namespace faiss
