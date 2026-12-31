@@ -1639,4 +1639,32 @@ void inner_product_to_L2sqr(
     }
 }
 
+template <>
+void fvec_L2sqr_batch_4x4<SIMDLevel::NONE>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y0,
+        const float* y1,
+        const float* y2,
+        const float* y3,
+        size_t d,
+        float out[16]) {
+    const float* xs[4] = {x0, x1, x2, x3};
+    for (int q = 0; q < 4; ++q) {
+        fvec_L2sqr_batch_4<SIMDLevel::NONE>(
+                xs[q],
+                y0,
+                y1,
+                y2,
+                y3,
+                d,
+                out[q * 4 + 0],
+                out[q * 4 + 1],
+                out[q * 4 + 2],
+                out[q * 4 + 3]);
+    }
+}
+
 } // namespace faiss
