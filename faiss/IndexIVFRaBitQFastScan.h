@@ -16,8 +16,10 @@
 #include <faiss/impl/RaBitQUtils.h>
 #include <faiss/impl/RaBitQuantizer.h>
 #include <faiss/impl/fast_scan/rabitq_result_handler.h>
+#include <faiss/impl/simd_dispatch.h>
 #include <faiss/utils/AlignedTable.h>
 #include <faiss/utils/Heap.h>
+#include <faiss/utils/rabitq_simd.h>
 
 namespace faiss {
 
@@ -213,6 +215,11 @@ IVFRaBitQHeapHandler<C, SL>::IVFRaBitQHeapHandler(
           unpack_buf((idx->d + 7) / 8) {
     current_list_no = 0;
     probe_indices.clear();
+    eval_32_l2 = with_selected_simd_levels<
+            rabitq::RABITQ_QUANTIZATION_SIMD_LEVELS>(
+            [&]<SIMDLevel ESL>() -> Eval32Fn {
+                return &rabitq::rabitq_fs_eval_32_l2<ESL>;
+            });
     for (int64_t q = 0; q < static_cast<int64_t>(nq); q++) {
         heap_heapify<Cfloat>(k, heap_distances + q * k, heap_labels + q * k);
     }
@@ -272,6 +279,40 @@ void IVFRaBitQHeapHandler<C, SL>::handle(
     const bool centered = context->qb > 0 ? context->centered : index->centered;
     const size_t qb = context->qb > 0 ? context->qb : index->qb;
     const size_t d = index->d;
+
+    // Fast SIMD path for 1-bit non-centered L2 without IDSelector:
+    // evaluates all 32 lanes in AVX-512/AVX2 and skips id_map/heap completely
+    // when no lane beats heap_dis[0] (~98.5% of blocks).
+    if (!is_multibit && !centered && this->sel == nullptr &&
+        query_factors.qr_norm_L2sqr == 0.0f && C::is_max &&
+        storage_size == sizeof(SignBitFactors) && eval_32_l2 != nullptr) {
+        this->scan_cnt += max_positions;
+        float hit_dis[32];
+        uint8_t hit_idx[32];
+        const int nhits = eval_32_l2(
+                d32tab,
+                aux_base,
+                max_positions,
+                one_a,
+                bias,
+                query_factors.c34,
+                query_factors.qr_to_c_L2sqr,
+                heap_dis[0],
+                hit_dis,
+                hit_idx);
+        for (int h = 0; h < nhits; ++h) {
+            const float ad = hit_dis[h];
+            if (ad < heap_dis[0]) {
+                const int64_t result_id = this->adjust_id(b, hit_idx[h]);
+                if (result_id >= 0) {
+                    heap_replace_top<Cfloat>(
+                            k, heap_dis, heap_ids, ad, result_id);
+                    nup++;
+                }
+            }
+        }
+        return;
+    }
 
     for (size_t j = 0; j < max_positions; j++) {
         const int64_t result_id = this->adjust_id(b, j);

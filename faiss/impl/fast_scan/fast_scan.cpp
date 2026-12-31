@@ -291,14 +291,40 @@ CodePacker* CodePackerPQ4::clone() const {
  ***************************************************************/
 
 void pq4_pack_LUT(int nq, int nsq, const uint8_t* src, uint8_t* dest) {
-    for (int q = 0; q < nq; q++) {
-        for (int sq = 0; sq < nsq; sq += 2) {
-            memcpy(dest + (sq / 2 * nq + q) * 32,
-                   src + (q * nsq + sq) * 16,
-                   16);
-            memcpy(dest + (sq / 2 * nq + q) * 32 + 16,
-                   src + (q * nsq + sq + 1) * 16,
-                   16);
+    const size_t stride = static_cast<size_t>(nsq) * 16;
+    if (nq == 1) {
+        memcpy(dest, src, stride);
+        return;
+    }
+    const int nsq2 = nsq / 2;
+    if (nq == 3) {
+        const uint8_t* s0 = src;
+        const uint8_t* s1 = src + stride;
+        const uint8_t* s2 = src + 2 * stride;
+        uint8_t* d = dest;
+        for (int s = 0; s < nsq2; ++s) {
+            memcpy(d + 0, s0 + s * 32, 32);
+            memcpy(d + 32, s1 + s * 32, 32);
+            memcpy(d + 64, s2 + s * 32, 32);
+            d += 96;
+        }
+        return;
+    }
+    if (nq == 2) {
+        const uint8_t* s0 = src;
+        const uint8_t* s1 = src + stride;
+        uint8_t* d = dest;
+        for (int s = 0; s < nsq2; ++s) {
+            memcpy(d + 0, s0 + s * 32, 32);
+            memcpy(d + 32, s1 + s * 32, 32);
+            d += 64;
+        }
+        return;
+    }
+    for (int s = 0; s < nsq2; ++s) {
+        uint8_t* d = dest + static_cast<size_t>(s) * nq * 32;
+        for (int q = 0; q < nq; ++q) {
+            memcpy(d + q * 32, src + q * stride + s * 32, 32);
         }
     }
 }
@@ -325,15 +351,42 @@ void pack_LUT_1_q_map(
         int nsq,
         const uint8_t* src,
         uint8_t* dest) {
-    for (int qi = 0; qi < nq; qi++) {
-        int q = q_map[qi];
-        for (int sq = 0; sq < nsq; sq += 2) {
-            memcpy(dest + (sq / 2 * nq + qi) * 32,
-                   src + (q * nsq + sq) * 16,
-                   16);
-            memcpy(dest + (sq / 2 * nq + qi) * 32 + 16,
-                   src + (q * nsq + sq + 1) * 16,
-                   16);
+    const size_t stride = static_cast<size_t>(nsq) * 16;
+    if (nq == 1) {
+        memcpy(dest, src + static_cast<size_t>(q_map[0]) * stride, stride);
+        return;
+    }
+    const int nsq2 = nsq / 2;
+    if (nq == 3) {
+        const uint8_t* s0 = src + static_cast<size_t>(q_map[0]) * stride;
+        const uint8_t* s1 = src + static_cast<size_t>(q_map[1]) * stride;
+        const uint8_t* s2 = src + static_cast<size_t>(q_map[2]) * stride;
+        uint8_t* d = dest;
+        for (int s = 0; s < nsq2; ++s) {
+            memcpy(d + 0, s0 + s * 32, 32);
+            memcpy(d + 32, s1 + s * 32, 32);
+            memcpy(d + 64, s2 + s * 32, 32);
+            d += 96;
+        }
+        return;
+    }
+    if (nq == 2) {
+        const uint8_t* s0 = src + static_cast<size_t>(q_map[0]) * stride;
+        const uint8_t* s1 = src + static_cast<size_t>(q_map[1]) * stride;
+        uint8_t* d = dest;
+        for (int s = 0; s < nsq2; ++s) {
+            memcpy(d + 0, s0 + s * 32, 32);
+            memcpy(d + 32, s1 + s * 32, 32);
+            d += 64;
+        }
+        return;
+    }
+    for (int s = 0; s < nsq2; ++s) {
+        uint8_t* d = dest + static_cast<size_t>(s) * nq * 32;
+        for (int qi = 0; qi < nq; ++qi) {
+            memcpy(d + qi * 32,
+                   src + static_cast<size_t>(q_map[qi]) * stride + s * 32,
+                   32);
         }
     }
 }
@@ -581,6 +634,142 @@ std::unique_ptr<FastScanCodeScanner> rabitq_ivf_make_knn_scanner(
     return with_simd_level([&]<SIMDLevel SL>() {
         return rabitq_ivf_make_knn_scanner_impl<SL>(
                 is_max, index, nq, k, distances, ids, sel, context, multi_bit);
+    });
+}
+
+void pq4_scan_list_major_u16(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        const uint16_t* dbias,
+        int k,
+        uint16_t* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed) {
+    with_simd_level([&]<SIMDLevel SL>() {
+        pq4_scan_list_major_u16_impl<SL>(
+                qbs,
+                nb,
+                nsq,
+                codes,
+                LUT,
+                pq2x4_scale,
+                block_stride,
+                is_max,
+                dbias,
+                k,
+                local_heap_dis,
+                local_heap_pos,
+                local_n_pushed);
+    });
+}
+
+void pq4_scan_list_major_rabitq1_l2(
+        int qbs,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* LUT,
+        size_t packed_block_size,
+        size_t block_stride,
+        const float* one_a,
+        const float* bias,
+        const float* c34,
+        const float* qr_to_c,
+        int k,
+        float* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed) {
+    with_simd_level([&]<SIMDLevel SL>() {
+        pq4_scan_list_major_rabitq1_l2_impl<SL>(
+                qbs,
+                nb,
+                nsq,
+                codes,
+                LUT,
+                packed_block_size,
+                block_stride,
+                one_a,
+                bias,
+                c34,
+                qr_to_c,
+                k,
+                local_heap_dis,
+                local_heap_pos,
+                local_n_pushed);
+    });
+}
+
+void pq4_scan_list_major_u16_ptrs(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        int pq2x4_scale,
+        size_t block_stride,
+        bool is_max,
+        const uint16_t* dbias,
+        int k,
+        uint16_t* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed) {
+    with_simd_level([&]<SIMDLevel SL>() {
+        pq4_scan_list_major_u16_ptrs_impl<SL>(
+                nq,
+                nb,
+                nsq,
+                codes,
+                q_luts,
+                pq2x4_scale,
+                block_stride,
+                is_max,
+                dbias,
+                k,
+                local_heap_dis,
+                local_heap_pos,
+                local_n_pushed);
+    });
+}
+
+void pq4_scan_list_major_rabitq1_l2_ptrs(
+        int nq,
+        size_t nb,
+        int nsq,
+        const uint8_t* codes,
+        const uint8_t* const* q_luts,
+        size_t packed_block_size,
+        size_t block_stride,
+        const float* one_a,
+        const float* bias,
+        const float* c34,
+        const float* qr_to_c,
+        int k,
+        float* local_heap_dis,
+        uint32_t* local_heap_pos,
+        uint32_t* local_n_pushed) {
+    with_simd_level([&]<SIMDLevel SL>() {
+        pq4_scan_list_major_rabitq1_l2_ptrs_impl<SL>(
+                nq,
+                nb,
+                nsq,
+                codes,
+                q_luts,
+                packed_block_size,
+                block_stride,
+                one_a,
+                bias,
+                c34,
+                qr_to_c,
+                k,
+                local_heap_dis,
+                local_heap_pos,
+                local_n_pushed);
     });
 }
 
