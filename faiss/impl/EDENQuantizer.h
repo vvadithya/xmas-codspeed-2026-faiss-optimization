@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <faiss/IndexIVF.h>
 #include <faiss/MetricType.h>
 #include <faiss/impl/DistanceComputer.h>
 #include <faiss/impl/ScalarQuantizer.h>
@@ -38,6 +39,8 @@ FAISS_PACK_STRUCTS_END
 
 struct EDENFlatCodesDistanceComputer : FlatCodesDistanceComputer {
     using FlatCodesDistanceComputer::FlatCodesDistanceComputer;
+
+    virtual void set_centroid(const float* /*centroid_in*/) {}
 
     virtual void consecutive_distances_batch_8(idx_t first, float* distances) {
         distances_batch_4(
@@ -113,6 +116,20 @@ EDENFlatCodesDistanceComputer* get_distance_computer(
         const ScalarQuantizer& sq,
         MetricType metric_type,
         const float* centroid = nullptr);
+
+void scan_4bit_multi_query(
+        size_t nq,
+        const float* dot_queries,
+        const float* query_bases,
+        const float* scalar_centroids,
+        size_t d,
+        size_t code_size,
+        size_t packed_size,
+        bool is_l2,
+        size_t list_size,
+        const uint8_t* codes,
+        const idx_t* ids,
+        InvertedListScanner::MultiQueryHits* hits);
 
 } // namespace eden_utils
 

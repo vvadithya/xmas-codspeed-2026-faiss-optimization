@@ -92,6 +92,26 @@ inline void fvec_L2sqr_batch_4_dispatch(
             });
 }
 
+constexpr int AVAILABLE_SIMD_LEVELS_L2_4X4 = (1 << int(SIMDLevel::NONE)) |
+        (1 << int(SIMDLevel::AVX2)) | (1 << int(SIMDLevel::AVX512));
+
+inline void fvec_L2sqr_batch_4x4_dispatch(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y0,
+        const float* y1,
+        const float* y2,
+        const float* y3,
+        size_t d,
+        float out[16]) {
+    with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_L2_4X4>(
+            [&]<SIMDLevel SL>() {
+                fvec_L2sqr_batch_4x4<SL>(x0, x1, x2, x3, y0, y1, y2, y3, d, out);
+            });
+}
+
 inline void fvec_L2sqr_ny_transposed_dispatch(
         float* dis,
         const float* x,
