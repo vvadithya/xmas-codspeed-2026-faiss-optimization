@@ -37,8 +37,94 @@ int sgemm_(
 }
 
 #define THE_SIMD_LEVEL SIMDLevel::AVX2
+#define FAISS_CUSTOM_L2SQR_BATCH_4
 // NOLINTNEXTLINE(facebook-hte-InlineHeader)
 #include <faiss/utils/simd_impl/distances_autovec-inl.h>
+
+namespace faiss {
+
+template <>
+void fvec_L2sqr_batch_4<SIMDLevel::AVX2>(
+        const float* __restrict x,
+        const float* __restrict y0,
+        const float* __restrict y1,
+        const float* __restrict y2,
+        const float* __restrict y3,
+        const size_t d,
+        float& dis0,
+        float& dis1,
+        float& dis2,
+        float& dis3) {
+    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+
+    size_t i = 0;
+    for (; i + 16 <= d; i += 16) {
+        __m256 vx_a = _mm256_loadu_ps(x + i);
+        __m256 t0 = _mm256_sub_ps(vx_a, _mm256_loadu_ps(y0 + i));
+        __m256 t1 = _mm256_sub_ps(vx_a, _mm256_loadu_ps(y1 + i));
+        a0 = _mm256_fmadd_ps(t0, t0, a0);
+        a1 = _mm256_fmadd_ps(t1, t1, a1);
+        t0 = _mm256_sub_ps(vx_a, _mm256_loadu_ps(y2 + i));
+        t1 = _mm256_sub_ps(vx_a, _mm256_loadu_ps(y3 + i));
+        a2 = _mm256_fmadd_ps(t0, t0, a2);
+        a3 = _mm256_fmadd_ps(t1, t1, a3);
+
+        __m256 vx_b = _mm256_loadu_ps(x + i + 8);
+        t0 = _mm256_sub_ps(vx_b, _mm256_loadu_ps(y0 + i + 8));
+        t1 = _mm256_sub_ps(vx_b, _mm256_loadu_ps(y1 + i + 8));
+        b0 = _mm256_fmadd_ps(t0, t0, b0);
+        b1 = _mm256_fmadd_ps(t1, t1, b1);
+        t0 = _mm256_sub_ps(vx_b, _mm256_loadu_ps(y2 + i + 8));
+        t1 = _mm256_sub_ps(vx_b, _mm256_loadu_ps(y3 + i + 8));
+        b2 = _mm256_fmadd_ps(t0, t0, b2);
+        b3 = _mm256_fmadd_ps(t1, t1, b3);
+    }
+
+    a0 = _mm256_add_ps(a0, b0);
+    a1 = _mm256_add_ps(a1, b1);
+    a2 = _mm256_add_ps(a2, b2);
+    a3 = _mm256_add_ps(a3, b3);
+
+    for (; i + 8 <= d; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 t0 = _mm256_sub_ps(vx, _mm256_loadu_ps(y0 + i));
+        __m256 t1 = _mm256_sub_ps(vx, _mm256_loadu_ps(y1 + i));
+        a0 = _mm256_fmadd_ps(t0, t0, a0);
+        a1 = _mm256_fmadd_ps(t1, t1, a1);
+        t0 = _mm256_sub_ps(vx, _mm256_loadu_ps(y2 + i));
+        t1 = _mm256_sub_ps(vx, _mm256_loadu_ps(y3 + i));
+        a2 = _mm256_fmadd_ps(t0, t0, a2);
+        a3 = _mm256_fmadd_ps(t1, t1, a3);
+    }
+
+    auto hsum8 = [](__m256 v) -> float {
+        __m128 lo = _mm256_castps256_ps128(v);
+        __m128 hi = _mm256_extractf128_ps(v, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+
+    float s0 = hsum8(a0), s1 = hsum8(a1), s2 = hsum8(a2), s3 = hsum8(a3);
+    for (; i < d; ++i) {
+        float fx = x[i];
+        float q0 = fx - y0[i]; s0 += q0 * q0;
+        float q1 = fx - y1[i]; s1 += q1 * q1;
+        float q2 = fx - y2[i]; s2 += q2 * q2;
+        float q3 = fx - y3[i]; s3 += q3 * q3;
+    }
+
+    dis0 = s0;
+    dis1 = s1;
+    dis2 = s2;
+    dis3 = s3;
+}
+
+} // namespace faiss
 
 // NOLINTNEXTLINE(facebook-hte-InlineHeader)
 #include <faiss/utils/simd_impl/distances_simdlib256.h>
@@ -1522,6 +1608,208 @@ void exhaustive_L2sqr_blas_cmax<SIMDLevel::AVX2>(
             distance_compute_blas_database_bs);
 }
 
+namespace {
+
+inline void fvec_L2sqr_batch_4x2_avx2(
+        const float* __restrict x0,
+        const float* __restrict x1,
+        const float* __restrict x2,
+        const float* __restrict x3,
+        const float* __restrict y0,
+        const float* __restrict y1,
+        size_t d,
+        float& d00,
+        float& d01,
+        float& d10,
+        float& d11,
+        float& d20,
+        float& d21,
+        float& d30,
+        float& d31) {
+    __m256 a00 = _mm256_setzero_ps();
+    __m256 a01 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps();
+    __m256 a11 = _mm256_setzero_ps();
+    __m256 a20 = _mm256_setzero_ps();
+    __m256 a21 = _mm256_setzero_ps();
+    __m256 a30 = _mm256_setzero_ps();
+    __m256 a31 = _mm256_setzero_ps();
+
+    size_t i = 0;
+    for (; i + 8 <= d; i += 8) {
+        __m256 vx0 = _mm256_loadu_ps(x0 + i);
+        __m256 vx1 = _mm256_loadu_ps(x1 + i);
+        __m256 vx2 = _mm256_loadu_ps(x2 + i);
+        __m256 vx3 = _mm256_loadu_ps(x3 + i);
+
+        __m256 vy0 = _mm256_loadu_ps(y0 + i);
+        __m256 t0 = _mm256_sub_ps(vx0, vy0);
+        __m256 t1 = _mm256_sub_ps(vx1, vy0);
+        a00 = _mm256_fmadd_ps(t0, t0, a00);
+        a10 = _mm256_fmadd_ps(t1, t1, a10);
+        t0 = _mm256_sub_ps(vx2, vy0);
+        t1 = _mm256_sub_ps(vx3, vy0);
+        a20 = _mm256_fmadd_ps(t0, t0, a20);
+        a30 = _mm256_fmadd_ps(t1, t1, a30);
+
+        __m256 vy1 = _mm256_loadu_ps(y1 + i);
+        t0 = _mm256_sub_ps(vx0, vy1);
+        t1 = _mm256_sub_ps(vx1, vy1);
+        a01 = _mm256_fmadd_ps(t0, t0, a01);
+        a11 = _mm256_fmadd_ps(t1, t1, a11);
+        t0 = _mm256_sub_ps(vx2, vy1);
+        t1 = _mm256_sub_ps(vx3, vy1);
+        a21 = _mm256_fmadd_ps(t0, t0, a21);
+        a31 = _mm256_fmadd_ps(t1, t1, a31);
+    }
+
+    auto hsum8 = [](__m256 v) -> float {
+        __m128 lo = _mm256_castps256_ps128(v);
+        __m128 hi = _mm256_extractf128_ps(v, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+
+    float s00 = hsum8(a00), s01 = hsum8(a01);
+    float s10 = hsum8(a10), s11 = hsum8(a11);
+    float s20 = hsum8(a20), s21 = hsum8(a21);
+    float s30 = hsum8(a30), s31 = hsum8(a31);
+
+    for (; i < d; ++i) {
+        float fx0 = x0[i], fx1 = x1[i], fx2 = x2[i], fx3 = x3[i];
+        float fy0 = y0[i], fy1 = y1[i];
+        float t;
+        t = fx0 - fy0; s00 += t * t;
+        t = fx0 - fy1; s01 += t * t;
+        t = fx1 - fy0; s10 += t * t;
+        t = fx1 - fy1; s11 += t * t;
+        t = fx2 - fy0; s20 += t * t;
+        t = fx2 - fy1; s21 += t * t;
+        t = fx3 - fy0; s30 += t * t;
+        t = fx3 - fy1; s31 += t * t;
+    }
+
+    d00 = s00; d01 = s01;
+    d10 = s10; d11 = s11;
+    d20 = s20; d21 = s21;
+    d30 = s30; d31 = s31;
+}
+
+} // namespace
+
+template <>
+void fvec_L2sqr_batch_4x4<SIMDLevel::AVX2>(
+        const float* x0,
+        const float* x1,
+        const float* x2,
+        const float* x3,
+        const float* y0,
+        const float* y1,
+        const float* y2,
+        const float* y3,
+        size_t d,
+        float out[16]) {
+    fvec_L2sqr_batch_4x2_avx2(
+            x0, x1, x2, x3, y0, y1, d,
+            out[0], out[1], out[4], out[5], out[8], out[9], out[12], out[13]);
+    fvec_L2sqr_batch_4x2_avx2(
+            x0, x1, x2, x3, y2, y3, d,
+            out[2], out[3], out[6], out[7], out[10], out[11], out[14], out[15]);
+}
+
+template <>
+void fvec_ip_4q_block<SIMDLevel::AVX2>(
+        const float* __restrict x0,
+        const float* __restrict x1,
+        const float* __restrict x2,
+        const float* __restrict x3,
+        const float* __restrict y,
+        size_t d,
+        size_t block_ny,
+        float* __restrict ip) {
+    auto hsum8 = [](__m256 v) -> float {
+        __m128 lo = _mm256_castps256_ps128(v);
+        __m128 hi = _mm256_extractf128_ps(v, 1);
+        __m128 s = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+
+    float* ip0 = ip + 0 * block_ny;
+    float* ip1 = ip + 1 * block_ny;
+    float* ip2 = ip + 2 * block_ny;
+    float* ip3 = ip + 3 * block_ny;
+
+    size_t j = 0;
+    // 4 queries x 3 DB vectors = 12 YMM accumulators + 3 DB + 1 query = 16 YMM (zero spills!)
+    for (; j + 3 <= block_ny; j += 3) {
+        const float* y0 = y + (j + 0) * d;
+        const float* y1 = y + (j + 1) * d;
+        const float* y2 = y + (j + 2) * d;
+
+        __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps();
+        __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps();
+        __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a22 = _mm256_setzero_ps();
+        __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps(), a32 = _mm256_setzero_ps();
+
+        size_t i = 0;
+        for (; i + 8 <= d; i += 8) {
+            __m256 vy0 = _mm256_loadu_ps(y0 + i);
+            __m256 vy1 = _mm256_loadu_ps(y1 + i);
+            __m256 vy2 = _mm256_loadu_ps(y2 + i);
+
+            __m256 vx = _mm256_loadu_ps(x0 + i);
+            a00 = _mm256_fmadd_ps(vx, vy0, a00);
+            a01 = _mm256_fmadd_ps(vx, vy1, a01);
+            a02 = _mm256_fmadd_ps(vx, vy2, a02);
+
+            vx = _mm256_loadu_ps(x1 + i);
+            a10 = _mm256_fmadd_ps(vx, vy0, a10);
+            a11 = _mm256_fmadd_ps(vx, vy1, a11);
+            a12 = _mm256_fmadd_ps(vx, vy2, a12);
+
+            vx = _mm256_loadu_ps(x2 + i);
+            a20 = _mm256_fmadd_ps(vx, vy0, a20);
+            a21 = _mm256_fmadd_ps(vx, vy1, a21);
+            a22 = _mm256_fmadd_ps(vx, vy2, a22);
+
+            vx = _mm256_loadu_ps(x3 + i);
+            a30 = _mm256_fmadd_ps(vx, vy0, a30);
+            a31 = _mm256_fmadd_ps(vx, vy1, a31);
+            a32 = _mm256_fmadd_ps(vx, vy2, a32);
+        }
+
+        float s00 = hsum8(a00), s01 = hsum8(a01), s02 = hsum8(a02);
+        float s10 = hsum8(a10), s11 = hsum8(a11), s12 = hsum8(a12);
+        float s20 = hsum8(a20), s21 = hsum8(a21), s22 = hsum8(a22);
+        float s30 = hsum8(a30), s31 = hsum8(a31), s32 = hsum8(a32);
+
+        for (; i < d; ++i) {
+            float fy0 = y0[i], fy1 = y1[i], fy2 = y2[i];
+            float fx = x0[i]; s00 += fx * fy0; s01 += fx * fy1; s02 += fx * fy2;
+            fx = x1[i];       s10 += fx * fy0; s11 += fx * fy1; s12 += fx * fy2;
+            fx = x2[i];       s20 += fx * fy0; s21 += fx * fy1; s22 += fx * fy2;
+            fx = x3[i];       s30 += fx * fy0; s31 += fx * fy1; s32 += fx * fy2;
+        }
+
+        ip0[j + 0] = s00; ip0[j + 1] = s01; ip0[j + 2] = s02;
+        ip1[j + 0] = s10; ip1[j + 1] = s11; ip1[j + 2] = s12;
+        ip2[j + 0] = s20; ip2[j + 1] = s21; ip2[j + 2] = s22;
+        ip3[j + 0] = s30; ip3[j + 1] = s31; ip3[j + 2] = s32;
+    }
+
+    for (; j < block_ny; ++j) {
+        const float* yj = y + j * d;
+        ip0[j] = fvec_inner_product<SIMDLevel::AVX2>(x0, yj, d);
+        ip1[j] = fvec_inner_product<SIMDLevel::AVX2>(x1, yj, d);
+        ip2[j] = fvec_inner_product<SIMDLevel::AVX2>(x2, yj, d);
+        ip3[j] = fvec_inner_product<SIMDLevel::AVX2>(x3, yj, d);
+    }
+}
+
 template <>
 void exhaustive_L2sqr_blas_cmax_fp16<SIMDLevel::AVX2>(
         const uint16_t* x,
@@ -1542,6 +1830,67 @@ void exhaustive_L2sqr_blas_cmax_fp16<SIMDLevel::AVX2>(
             y_norms,
             distance_compute_blas_query_bs,
             distance_compute_blas_database_bs);
+}
+
+} // namespace faiss
+
+#include <faiss/utils/simd_impl/gemm_packed_inl.h>
+
+namespace faiss {
+
+template <>
+void knn_L2sqr_packed_impl<SIMDLevel::AVX2>(
+        const float* x,
+        const float* y,
+        size_t d,
+        size_t nx,
+        size_t ny,
+        size_t k,
+        float* vals,
+        int64_t* ids,
+        const float* y_norm2) {
+    gemm_packed_detail::knn_L2sqr_packed_core<SIMDLevel::AVX2>(
+            x, y, d, nx, ny, k, vals, ids, y_norm2);
+}
+
+template <>
+size_t ivf_flat_scan_packed_l2<SIMDLevel::AVX2>(
+        size_t nq,
+        const float* const* queries,
+        size_t list_size,
+        const float* y,
+        const idx_t* ids,
+        size_t d,
+        InvertedListScanner::MultiQueryHits* hits) {
+    return gemm_packed_detail::ivf_flat_scan_packed_l2_core<SIMDLevel::AVX2>(
+            nq, queries, list_size, y, ids, d, hits);
+}
+
+template <>
+void knn_inner_product_packed_impl<SIMDLevel::AVX2>(
+        const float* x,
+        const float* y,
+        size_t d,
+        size_t nx,
+        size_t ny,
+        size_t k,
+        float* vals,
+        int64_t* ids) {
+    gemm_packed_detail::knn_inner_product_packed_core<SIMDLevel::AVX2>(
+            x, y, d, nx, ny, k, vals, ids);
+}
+
+template <>
+size_t ivf_flat_scan_packed_ip<SIMDLevel::AVX2>(
+        size_t nq,
+        const float* const* queries,
+        size_t list_size,
+        const float* y,
+        const idx_t* ids,
+        size_t d,
+        InvertedListScanner::MultiQueryHits* hits) {
+    return gemm_packed_detail::ivf_flat_scan_packed_ip_core<SIMDLevel::AVX2>(
+            nq, queries, list_size, y, ids, d, hits);
 }
 
 } // namespace faiss
