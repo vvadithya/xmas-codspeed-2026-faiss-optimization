@@ -326,6 +326,246 @@ void IndexFastScan::search_dispatch_implem(
         search_implem_234<Cfloat>(n, x, k, distances, labels, context);
     } else if (impl >= 12 && impl <= 15) {
         FAISS_THROW_IF_NOT(ntotal < INT_MAX);
+
+        // Zero-alloc list-major / DB-parallel FastScan path (bbs == 32):
+        // Uses our direct pq4_scan_list_major_u16 (Zen 5 NQ=6 64B single-load
+        // kernel!) and splits ntotal across threads when n < max_threads so
+        // even single-query / small-batch IndexPQFastScan saturates all cores!
+        const int max_nt = omp_get_max_threads();
+        const bool eligible_fast_u16 = this->implem == 0 && bbs == 32 &&
+                sel == nullptr && context.query_factors == nullptr &&
+                context.pq2x4_scale == 0 && (skip & 16) == 0 && k > 0 &&
+                k <= 256 && ntotal >= 4096 &&
+                (n >= 4 || (max_nt > 1 && n < max_nt && ntotal >= 16384));
+        if (eligible_fast_u16) {
+            const size_t n_sz = static_cast<size_t>(n);
+            const size_t k_sz = static_cast<size_t>(k);
+            const size_t dim12 = ksub * M2;
+            const size_t block_stride = get_block_stride();
+            const uint16_t neutral_u16 = is_max
+                    ? CMax<uint16_t, int64_t>::neutral()
+                    : CMin<uint16_t, int64_t>::neutral();
+
+            const size_t q_batch = 12;
+            const size_t n_qbatches = (n_sz + q_batch - 1) / q_batch;
+            // Choose DB tiling when n_qbatches < max_nt to saturate all cores.
+            const size_t nblocks_tot = (ntotal + 31) / 32;
+            const size_t min_blocks_per_tile = 256; // 8192 vectors
+            const size_t desired_dtiles = (max_nt > 1 &&
+                                           n_qbatches < static_cast<size_t>(max_nt))
+                    ? std::min<size_t>(
+                              (static_cast<size_t>(max_nt) + n_qbatches - 1) /
+                                      n_qbatches,
+                              std::max<size_t>(
+                                      1, nblocks_tot / min_blocks_per_tile))
+                    : size_t(1);
+
+            if (desired_dtiles == 1) {
+#pragma omp parallel if (max_nt > 1 && n_qbatches > 1)
+                {
+                    static thread_local AlignedTable<uint8_t> tls_unpacked;
+                    static thread_local AlignedTable<uint8_t> tls_lut;
+                    tls_unpacked.keep_capacity = true;
+                    tls_unpacked.resize(q_batch * dim12);
+                    tls_lut.keep_capacity = true;
+                    tls_lut.resize(q_batch * dim12);
+                    std::vector<float> loc_norm(2 * q_batch);
+                    std::vector<uint16_t> h_dis(q_batch * k_sz);
+                    std::vector<uint32_t> h_pos(q_batch * k_sz);
+                    std::vector<uint32_t> n_pushed(q_batch);
+
+#pragma omp for schedule(dynamic, 1)
+                    for (int64_t qb = 0;
+                         qb < static_cast<int64_t>(n_qbatches);
+                         ++qb) {
+                        const size_t q0 = static_cast<size_t>(qb) * q_batch;
+                        const size_t nq_b = std::min(q_batch, n_sz - q0);
+                        compute_quantized_LUT(
+                                static_cast<idx_t>(nq_b),
+                                x + q0 * d,
+                                tls_unpacked.get(),
+                                loc_norm.data(),
+                                context);
+                        const int qbs_b = pq4_preferred_qbs(static_cast<int>(nq_b));
+                        pq4_pack_LUT_qbs(
+                                qbs_b, M2, tls_unpacked.get(), tls_lut.get());
+                        std::fill(
+                                h_dis.begin(),
+                                h_dis.begin() + nq_b * k_sz,
+                                neutral_u16);
+                        std::fill(
+                                h_pos.begin(),
+                                h_pos.begin() + nq_b * k_sz,
+                                uint32_t(0));
+                        std::fill(
+                                n_pushed.begin(),
+                                n_pushed.begin() + nq_b,
+                                uint32_t(0));
+                        pq4_scan_list_major_u16(
+                                qbs_b,
+                                ntotal,
+                                M2,
+                                codes.data(),
+                                tls_lut.get(),
+                                0,
+                                block_stride,
+                                is_max,
+                                nullptr,
+                                static_cast<int>(k_sz),
+                                h_dis.data(),
+                                h_pos.data(),
+                                n_pushed.data());
+                        for (size_t u = 0; u < nq_b; ++u) {
+                            const size_t q = q0 + u;
+                            uint16_t* hd = h_dis.data() + u * k_sz;
+                            uint32_t* hp = h_pos.data() + u * k_sz;
+                            using CU32 = std::conditional_t<
+                                    is_max,
+                                    CMax<uint16_t, uint32_t>,
+                                    CMin<uint16_t, uint32_t>>;
+                            heap_reorder<CU32>(k_sz, hd, hp);
+                            const float one_a = 1.0f / loc_norm[2 * u];
+                            const float b = loc_norm[2 * u + 1];
+                            float* out_d = distances + q * k_sz;
+                            idx_t* out_i = labels + q * k_sz;
+                            const size_t valid = std::min<size_t>(
+                                    k_sz, static_cast<size_t>(n_pushed[u]));
+                            for (size_t r = 0; r < k_sz; ++r) {
+                                if (r < valid) {
+                                    out_d[r] = static_cast<float>(hd[r]) * one_a + b;
+                                    out_i[r] = static_cast<idx_t>(hp[r]);
+                                } else {
+                                    out_d[r] = Cfloat::neutral();
+                                    out_i[r] = -1;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // DB-parallel across (qbatch, dtile) tasks
+                AlignedTable<uint8_t> dis_tables(n_sz * dim12);
+                std::vector<float> normalizers(2 * n_sz);
+#pragma omp parallel for schedule(static) if (max_nt > 1 && n_sz > 1)
+                for (int64_t q = 0; q < n; ++q) {
+                    compute_quantized_LUT(
+                            1,
+                            x + static_cast<size_t>(q) * d,
+                            dis_tables.get() + static_cast<size_t>(q) * dim12,
+                            normalizers.data() + static_cast<size_t>(q) * 2,
+                            context);
+                }
+                const size_t n_tasks = n_qbatches * desired_dtiles;
+                std::vector<uint16_t> tile_dis(
+                        desired_dtiles * n_sz * k_sz, neutral_u16);
+                std::vector<uint32_t> tile_pos(desired_dtiles * n_sz * k_sz, 0);
+                std::vector<uint32_t> tile_np(desired_dtiles * n_sz, 0);
+
+                // Pre-pack LUTs for each query batch once
+                std::vector<AlignedTable<uint8_t>> packed_luts(n_qbatches);
+                std::vector<int> qbs_per_batch(n_qbatches);
+                for (size_t qb = 0; qb < n_qbatches; ++qb) {
+                    const size_t q0 = qb * q_batch;
+                    const size_t nq_b = std::min(q_batch, n_sz - q0);
+                    qbs_per_batch[qb] = pq4_preferred_qbs(static_cast<int>(nq_b));
+                    packed_luts[qb].resize(nq_b * dim12);
+                    pq4_pack_LUT_qbs(
+                            qbs_per_batch[qb],
+                            M2,
+                            dis_tables.get() + q0 * dim12,
+                            packed_luts[qb].get());
+                }
+
+#pragma omp parallel for schedule(static) num_threads(std::min<int>(max_nt, static_cast<int>(n_tasks)))
+                for (int64_t tid = 0; tid < static_cast<int64_t>(n_tasks); ++tid) {
+                    const size_t qb = static_cast<size_t>(tid) / desired_dtiles;
+                    const size_t dt = static_cast<size_t>(tid) % desired_dtiles;
+                    const size_t q0 = qb * q_batch;
+                    const size_t nq_b = std::min(q_batch, n_sz - q0);
+                    const size_t blk0 = dt * nblocks_tot / desired_dtiles;
+                    const size_t blk1 = (dt + 1) * nblocks_tot / desired_dtiles;
+                    if (blk1 <= blk0) {
+                        continue;
+                    }
+                    const size_t j_begin = blk0 * 32;
+                    const size_t j_end = std::min<size_t>(ntotal, blk1 * 32);
+                    const size_t local_nb = j_end - j_begin;
+                    uint16_t* hd = tile_dis.data() + (dt * n_sz + q0) * k_sz;
+                    uint32_t* hp = tile_pos.data() + (dt * n_sz + q0) * k_sz;
+                    uint32_t* np = tile_np.data() + dt * n_sz + q0;
+                    pq4_scan_list_major_u16(
+                            qbs_per_batch[qb],
+                            local_nb,
+                            M2,
+                            codes.data() + blk0 * block_stride,
+                            packed_luts[qb].get(),
+                            0,
+                            block_stride,
+                            is_max,
+                            nullptr,
+                            static_cast<int>(k_sz),
+                            hd,
+                            hp,
+                            np);
+                    for (size_t u = 0; u < nq_b; ++u) {
+                        if (np[u] > 0) {
+                            uint32_t* hpu = hp + u * k_sz;
+                            for (size_t r = 0; r < k_sz; ++r) {
+                                hpu[r] += static_cast<uint32_t>(j_begin);
+                            }
+                        }
+                    }
+                }
+
+                // Merge dtiles per query
+                using CU32 = std::conditional_t<
+                        is_max,
+                        CMax<uint16_t, uint32_t>,
+                        CMin<uint16_t, uint32_t>>;
+                std::vector<uint16_t> m_dis(k_sz);
+                std::vector<uint32_t> m_pos(k_sz);
+                for (size_t q = 0; q < n_sz; ++q) {
+                    std::fill(m_dis.begin(), m_dis.end(), neutral_u16);
+                    std::fill(m_pos.begin(), m_pos.end(), uint32_t(0));
+                    size_t tot_valid = 0;
+                    for (size_t dt = 0; dt < desired_dtiles; ++dt) {
+                        const uint32_t np = tile_np[dt * n_sz + q];
+                        if (np == 0) {
+                            continue;
+                        }
+                        const uint16_t* td =
+                                tile_dis.data() + (dt * n_sz + q) * k_sz;
+                        const uint32_t* tp =
+                                tile_pos.data() + (dt * n_sz + q) * k_sz;
+                        for (size_t r = 0; r < k_sz; ++r) {
+                            if (td[r] != neutral_u16 &&
+                                CU32::cmp(m_dis[0], td[r])) {
+                                heap_replace_top<CU32>(
+                                        k_sz, m_dis.data(), m_pos.data(), td[r], tp[r]);
+                                tot_valid++;
+                            }
+                        }
+                    }
+                    heap_reorder<CU32>(k_sz, m_dis.data(), m_pos.data());
+                    const float one_a = 1.0f / normalizers[2 * q];
+                    const float b = normalizers[2 * q + 1];
+                    float* out_d = distances + q * k_sz;
+                    idx_t* out_i = labels + q * k_sz;
+                    const size_t valid = std::min(k_sz, tot_valid);
+                    for (size_t r = 0; r < k_sz; ++r) {
+                        if (r < valid) {
+                            out_d[r] = static_cast<float>(m_dis[r]) * one_a + b;
+                            out_i[r] = static_cast<idx_t>(m_pos[r]);
+                        } else {
+                            out_d[r] = Cfloat::neutral();
+                            out_i[r] = -1;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         int nt = std::min(omp_get_max_threads(), int(n));
         // Fall back to single-threaded implementations when parallelization not
         // beneficial:

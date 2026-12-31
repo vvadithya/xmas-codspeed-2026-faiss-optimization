@@ -63,6 +63,19 @@ struct IVFRaBitQHeapHandler : ResultHandlerCompare<C, true, SL> {
     size_t cached_nprobe = 0;
     bool is_similarity = false; // metric == INNER_PRODUCT
 
+    using Eval32Fn = int (*)(
+            const uint16_t*,
+            const uint8_t*,
+            size_t,
+            float,
+            float,
+            float,
+            float,
+            float,
+            float*,
+            uint8_t*);
+    Eval32Fn eval_32_l2 = nullptr;
+
     // Use float-based comparator for heap operations
     using Cfloat = typename std::conditional<
             C::is_max,
