@@ -153,6 +153,14 @@ void hnsw_add_vertices_deterministic(
     const idx_t check_period = InterruptCallback::get_period_hint(
             max_level * d * hnsw.efConstruction);
 
+    // A reverse edge: `dest` gains an incoming link from `src`.
+    struct Edge {
+        int level;
+        HNSW::storage_idx_t dest;
+        HNSW::storage_idx_t src;
+    };
+    std::vector<Edge> reverse_edges;
+
     RandomGenerator rng2(789);
     size_t i1 = n;
 
@@ -195,13 +203,6 @@ void hnsw_add_vertices_deterministic(
             size_t e = std::min(i1, s + grow);
 
             // Phase A: compute forward links against the snapshot
-            // A reverse edge: `dest` gains an incoming link from `src`.
-            struct Edge {
-                int level;
-                HNSW::storage_idx_t dest;
-                HNSW::storage_idx_t src;
-            };
-
             // One buffer, sized to an upper bound so it never reallocates.
             // The fill order is nondeterministic but harmless: phase B
             // regroups by destination.
@@ -210,19 +211,19 @@ void hnsw_add_vertices_deterministic(
                 storage_idx_t pid = order[i];
                 cap_sum += hnsw.offsets[pid + 1] - hnsw.offsets[pid];
             }
-            // Default-initialised to skip a memset per sub-batch; safe because
-            // edge_counter only hands out slots that are written before read.
-            std::unique_ptr<Edge[]> reverse_edges(new Edge[cap_sum]);
+            if (reverse_edges.size() < cap_sum) {
+                reverse_edges.resize(cap_sum);
+            }
             std::atomic<size_t> edge_counter{0};
 
             // Thrown after the region (cannot throw out of one); the
             // unsynchronized write costs at most one extra poll.
             bool interrupt = false;
 
-#pragma omp parallel if (e - s > 100)
+#pragma omp parallel if (e - s >= 4)
             {
-                std::unique_ptr<VisitedTable> vt =
-                        VisitedTable::create(ntotal, hnsw.use_visited_hashset);
+                VisitedTable& vt = VisitedTable::get_reusable(
+                        ntotal, hnsw.use_visited_hashset);
 
                 std::unique_ptr<DistanceComputer> dis(make_distance_computer());
                 std::vector<std::pair<HNSW::storage_idx_t, int>>
@@ -243,7 +244,7 @@ void hnsw_add_vertices_deterministic(
                             *dis,
                             lvl,
                             pt_id,
-                            *vt,
+                            vt,
                             pt_reverse_edges,
                             keep_max_size_level0);
 
@@ -276,7 +277,7 @@ void hnsw_add_vertices_deterministic(
             constexpr uint32_t kBucketMask = kNumBuckets - 1;
 
             // bstart[b]..bstart[b+1] delimits bucket b after partitioning.
-            std::vector<size_t> bstart(kNumBuckets + 1, 0);
+            size_t bstart[kNumBuckets + 1] = {};
             for (size_t idx = 0; idx < total; idx++) {
                 bstart[(static_cast<uint32_t>(reverse_edges[idx].dest) &
                         kBucketMask) +
@@ -289,7 +290,8 @@ void hnsw_add_vertices_deterministic(
             // In-place partition (cycle sort): each step lands at least one
             // edge in its bucket, so O(total) with no auxiliary buffer.
             {
-                std::vector<size_t> head(bstart.begin(), bstart.end() - 1);
+                size_t head[kNumBuckets];
+                std::memcpy(head, bstart, kNumBuckets * sizeof(size_t));
                 for (uint32_t b = 0; b < kNumBuckets; b++) {
                     size_t end_b = bstart[b + 1];
                     while (head[b] < end_b) {
@@ -311,11 +313,12 @@ void hnsw_add_vertices_deterministic(
                     }
                 }
             }
-            Edge* base = reverse_edges.get();
+            Edge* base = reverse_edges.data();
 
 #pragma omp parallel if (total > 100)
             {
                 std::unique_ptr<DistanceComputer> dis(make_distance_computer());
+                std::vector<HNSW::storage_idx_t> incoming;
                 // Not schedule(dynamic): the libomp dynamic dispatcher
                 // segfaults in some build configs.
 #pragma omp for schedule(static)
@@ -333,7 +336,6 @@ void hnsw_add_vertices_deterministic(
                         }
                         return a.dest < c.dest;
                     });
-                    std::vector<HNSW::storage_idx_t> incoming;
                     size_t g = 0;
                     while (g < m) {
                         size_t h = g + 1;
@@ -462,6 +464,8 @@ void hnsw_search(
             } catch (...) {
                 omp_capture_exception(ex, [&] { interrupt = true; });
             }
+            auto* rq = dis ? dynamic_cast<RaBitQDistanceComputer*>(dis.get())
+                           : nullptr;
 
 #pragma omp for reduction(                                               \
                 + : n1, n2, ndis, nhops, n_rabitq_1bit, n_rabitq_refine) \
@@ -473,7 +477,6 @@ void hnsw_search(
                 try {
                     res->begin(i);
                     dis->set_query(x + i * index->d);
-                    auto* rq = dynamic_cast<RaBitQDistanceComputer*>(dis.get());
                     if (rq) {
                         rq->stats.reset();
                     }

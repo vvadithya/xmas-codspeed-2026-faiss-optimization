@@ -17,6 +17,8 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 
 #include <faiss/utils/distances_dispatch.h>
 #include <faiss/utils/utils.h>
@@ -520,6 +522,257 @@ void IndexIVFPQ::precompute_table() {
             precomputed_table,
             by_residual,
             verbose);
+}
+
+void IndexIVFPQ::search(
+        idx_t n,
+        const float* x,
+        idx_t k,
+        float* distances,
+        idx_t* labels,
+        const SearchParameters* params_in) const {
+    if (n == 0) {
+        return;
+    }
+    const IVFSearchParameters* params = nullptr;
+    if (params_in) {
+        params = dynamic_cast<const IVFSearchParameters*>(params_in);
+        FAISS_THROW_IF_NOT_MSG(
+                params, "IndexIVFPQ params have incorrect type");
+    }
+    const size_t cur_nprobe =
+            std::min(nlist, params ? params->nprobe : this->nprobe);
+    const idx_t cur_max_codes = params ? params->max_codes : this->max_codes;
+    const bool ensure_topk_full = params ? params->ensure_topk_full : false;
+    const IDSelector* sel = params ? params->sel : nullptr;
+    int eff_polysemous_ht = polysemous_ht;
+    if (auto ivfpq_params =
+                dynamic_cast<const IVFPQSearchParameters*>(params)) {
+        eff_polysemous_ht = ivfpq_params->polysemous_ht;
+    }
+
+    // Fast path for L2 + by_residual + precomputed_table type 1 + 8-bit PQ:
+    // Algebraically separate each code's list-dependent bias
+    //   list_bias[L, j] = sum_m precomputed_table[L, m, c[j, m]]
+    // (computed ONCE per active list across all queries, ~400 KB for 100k vecs)
+    // from the query-dependent table -2 * <q, c_pq> (49 KB, stays hot in each
+    // core's private L2 across all nprobe lists, scanned in L1-hot 8-subquantizer
+    // blocks with zero per-list sim_table synthesis).
+    const bool eligible = is_trained && metric_type == METRIC_L2 &&
+            by_residual && use_precomputed_table == 1 && pq.nbits == 8 &&
+            pq.M >= 4 && !invlists->use_iterator &&
+            (parallel_mode & ~PARALLEL_MODE_NO_HEAP_INIT) == 0 && n >= 8 &&
+            k > 0 && cur_nprobe > 0 && cur_max_codes == 0 &&
+            !ensure_topk_full && sel == nullptr && eff_polysemous_ht == 0 &&
+            nlist > 0 && precomputed_table.size() >= nlist * pq.M * 256 &&
+            static_cast<size_t>(n) * cur_nprobe >= 2 * nlist;
+
+    if (!eligible) {
+        IndexIVF::search(n, x, k, distances, labels, params_in);
+        return;
+    }
+
+    const size_t M = pq.M;
+    constexpr size_t ksub = 256;
+    const bool do_heap_init = !(parallel_mode & PARALLEL_MODE_NO_HEAP_INIT);
+    void* inverted_list_context =
+            params ? params->inverted_list_context : nullptr;
+
+    std::unique_ptr<idx_t[]> idx(new idx_t[static_cast<size_t>(n) * cur_nprobe]);
+    std::unique_ptr<float[]> coarse_dis(
+            new float[static_cast<size_t>(n) * cur_nprobe]);
+
+    double t0 = getmillisecs();
+    // Stage 1: Parallel sliced coarse quantization inside OpenMP with small
+    // dynamic chunks so threads finish together without stragglers or OpenBLAS
+    // pthread contention.
+    {
+        constexpr idx_t kCoarseChunk = 16;
+        const idx_t nchunks = (n + kCoarseChunk - 1) / kCoarseChunk;
+        std::exception_ptr ex;
+#pragma omp parallel for schedule(dynamic, 1) if (nchunks > 1)
+        for (idx_t c = 0; c < nchunks; ++c) {
+            try {
+                idx_t i0 = c * kCoarseChunk;
+                idx_t i1 = std::min(n, i0 + kCoarseChunk);
+                quantizer->search(
+                        i1 - i0,
+                        x + static_cast<size_t>(i0) * d,
+                        cur_nprobe,
+                        coarse_dis.get() +
+                                static_cast<size_t>(i0) * cur_nprobe,
+                        idx.get() + static_cast<size_t>(i0) * cur_nprobe,
+                        params ? params->quantizer_params : nullptr);
+            } catch (...) {
+                omp_capture_exception(ex);
+            }
+        }
+        omp_rethrow_if_exception(ex);
+    }
+    double t1 = getmillisecs();
+
+    // Stage 2: Identify active lists and compute list_bias ONCE per active
+    // code (reading precomputed_table once sequentially instead of nprobe*n
+    // times randomly).
+    std::vector<uint8_t> active(nlist, 0);
+    const size_t total_probes = static_cast<size_t>(n) * cur_nprobe;
+    for (size_t p = 0; p < total_probes; ++p) {
+        idx_t key = idx[p];
+        if (key >= 0) {
+            FAISS_THROW_IF_NOT_FMT(
+                    key < static_cast<idx_t>(nlist),
+                    "Invalid key=%" PRId64 " nlist=%zd\n",
+                    key,
+                    nlist);
+            active[key] = 1;
+        }
+    }
+
+    std::vector<size_t> list_ofs(nlist + 1, 0);
+    std::vector<idx_t> active_lists;
+    active_lists.reserve(nlist);
+    size_t total_active_codes = 0;
+    for (size_t l = 0; l < nlist; ++l) {
+        list_ofs[l] = total_active_codes;
+        if (active[l] && !invlists->is_empty(l, inverted_list_context)) {
+            size_t ls = invlists->list_size(l);
+            if (ls > 0) {
+                active_lists.push_back(static_cast<idx_t>(l));
+                total_active_codes += ls;
+            }
+        }
+    }
+    list_ofs[nlist] = total_active_codes;
+
+    // Memory safety guard for huge indexes (>64 MB of bias floats).
+    if (total_active_codes > (16ULL << 20)) {
+        search_preassigned(
+                n,
+                x,
+                k,
+                idx.get(),
+                coarse_dis.get(),
+                distances,
+                labels,
+                false,
+                params);
+        return;
+    }
+
+    std::vector<float> all_list_bias(total_active_codes);
+    const float* pre_base = precomputed_table.data();
+    const size_t pre_list_stride = M * ksub;
+
+    size_t nlistv = 0, ndis = 0, nheap = 0;
+    std::exception_ptr ex;
+    std::atomic<bool> interrupt{false};
+
+    with_simd_level([&]<SIMDLevel SL>() {
+        // Single OpenMP parallel region fusing Stage 2 (list_bias) and Stage 3
+        // (query-major scan) with thread-local heaps to eliminate all false
+        // sharing on distances/labels when k < 16.
+#pragma omp parallel reduction(+ : nlistv, ndis, nheap)
+        {
+#pragma omp for schedule(dynamic, 16)
+            for (int64_t ai = 0; ai < static_cast<int64_t>(active_lists.size());
+                 ++ai) {
+                const idx_t l = active_lists[ai];
+                const size_t ls = invlists->list_size(l);
+                InvertedLists::ScopedCodes scodes(invlists, l);
+                pq_code_distance::pq_distances_8bit_impl<SL>(
+                        M,
+                        pre_base + static_cast<size_t>(l) * pre_list_stride,
+                        scodes.get(),
+                        ls,
+                        all_list_bias.data() + list_ofs[l]);
+            }
+
+            std::vector<float> q_neg2(d);
+            std::vector<float> neg2_tab(M * ksub);
+            std::vector<float> local_dis(k);
+            std::vector<idx_t> local_ids(k);
+
+#pragma omp for schedule(guided, 4)
+            for (idx_t q = 0; q < n; ++q) {
+                if (interrupt.load(std::memory_order_relaxed)) {
+                    continue;
+                }
+                try {
+                    float* out_dis = distances + static_cast<size_t>(q) * k;
+                    idx_t* out_ids = labels + static_cast<size_t>(q) * k;
+                    float* simi = local_dis.data();
+                    idx_t* idxi = local_ids.data();
+                    if (do_heap_init) {
+                        heap_heapify<CMax<float, idx_t>>(k, simi, idxi);
+                    } else {
+                        std::memcpy(simi, out_dis, sizeof(float) * k);
+                        std::memcpy(idxi, out_ids, sizeof(idx_t) * k);
+                    }
+
+                    const float* xq = x + static_cast<size_t>(q) * d;
+                    for (int i = 0; i < d; ++i) {
+                        q_neg2[i] = -2.0f * xq[i];
+                    }
+                    pq.compute_inner_prod_table(q_neg2.data(), neg2_tab.data());
+
+                    const idx_t* q_keys =
+                            idx.get() + static_cast<size_t>(q) * cur_nprobe;
+                    const float* q_cdis =
+                            coarse_dis.get() +
+                            static_cast<size_t>(q) * cur_nprobe;
+
+                    for (size_t ik = 0; ik < cur_nprobe; ++ik) {
+                        const idx_t l = q_keys[ik];
+                        if (l < 0 ||
+                            invlists->is_empty(l, inverted_list_context)) {
+                            continue;
+                        }
+                        const size_t ls = invlists->list_size(l);
+                        if (ls == 0) {
+                            continue;
+                        }
+                        nlistv++;
+                        ndis += ls;
+
+                        InvertedLists::ScopedCodes scodes(invlists, l);
+                        InvertedLists::ScopedIds sids(invlists, l);
+                        nheap += pq_code_distance::pq_scan_8bit_with_bias_impl<
+                                SL>(
+                                M,
+                                neg2_tab.data(),
+                                all_list_bias.data() + list_ofs[l],
+                                q_cdis[ik],
+                                scodes.get(),
+                                sids.get(),
+                                ls,
+                                k,
+                                simi,
+                                idxi);
+                    }
+
+                    if (do_heap_init) {
+                        heap_reorder<CMax<float, idx_t>>(k, simi, idxi);
+                    }
+                    std::memcpy(out_dis, simi, sizeof(float) * k);
+                    std::memcpy(out_ids, idxi, sizeof(idx_t) * k);
+                    InterruptCallback::check();
+                } catch (...) {
+                    omp_capture_exception(ex, [&] { interrupt = true; });
+                }
+            }
+        }
+    });
+    omp_rethrow_if_exception(ex);
+
+    double t2 = getmillisecs();
+    IndexIVFStats search_stats;
+    search_stats.nq = n;
+    search_stats.nlist = nlistv;
+    search_stats.ndis = ndis;
+    search_stats.nheap_updates = nheap;
+    search_stats.quantization_time = t1 - t0;
+    search_stats.search_time = t2 - t0;
+    indexIVF_stats.add(search_stats);
 }
 
 InvertedListScanner* IndexIVFPQ::get_InvertedListScanner(

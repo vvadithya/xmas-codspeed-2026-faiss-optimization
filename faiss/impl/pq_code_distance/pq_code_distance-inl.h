@@ -392,6 +392,27 @@ void pq_scan_8bit_impl(
         int64_t* heap_ids,
         bool max_heap);
 
+template <SIMDLevel SL>
+void pq_distances_8bit_impl(
+        size_t M,
+        const float* dis_table,
+        const uint8_t* codes,
+        size_t ncodes,
+        float* out_dis);
+
+template <SIMDLevel SL>
+size_t pq_scan_8bit_with_bias_impl(
+        size_t M,
+        const float* dis_table,
+        const float* code_bias,
+        float dis0,
+        const uint8_t* codes,
+        const int64_t* ids,
+        size_t ncodes,
+        size_t k,
+        float* heap_dis,
+        int64_t* heap_ids);
+
 /// Scan all ncodes 8-bit PQ codes, dispatching to the best SIMD level.
 /// max_heap=true for L2 (CMax), false for IP (CMin).
 FAISS_API void pq_scan_8bit(
